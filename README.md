@@ -43,10 +43,11 @@ app, and not LegendCTL.)
 
 ## Web version (new)
 
-**[Open LegendCTL in Chrome or Edge](https://evilhumphrey.github.io/LegendCTL/app/)** — nothing to install. It reads and changes the same
-settings, keeps profiles and restore points in your browser, and imports profiles from the Windows app.
+**[Open LegendCTL in Chrome or Edge](https://evilhumphrey.github.io/LegendCTL/app/)** — nothing to install. It changes the same
+settings as the Windows app, keeps profiles and restore points in your browser, and imports profiles from the Windows app.
 
-- **Before you start:** plug in one controller by USB, on firmware 1.18 or newer, and close the ZD app and the LegendCTL Windows app.
+- **Before you start:** plug in only one controller by USB, on firmware 1.18 or newer, and close the ZD app and the LegendCTL Windows app.
+  Chrome shows the page only the controllers you've allowed, so it may not notice a second one.
 - **Nothing changes until you press Apply.** It then reads each setting back, except the extra buttons (M1–M4, LM, RM, LK, RK),
   which the controller can't report. A restore point is saved first.
 - **Network:** your browser loads the page's own files from GitHub Pages, and checks for newer ones when you open it. The page sends

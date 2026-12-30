@@ -2,7 +2,6 @@
   "name": "LegendCTL",
   "short_name": "LegendCTL",
   "description": "Change the settings on your ZD Ultimate Legend.",
-  "id": "./",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

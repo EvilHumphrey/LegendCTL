@@ -86,7 +86,12 @@ const tidy = p => p.schema_version !== 1 ? wrong() : ({ schema_version: 1, name:
   last_modified_at: time(p.last_modified_at ?? p.created_at), snapshot: toSnapshot(fromSnapshot(p.snapshot)) });
 const make = (name, settings, description = '') => tidy({ schema_version: 1, name, description, snapshot: toSnapshot(settings) });
 
-const base = name => name.replace(/ \(\d+\)$/, '').toLowerCase(); // Without the number `unique` adds.
+// Whether two names differ only by the number `unique` adds, which can cut a long name short.
+function akin(a, b) {
+  const end = /(?: \(\d+\))?$/, room = 64 - Math.max(a.match(end)[0].length, b.match(end)[0].length);
+  const [x, y] = [a, b].map(n => n.replace(end, '').slice(0, room).trimEnd().toLowerCase());
+  return x === y;
+}
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const withId = p => ({ ...p, id: crypto.randomUUID() });
 const noId = ({ id, ...p }) => p;
@@ -102,16 +107,12 @@ function unique(name, list) {
 
 // Everything is one record, so a change is saved completely or not at all.
 function load() {
-  const at = key => { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } };
-  const now = at('legendctl-saved') ?? at('saved');
-  if (Array.isArray(now?.profiles) && Array.isArray(now.points)) return now;
-  // The first test versions used other names, and kept these apart and without ids.
-  const old = key => (at(key) ?? []).map((p, i) => ({ ...p, id: `old-${i}` }));
-  return { profiles: old('profiles'), points: old('restore-points') };
+  let all;
+  try { all = JSON.parse(localStorage.getItem('legendctl-saved')); } catch {}
+  return Array.isArray(all?.profiles) && Array.isArray(all.points) ? all : { profiles: [], points: [] };
 }
 function save(all) {
   localStorage.setItem('legendctl-saved', JSON.stringify(all)); // Throws when the browser is out of room.
-  for (const key of ['saved', 'profiles', 'restore-points']) localStorage.removeItem(key);
   navigator.storage?.persist?.().catch(() => {}); // Asks Chrome not to clear it when space runs low.
 }
 // Another tab may have changed the list, so records go by id, never by position.
@@ -191,7 +192,7 @@ export async function importFile(file) {
   // Skip what's already here, perhaps under a numbered name. Each one here accounts for
   // one in the file, so twins in a backup both come back.
   const here = [...all.profiles];
-  for (const alike of [(p, q) => p.name === q.name, (p, q) => base(p.name) === base(q.name)]) found = found.filter(p => {
+  for (const alike of [(p, q) => p.name === q.name, (p, q) => akin(p.name, q.name)]) found = found.filter(p => {
     const i = here.findIndex(q => alike(p, q) && same(p.snapshot, q.snapshot));
     if (i >= 0) here.splice(i, 1);
     return i < 0;

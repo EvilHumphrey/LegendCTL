@@ -95,7 +95,7 @@ const VIEWS = {
   }).join(''),
   prof: () => {
     const saved = profiles.all(), old = points.all();
-    return `<form class="row" data-form="save"><div>Save as a profile<div class="dim sm">Keeps everything on screen. Extra buttons are kept as you last sent them from here</div></div>
+    return `<form class="row" data-form="save"><div>Save as a profile<div class="dim sm">Keeps everything on screen, with changes you haven’t applied yet. Extra buttons you haven’t changed are kept as last sent from here</div></div>
       <div class="pair"><input class="text" name="name" maxlength="64" placeholder="Name" aria-label="Profile name" autocomplete="off"><button class="btn">Save</button></div></form>` +
       saved.map(p => `<form class="row" data-form="rename" data-id="${esc(p.id)}">${p.id === renaming ? `<div><input class="text" name="name" maxlength="64" value="${esc(p.name)}" aria-label="New name" autocomplete="off"></div><div><button class="btn">Rename</button></div>` :
         `<div>${esc(p.name)}<div class="dim sm">Saved ${when(p.last_modified_at)}</div></div><div class="pair"><button type="button" class="btn" data-do="load" data-id="${esc(p.id)}" aria-label="Load ${esc(p.name)}">Load</button>
@@ -314,13 +314,13 @@ function keepEdit(k, from, to) {
 async function applyEdits() {
   if (busy || !edited().length) return;
   const d = device, p = pad, from = settings, to = structuredClone(draft), keys = changes(from, to);
-  const extra = keys.filter(k => k.startsWith('paddle')).map(k => k.split('.')[1]), sentBefore = memory.get();
+  const extra = keys.filter(k => k.startsWith('paddle')).map(k => k.split('.')[1]);
   busy = 'apply';
   previous = null;
   notes = [];
   progress = 'Checking your controller';
   sync();
-  let r;
+  let r, remembered;
   try {
     r = await alone(d, async () => {
       const one = await onlyOne(d);
@@ -333,8 +333,18 @@ async function applyEdits() {
       const gap = keys.find(k => FIELDS.get(k).read && !same(fresh[k], from[k]));
       if (gap) return { stopped: fresh[gap] === null ? 'unreadable' : 'moved', key: gap, results: {} };
       points.add(`Before changing ${brief(keys)}`, fresh);
+      const sentBefore = memory.get();
       memory.set(Object.fromEntries(extra.map(m => [m, null]))); // Until we know how it went.
-      return p.apply(from, to, (n, of) => { progress = `Applying ${Math.min(n + 1, of)} of ${of}`; sync(); }, () => onlyOne(d));
+      let done;
+      try {
+        return done = await p.apply(from, to, (n, of) => { progress = `Applying ${Math.min(n + 1, of)} of ${of}`; sync(); }, () => onlyOne(d));
+      } finally {
+        // Stay silent about an extra button if its new setting may or may not have arrived.
+        remembered = memory.set(Object.fromEntries(extra.map(m => {
+          const status = done?.results[`paddle.${m}`]?.status ?? 'unsent';
+          return [m, status === 'sent' ? to[`paddle.${m}`] : status === 'unsent' ? sentBefore[m] : null];
+        })));
+      }
     });
   } catch (e) {
     // Controller.apply() only throws if it sent nothing.
@@ -349,11 +359,6 @@ async function applyEdits() {
     return sync();
   }
 
-  // Stay silent about an extra button if its new setting may or may not have arrived.
-  const remembered = memory.set(Object.fromEntries(extra.map(m => {
-    const status = r.results[`paddle.${m}`]?.status ?? 'unsent';
-    return [m, status === 'sent' ? to[`paddle.${m}`] : status === 'unsent' ? sentBefore[m] : null];
-  })));
   if (r.key && !Object.keys(r.results).length) {
     const why = r.stopped === 'moved' ? `${label(r.key)} changed on the controller since this page read it` : `Couldn’t read ${label(r.key).toLowerCase()} first`;
     if (device === d) await load(d, [`${why}, so nothing was sent.`]);
