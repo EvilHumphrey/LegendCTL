@@ -930,7 +930,7 @@ class PlantedDefectAndAllowlistTests(unittest.TestCase):
         repo_root = Path(__file__).resolve().parents[1]
         code = "import ctypes\nctypes.windll.user32.SendInput(0, None, 0)\n"
         with tempfile.TemporaryDirectory() as tmp:
-            repo, dist = self._build_mini_repo(Path(tmp), code)
+            repo, dist = self._build_mini_repo(Path(tmp).resolve(), code)
             hits = tool._scan_input_injection(
                 repo / "main_zd.py",
                 repo / "zd_app",
