@@ -19,17 +19,19 @@ the app could get stuck.
   LegendCTL was connected, use Read before changing the rate.
 - **Deadzones in Live Verify.** Moving one slider writes all four deadzone
   values. If the sliders were showing old values, for example after applying a
-  profile, the other three were put back too. The sliders now update after every
-  read, and they lock when a read returns no deadzones.
+  profile, the other three were put back too. The sliders now follow each
+  completed settings read and lock when it returns no deadzones, unless a slider
+  edit is still being sent or checked.
 - **Slider edits that arrived late.** A deadzone, step-size or polling-rate edit
   still waiting to be sent could land after a profile Apply, Restore or Safe
   Import and undo it. It is now dropped when the newer operation writes the same
   setting.
 - **Stuck on "Controller operation still running".** If the controller stopped
-  taking commands, the app could wait until it was unplugged. Each write now has
-  a time limit. If a write doesn't finish in time, the app stops that operation
-  and sends nothing more until you read the settings again or reconnect the
-  controller. Settings sent before that point may have been applied.
+  taking commands, the app could wait until it was unplugged. LegendCTL now
+  limits how long it waits for a write. If it can't tell whether the write went
+  through, it stops that operation and sends nothing more until a new session can
+  start, with Read or by reconnecting the controller. Settings sent before that
+  point may have been applied.
 - **Old values after a read or import.** A read that fails or returns nothing no
   longer leaves older values on screen as if they were current. After a Safe
   Import, the next edit starts from what the controller reports, not from the
@@ -75,8 +77,9 @@ automated tests.
 
 As before, a completed write means Windows accepted it, not that the controller
 confirmed it. After Apply and Restore, LegendCTL reads the settings back and
-lists anything that doesn't match or couldn't be read. Safe Import does the same
-when every write goes through; if one fails, it reports the failure instead.
+lists anything that doesn't match or couldn't be read. When every write goes
+through, Safe Import checks too: it names settings that don't match, or says how
+many couldn't be read back. If a write fails, it reports the failure instead.
 Back-paddle bindings can't be read back, so they are reported as sent, not
 verified.
 

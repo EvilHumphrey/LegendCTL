@@ -10,13 +10,14 @@ notes: [v2.6.7](docs/release-notes/RELEASE_NOTES_v2.6.7.md).
   longer.
 - Changing the USB polling rate keeps the two values the controller stores
   after it, instead of overwriting them.
-- A controller that stops answering can no longer leave the app stuck: each
-  write has a time limit, and a read that returns nothing counts as failed.
+- The app limits how long it waits for a write, so a controller that stops
+  answering no longer keeps it waiting until it is unplugged. A read that returns
+  nothing counts as failed.
 - After a failed read, a Safe Import or an edit on the Controller page, old
   values are no longer kept as if they were current or saved to a profile.
-- Live Verify's deadzone sliders follow the controller after every read, and an
-  edit still waiting to be sent can't undo a newer profile Apply, Restore or
-  Safe Import.
+- Live Verify's deadzone sliders follow each completed settings read unless an
+  edit is still settling, and an edit still waiting to be sent can't undo a newer
+  profile Apply, Restore or Safe Import.
 - When the controller never answers, the app suggests checking for firmware
   older than 1.18.
 - Health Check, Readiness Check and Module checks use the controller slot
