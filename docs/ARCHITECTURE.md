@@ -67,10 +67,11 @@ Enforcement lives in the test suite, not in promises:
   - `settings_service.py` — raw HID transport + per-field read/write codecs on the
     `1055aaXX` feature-report family; single `WriteOutcome` enum; batch reads carry a
     deadline budget and per-field provenance. The wait for each `WriteFile` is
-    bounded too: past its deadline a cancel is requested. If the write still
-    completes, its real result is used. Otherwise its outcome is reported as unknown,
-    the session ends, and later writes are refused until a new session can start (a
-    fresh read or a reconnect, once the old write has returned). Every setting write
+    bounded too: past its deadline a cancel is requested, followed by a short grace
+    period. A write that succeeds within it is reported as a success, and a
+    disconnect keeps its own error. Otherwise the outcome is reported as unknown, the
+    session ends, and later writes are refused until a new session can start (a fresh
+    read or a reconnect, once the old write has returned). Every setting write
     first waits `WRITE_QUIET_S` after the previous one, because the controller can
     ignore a setting sent too soon.
   - `settings_apply_coordinator.py` — write pipeline with per-field trailer writes

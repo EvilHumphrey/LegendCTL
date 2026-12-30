@@ -78,8 +78,9 @@ automated tests.
 As before, a completed write means Windows accepted it, not that the controller
 confirmed it. After Apply and Restore, LegendCTL reads the settings back and
 lists anything that doesn't match or couldn't be read. When every write goes
-through, Safe Import checks too: it names settings that don't match, or says how
-many couldn't be read back. If a write fails, it reports the failure instead.
+through, Safe Import checks too: it names settings that didn't come back as
+sent, or says how many couldn't be checked. If a write or the read-back itself
+fails, it says so instead.
 Back-paddle bindings can't be read back, so they are reported as sent, not
 verified.
 
