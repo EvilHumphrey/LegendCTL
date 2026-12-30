@@ -817,6 +817,17 @@ class PreviewRenderTests(_DpgTestCase):
             self.assertEqual(result.generated_name, "Occupied (2)")
             self.assertEqual(result.audit.generated_profile_id, "occupied-2")
 
+    @staticmethod
+    def _queue_deadzone_edit(shell) -> None:
+        for now in (100.0, 100.001):
+            shell._slider_throttle.should_write_now(
+                "deadzones",
+                object(),
+                now=now,
+                no_restore_point=False,
+                stable_identifier="any",
+            )
+
     def test_save_and_apply_requires_confirm_then_writes(self) -> None:
         shell = make_shell(settings_service=MagicMock())
         shell.last_controller_snapshot = _snapshot()
@@ -838,9 +849,12 @@ class PreviewRenderTests(_DpgTestCase):
         shell.safe_import_request_apply_to_controller()
         self.assertTrue(dpg.does_item_exist(safe_import.CONFIRM_MODAL))
 
+        self._queue_deadzone_edit(shell)
         with patch("zd_app.ui.app_shell.time.sleep"):
             shell.safe_import_apply(apply_to_controller=True)
         shell._apply_snapshot_to_controller.assert_called_once()
+        # The import replaced those values; the older edit must not follow it.
+        self.assertEqual(shell._slider_throttle.peek_pending(), [])
         self.assertEqual(shell._safe_import_result.audit.controller_write, "verified")
         # A restore point was saved before applying (current snapshot present).
         self.assertIsNotNone(shell._safe_import_result.audit.restore_point_name)
@@ -961,8 +975,11 @@ class PreviewRenderTests(_DpgTestCase):
         self._full_ui(shell)
         self._scan(shell, _export_dict())
 
+        self._queue_deadzone_edit(shell)
         shell.safe_import_apply(apply_to_controller=True)
 
+        # Nothing was written, so the queued edit still stands.
+        self.assertEqual(shell._slider_throttle.peek_pending(), ["deadzones"])
         audit = shell._safe_import_result.audit
         shell.wrapper_profile_store.save_new.assert_not_called()
         shell._apply_snapshot_to_controller.assert_not_called()

@@ -120,7 +120,6 @@ def _make_shell(
         profile_service=profile_service,
         diagnostics_service=MagicMock(),
         settings_store=settings_store,
-        preflight_service=MagicMock(),
         settings_service=settings_service,
         wrapper_profile_store=wrapper_profile_store,
         restore_point_service=restore_point_service,

@@ -32,6 +32,7 @@ from zd_app.services.diagnostic_bundle import (
     DiagnosticBundlePreviewManifest,
     DiagnosticBundleService,
 )
+from zd_app.services.settings_apply_coordinator import ApplyResult
 from zd_app.services.settings_service import (
     BackPaddleBinding,
     ButtonMapping,
@@ -41,7 +42,7 @@ from zd_app.services.settings_service import (
     StickDeadzones,
 )
 from zd_app.services.xinput_poll_service import XInputSnapshot
-from zd_app.ui import components, typography
+from zd_app.ui import app_shell, components, typography
 from zd_app.ui import right_rail
 from zd_app.ui.app_shell import AppShell
 from zd_app.ui.screens import diagnostics, live_verify
@@ -153,7 +154,6 @@ def _make_write_shell(settings_service) -> AppShell:
         profile_service=profile_service,
         diagnostics_service=MagicMock(),
         settings_store=settings_store,
-        preflight_service=MagicMock(),
         settings_service=settings_service,
         wrapper_profile_store=wrapper,
         restore_point_service=restore_point_service,
@@ -1851,6 +1851,93 @@ class DiagnosticsDeadzoneWriteTests(unittest.TestCase):
         shell._diag_deadzone_hydrated = False
         _capture(lambda: shell.apply_diagnostics_deadzone(StickDeadzones(1, 2, 3, 4)))
         self.assertEqual(service.writes, [])
+
+    def _sync(self, shell, deadzones, *, mounted: bool = True, shown=None) -> MagicMock:
+        shown = shown or StickDeadzones(0, 0, 0, 0)
+        fake = MagicMock()
+        fake.does_item_exist.return_value = mounted
+        fake.get_value.side_effect = {
+            live_verify._deadzone_slider_tag("left", "center"): shown.left_center,
+            live_verify._deadzone_slider_tag("right", "center"): shown.right_center,
+            live_verify._deadzone_slider_tag("left", "outer"): shown.left_outer,
+            live_verify._deadzone_slider_tag("right", "outer"): shown.right_outer,
+        }.get
+        with patch.object(live_verify, "dpg", fake):
+            live_verify.sync_deadzone_card(shell, deadzones)
+        return fake
+
+    def test_finished_read_replaces_values_a_profile_apply_changed(self) -> None:
+        shell, _service = self._shell(StickDeadzones(0, 0, 0, 0))
+        shell._diag_deadzone_hydrated = False
+        fresh = StickDeadzones(left_center=1, right_center=2, left_outer=3, right_outer=4)
+        fake = self._sync(shell, fresh)
+        self.assertEqual(
+            {call.args for call in fake.set_value.call_args_list},
+            {
+                (live_verify._deadzone_slider_tag("left", "center"), 1),
+                (live_verify._deadzone_slider_tag("right", "center"), 2),
+                (live_verify._deadzone_slider_tag("left", "outer"), 3),
+                (live_verify._deadzone_slider_tag("right", "outer"), 4),
+            },
+        )
+        self.assertTrue(all(c.kwargs == {"enabled": True} for c in fake.configure_item.call_args_list))
+        self.assertTrue(shell._diag_deadzone_hydrated)
+        self.assertEqual(shell._diag_deadzone_status_key, "idle")
+
+    def test_read_without_deadzones_locks_the_sliders_and_says_so(self) -> None:
+        shell, service = self._shell(StickDeadzones(0, 0, 0, 0))
+        fake = self._sync(shell, None)
+        fake.set_value.assert_not_called()
+        self.assertEqual(fake.configure_item.call_count, 4)
+        self.assertTrue(all(c.kwargs == {"enabled": False} for c in fake.configure_item.call_args_list))
+        self.assertEqual(shell._diag_deadzone_status_key, "unavailable")
+        _capture(lambda: shell.apply_diagnostics_deadzone(StickDeadzones(1, 2, 3, 4)))
+        self.assertEqual(service.writes, [])
+
+    def test_verified_status_only_outlives_a_read_of_the_same_values(self) -> None:
+        shell, _service = self._shell(StickDeadzones(0, 0, 0, 0))
+        written = StickDeadzones(5, 6, 7, 8)
+        shell._diag_deadzone_status_key = "verified"
+        self._sync(shell, written, shown=written)
+        self.assertEqual(shell._diag_deadzone_status_key, "verified")
+        self._sync(shell, StickDeadzones(1, 2, 3, 4), shown=written)
+        self.assertEqual(shell._diag_deadzone_status_key, "idle")
+
+    def test_newer_bulk_write_drops_the_queued_drag_it_replaces(self) -> None:
+        profile = empty_snapshot(deadzones=StickDeadzones(1, 2, 3, 4))
+        starts = {
+            "profile": lambda shell: shell._apply_wrapper_profile_snapshot(
+                "Apex", profile, include_device=False
+            ),
+            "restore": lambda shell: shell._prepare_controller_snapshot_for_restore(),
+        }
+        for name, start in starts.items():
+            with self.subTest(name):
+                shell, service = self._shell(StickDeadzones(0, 0, 0, 0))
+                shell._apply_snapshot_to_controller = MagicMock(return_value=ApplyResult())
+                shell.refresh_from_controller = MagicMock()
+                shell._attach_profile_apply_readback_verification = MagicMock(return_value=True)
+                self._queue_elapsed_deadzone_write(shell, StickDeadzones(9, 9, 9, 9))
+                _capture(lambda: start(shell))
+                _capture(shell._flush_slider_throttle)
+                self.assertEqual(service.writes, [])
+                # Nothing was sent, so the status must not say it was.
+                self.assertEqual(shell._diag_deadzone_status_key, "idle")
+
+    def test_profile_without_deadzones_keeps_the_queued_drag(self) -> None:
+        shell, _service = self._shell(StickDeadzones(0, 0, 0, 0))
+        self._queue_elapsed_deadzone_write(shell, StickDeadzones(9, 9, 9, 9))
+        shell._supersede_slider_writes(app_shell._slider_fields_in(empty_snapshot()))
+        self.assertEqual(shell._slider_throttle.peek_pending(), ["deadzones"])
+
+    def test_read_leaves_an_unmounted_card_or_a_settling_write_alone(self) -> None:
+        shell, _service = self._shell(StickDeadzones(0, 0, 0, 0))
+        self._sync(shell, None, mounted=False)
+        self.assertTrue(shell._diag_deadzone_hydrated)
+        self._queue_elapsed_deadzone_write(shell, StickDeadzones(9, 9, 9, 9))
+        fake = self._sync(shell, StickDeadzones(1, 2, 3, 4))
+        fake.set_value.assert_not_called()
+        fake.configure_item.assert_not_called()
 
     def test_leading_edge_writes_full_frame_without_readback(self) -> None:
         shell, service = self._shell(StickDeadzones(0, 0, 0, 0))

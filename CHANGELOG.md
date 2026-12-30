@@ -1,5 +1,32 @@
 # Changelog
 
+## v2.6.7 — Unreleased
+
+Fixes for settings being overwritten and for the app getting stuck. Release
+notes: [v2.6.7](docs/release-notes/RELEASE_NOTES_v2.6.7.md).
+
+- Changing the USB polling rate keeps the two values the controller stores
+  after it, instead of overwriting them.
+- A controller that stops answering can no longer leave the app stuck: each
+  write has a time limit, and a read that returns nothing counts as failed.
+- Live Verify's deadzone sliders follow the controller after every read, and an
+  edit still waiting to be sent can't undo a newer profile Apply, Restore or
+  Safe Import.
+- Restore points, the last-applied record and module records are saved in one
+  step, so an interrupted save can't leave half a file.
+- When the controller never answers, the app suggests checking for firmware
+  older than 1.18.
+- Health Check, Readiness Check and Module checks use the controller slot
+  chosen in Live Verify. The exported Health Report names the last-applied
+  profile.
+- Release builds stop if the shipped code contains known input-injection calls.
+- Unused code was removed.
+
+## v2.6.6 — 2026-11-03
+
+Security and privacy maintenance. Release notes:
+[v2.6.6](docs/release-notes/RELEASE_NOTES_v2.6.6.md).
+
 ## v2.6.4 — 2026-10-17
 
 Includes the maintenance changes listed under the unpublished v2.6.3 build

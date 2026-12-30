@@ -21,7 +21,6 @@ class LegacyStashTests(unittest.TestCase):
             self.assertFalse(dpg.does_item_exist("nav_legacy_buttons"))
             self.assertFalse(dpg.does_item_exist("nav_legacy_sticks"))
             self.assertFalse(dpg.does_item_exist("nav_legacy_triggers"))
-            self.assertFalse(dpg.does_item_exist("nav_legacy_lighting"))
         finally:
             dpg.destroy_context()
 

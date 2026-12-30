@@ -120,7 +120,10 @@ class ProfileStoreTests(unittest.TestCase):
         path = self.store.save(profile)
 
         profile.display_name = "V2-should-not-land"
-        with patch.object(Path, "replace", side_effect=OSError("simulated crash")):
+        with patch(
+            "zd_app.storage.atomic_write.os.replace",
+            side_effect=OSError("simulated crash"),
+        ):
             with self.assertRaises(OSError):
                 self.store.save(profile)
 

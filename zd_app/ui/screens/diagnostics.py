@@ -1307,10 +1307,6 @@ def _save_share_card(shell) -> None:
 
 
 def _build_developer_tab(shell) -> None:
-    # Home for the developer panels (gated behind the Developer toggle). The
-    # card fits its content (auto_resize_y) so it never grows an inner scrollbar;
-    # the screen-root page bar is the only fallback scroll if it exceeds the
-    # window.
     _build_raw_hid_section(shell)
 
 

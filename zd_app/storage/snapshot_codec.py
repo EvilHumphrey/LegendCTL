@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from zd_app.services.settings_service import (
@@ -42,35 +43,11 @@ _SUPPORTED_BUTTON_TARGET_VALUES: frozenset[int] = frozenset(
 
 
 def snapshot_to_dict(snapshot: ControllerSnapshot) -> dict[str, Any]:
+    """Serialize a :class:`ControllerSnapshot` using the explicit field table."""
+
     return {
-        "polling_rate": _enum_value(snapshot.polling_rate),
-        "vibration": _vibration_to_dict(snapshot.vibration),
-        "deadzones": _deadzones_to_dict(snapshot.deadzones),
-        "axis_inversion_left": _axis_inversion_to_dict(snapshot.axis_inversion_left),
-        "axis_inversion_right": _axis_inversion_to_dict(snapshot.axis_inversion_right),
-        "sensitivity_left": _sensitivity_to_dict(snapshot.sensitivity_left),
-        "sensitivity_right": _sensitivity_to_dict(snapshot.sensitivity_right),
-        "sensitivity_left_8point": _sensitivity_8point_to_dict(
-            snapshot.sensitivity_left_8point
-        ),
-        "sensitivity_right_8point": _sensitivity_8point_to_dict(
-            snapshot.sensitivity_right_8point
-        ),
-        "trigger_left": _trigger_to_dict(snapshot.trigger_left),
-        "trigger_right": _trigger_to_dict(snapshot.trigger_right),
-        "button_bindings": {
-            str(slot.value): _button_mapping_to_dict(mapping)
-            for slot, mapping in (snapshot.button_bindings or {}).items()
-        },
-        "lighting_zones": {
-            str(zone.value): _lighting_to_dict(settings)
-            for zone, settings in (snapshot.lighting_zones or {}).items()
-        },
-        "motion_settings": _motion_to_dict(snapshot.motion_settings),
-        "back_paddle_bindings": _back_paddle_bindings_to_dict(
-            snapshot.back_paddle_bindings
-        ),
-        "step_size": snapshot.step_size,
+        field_name: encoder(getattr(snapshot, field_name))
+        for field_name, encoder, _decoder in _SNAPSHOT_FIELD_SPECS
     }
 
 
@@ -97,48 +74,24 @@ def snapshot_from_dict(payload: dict[str, Any]) -> ControllerSnapshot:
 
 def _build_snapshot(payload: dict[str, Any]) -> ControllerSnapshot:
     # SECURITY BOUNDARY — deny-by-default allowlist. This reads ONLY the known
-    # snapshot keys below (each via an explicit ``payload.get`` / ``payload[...]``
-    # and a validating helper); every other key in a hostile or hand-edited
-    # profile is silently dropped because nothing here looks at it. This is what
-    # makes Safe Import safe: an automation/foreign key can never round-trip into
-    # a saved profile or the apply write-list. NEVER refactor this to splat the
-    # payload (``ControllerSnapshot(**payload)`` / ``payload | defaults``) or to
-    # iterate arbitrary keys — that would turn deny-by-default into
-    # allow-by-default and breach the boundary. New fields get an explicit line.
+    # snapshot keys listed in ``_SNAPSHOT_FIELD_SPECS`` (each via an explicit
+    # ``payload.get(field_name)`` and a validating decoder); every other key in
+    # a hostile or hand-edited profile is silently dropped because nothing here
+    # looks at it. This is what makes Safe Import safe: an automation/foreign
+    # key can never round-trip into a saved profile or the apply write-list.
+    # NEVER refactor this to iterate arbitrary ``payload`` keys or splat raw
+    # ``payload`` — that would turn deny-by-default into allow-by-default and
+    # breach the boundary. New fields must be added explicitly to
+    # ``_SNAPSHOT_FIELD_SPECS``.
     if not isinstance(payload, dict):
         raise ValueError(
             f"snapshot must be a JSON object, got {type(payload).__name__}"
         )
-    return ControllerSnapshot(
-        polling_rate=_enum_from(PollingRate, payload.get("polling_rate")),
-        vibration=_vibration_from_dict(payload.get("vibration")),
-        deadzones=_deadzones_from_dict(payload.get("deadzones")),
-        axis_inversion_left=_axis_inversion_from_dict(payload.get("axis_inversion_left")),
-        axis_inversion_right=_axis_inversion_from_dict(payload.get("axis_inversion_right")),
-        sensitivity_left=_sensitivity_from_dict(payload.get("sensitivity_left")),
-        sensitivity_right=_sensitivity_from_dict(payload.get("sensitivity_right")),
-        sensitivity_left_8point=_sensitivity_8point_from_dict(
-            payload.get("sensitivity_left_8point")
-        ),
-        sensitivity_right_8point=_sensitivity_8point_from_dict(
-            payload.get("sensitivity_right_8point")
-        ),
-        trigger_left=_trigger_from_dict(payload.get("trigger_left")),
-        trigger_right=_trigger_from_dict(payload.get("trigger_right")),
-        button_bindings={
-            ButtonSlot(_int_key(slot_key)): _button_mapping_from_dict(mapping_dict)
-            for slot_key, mapping_dict in (payload.get("button_bindings") or {}).items()
-        },
-        lighting_zones={
-            LightingZone(_int_key(zone_key)): _lighting_from_dict(settings_dict)
-            for zone_key, settings_dict in (payload.get("lighting_zones") or {}).items()
-        },
-        motion_settings=_motion_from_dict(payload.get("motion_settings")),
-        back_paddle_bindings=_back_paddle_bindings_from_dict(
-            payload.get("back_paddle_bindings")
-        ),
-        step_size=_step_size_from(payload.get("step_size")),
-    )
+    decoded = {
+        field_name: decoder(payload.get(field_name))
+        for field_name, _encoder, decoder in _SNAPSHOT_FIELD_SPECS
+    }
+    return ControllerSnapshot(**decoded)
 
 
 def _enum_value(value: Any) -> Any:
@@ -184,6 +137,16 @@ def _int_key(raw: Any) -> int:
     return value
 
 
+def _bounded_int(value: Any, name: str, lo: int, hi: int) -> int:
+    """Validate that ``value`` is a non-bool int within ``[lo, hi]``."""
+
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an int in [{lo}, {hi}], got {value!r}")
+    if value < lo or value > hi:
+        raise ValueError(f"{name} must be in [{lo}, {hi}], got {value!r}")
+    return value
+
+
 def _percent(value: Any, name: str) -> int:
     """Reject an imported value that is not an int in [0, 100].
 
@@ -192,11 +155,7 @@ def _percent(value: Any, name: str) -> int:
     the profile gracefully.
     """
 
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{name} must be an int in [0, 100], got {value!r}")
-    if value < 0 or value > 100:
-        raise ValueError(f"{name} must be in [0, 100], got {value!r}")
-    return value
+    return _bounded_int(value, name, 0, 100)
 
 
 def _byte(value: Any, name: str) -> int:
@@ -205,11 +164,7 @@ def _byte(value: Any, name: str) -> int:
     Mirrors ``settings_service._validate_byte_int`` but raises ``ValueError``.
     """
 
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{name} must be an int in [0, 255], got {value!r}")
-    if value < 0 or value > 255:
-        raise ValueError(f"{name} must be in [0, 255], got {value!r}")
-    return value
+    return _bounded_int(value, name, 0, 255)
 
 
 def _step_size_from(raw: Any) -> int | None:
@@ -217,11 +172,7 @@ def _step_size_from(raw: Any) -> int | None:
 
     if raw is None:
         return None
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        raise ValueError(f"step_size must be an int in [1, 255], got {raw!r}")
-    if raw < 1 or raw > 255:
-        raise ValueError(f"step_size must be in [1, 255], got {raw!r}")
-    return raw
+    return _bounded_int(raw, "step_size", 1, 255)
 
 
 def _vibration_to_dict(settings: VibrationSettings | None) -> dict[str, Any] | None:
@@ -314,22 +265,36 @@ def _axis_inversion_from_dict(payload: dict[str, Any] | None) -> AxisInversion |
     )
 
 
-def _sensitivity_to_dict(anchors: SensitivityAnchorTuple | None) -> list[dict[str, Any]] | None:
+def _anchors_to_dict(
+    anchors: tuple[SensitivityAnchor, ...] | None,
+) -> list[dict[str, Any]] | None:
     if anchors is None:
         return None
     return [{"x": anchor.x, "y": anchor.y} for anchor in anchors]
 
 
-def _sensitivity_from_dict(payload: list[dict[str, Any]] | None) -> SensitivityAnchorTuple | None:
+def _anchors_from_dict(
+    payload: list[dict[str, Any]] | None,
+    *,
+    field_prefix: str,
+) -> tuple[SensitivityAnchor, ...] | None:
     if payload is None:
         return None
     return tuple(
         SensitivityAnchor(
-            x=_percent(anchor["x"], "sensitivity.x"),
-            y=_percent(anchor["y"], "sensitivity.y"),
+            x=_percent(anchor["x"], f"{field_prefix}.x"),
+            y=_percent(anchor["y"], f"{field_prefix}.y"),
         )
         for anchor in payload
-    )  # type: ignore[return-value]
+    )
+
+
+def _sensitivity_to_dict(anchors: SensitivityAnchorTuple | None) -> list[dict[str, Any]] | None:
+    return _anchors_to_dict(anchors)
+
+
+def _sensitivity_from_dict(payload: list[dict[str, Any]] | None) -> SensitivityAnchorTuple | None:
+    return _anchors_from_dict(payload, field_prefix="sensitivity")  # type: ignore[return-value]
 
 
 def _sensitivity_8point_to_dict(
@@ -343,9 +308,7 @@ def _sensitivity_8point_to_dict(
     8-point-capable, or a pre-1.2.9 profile) passes straight through.
     """
 
-    if anchors is None:
-        return None
-    return [{"x": anchor.x, "y": anchor.y} for anchor in anchors]
+    return _anchors_to_dict(anchors)
 
 
 def _sensitivity_8point_from_dict(
@@ -362,15 +325,7 @@ def _sensitivity_8point_from_dict(
     backward-compatibly with ``sensitivity_*_8point = None``.
     """
 
-    if payload is None:
-        return None
-    return tuple(
-        SensitivityAnchor(
-            x=_percent(anchor["x"], "sensitivity_8point.x"),
-            y=_percent(anchor["y"], "sensitivity_8point.y"),
-        )
-        for anchor in payload
-    )  # type: ignore[return-value]
+    return _anchors_from_dict(payload, field_prefix="sensitivity_8point")  # type: ignore[return-value]
 
 
 def _trigger_to_dict(settings: TriggerSettings | None) -> dict[str, Any] | None:
@@ -516,3 +471,54 @@ def _rgb_from_dict(payload: dict[str, Any]) -> RgbColor:
         g=_byte(payload["g"], "rgb.g"),
         b=_byte(payload["b"], "rgb.b"),
     )
+
+
+def _enum_map_to_dict(
+    mapping: dict[Any, Any] | None,
+    value_encoder: Callable[[Any], Any],
+) -> dict[str, Any]:
+    return {
+        str(key.value): value_encoder(val)
+        for key, val in (mapping or {}).items()
+    }
+
+
+def _enum_map_from_dict(
+    payload: dict[str, Any] | None,
+    key_enum_cls: type,
+    value_decoder: Callable[[Any], Any],
+) -> dict[Any, Any]:
+    return {
+        key_enum_cls(_int_key(raw_key)): value_decoder(raw_val)
+        for raw_key, raw_val in (payload or {}).items()
+    }
+
+
+# Explicit allowlist of ControllerSnapshot fields: (key, encoder, decoder).
+# Keeps serialization and deny-by-default deserialization in lockstep.
+_SNAPSHOT_FIELD_SPECS: tuple[tuple[str, Callable[[Any], Any], Callable[[Any], Any]], ...] = (
+    ("polling_rate", _enum_value, lambda raw: _enum_from(PollingRate, raw)),
+    ("vibration", _vibration_to_dict, _vibration_from_dict),
+    ("deadzones", _deadzones_to_dict, _deadzones_from_dict),
+    ("axis_inversion_left", _axis_inversion_to_dict, _axis_inversion_from_dict),
+    ("axis_inversion_right", _axis_inversion_to_dict, _axis_inversion_from_dict),
+    ("sensitivity_left", _sensitivity_to_dict, _sensitivity_from_dict),
+    ("sensitivity_right", _sensitivity_to_dict, _sensitivity_from_dict),
+    ("sensitivity_left_8point", _sensitivity_8point_to_dict, _sensitivity_8point_from_dict),
+    ("sensitivity_right_8point", _sensitivity_8point_to_dict, _sensitivity_8point_from_dict),
+    ("trigger_left", _trigger_to_dict, _trigger_from_dict),
+    ("trigger_right", _trigger_to_dict, _trigger_from_dict),
+    (
+        "button_bindings",
+        lambda val: _enum_map_to_dict(val, _button_mapping_to_dict),
+        lambda raw: _enum_map_from_dict(raw, ButtonSlot, _button_mapping_from_dict),
+    ),
+    (
+        "lighting_zones",
+        lambda val: _enum_map_to_dict(val, _lighting_to_dict),
+        lambda raw: _enum_map_from_dict(raw, LightingZone, _lighting_from_dict),
+    ),
+    ("motion_settings", _motion_to_dict, _motion_from_dict),
+    ("back_paddle_bindings", _back_paddle_bindings_to_dict, _back_paddle_bindings_from_dict),
+    ("step_size", lambda val: val, _step_size_from),
+)

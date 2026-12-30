@@ -137,7 +137,7 @@ def _section_device(report: HealthReport) -> str:
         "| --- | --- |",
         f"| Controller | {controller} |",
         f"| Configured polling rate | {polling} |",
-        f"| Active profile | {profile} |",
+        f"| Last-applied profile | {profile} |",
     ]
     return "\n".join(lines)
 

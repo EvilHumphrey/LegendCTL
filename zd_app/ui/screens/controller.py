@@ -26,9 +26,9 @@ from zd_app.services.settings_service import (
 
 POLLING_RATE_ITEMS = ["250Hz", "500Hz", "1000Hz", "2000Hz", "4000Hz", "8000Hz"]
 # Safe placeholder for the polling-rate combo BEFORE a real device read hydrates
-# it (and the fallback whenever the device's current rate is unknown). 1000 Hz is
-# supported on every firmware revision; 8000 Hz requires controller fw v1.18+, so
-# it must never be the value we silently nudge an as-yet-unread device toward.
+# it (and the fallback whenever the device's current rate is unknown). 8000 Hz
+# requires controller fw v1.18+, so it must never be the value we silently nudge an
+# as-yet-unread device toward.
 # Once a read lands, _hydrate_polling_rate replaces this with the device's actual
 # rate (see app_shell.AppShell._hydrate_polling_rate).
 POLLING_RATE_DEFAULT_LABEL = "1000Hz"

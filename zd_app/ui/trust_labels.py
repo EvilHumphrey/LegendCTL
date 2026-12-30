@@ -1,8 +1,4 @@
-"""Shared user-facing trust labels.
-
-UI-tier labels live here. The DPG-free ``gate_decision_label`` was moved to
-``zd_app.i18n.labels`` so services can call it without a UI dependency.
-"""
+"""Shared user-facing trust labels for connection state and onboard config status."""
 
 from __future__ import annotations
 

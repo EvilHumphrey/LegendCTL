@@ -14,7 +14,6 @@ from __future__ import annotations
 import ntpath
 import unittest
 
-from zd_app.protocol import preflight_visibility
 from zd_app.services import (
     host_environment,
     official_app_summary_service,
@@ -36,7 +35,6 @@ class SystemExePathTests(unittest.TestCase):
         self._assert_system32_exe(host_environment._TASKLIST_EXE, "tasklist.exe")
 
     def test_powershell_paths_absolute_under_system32(self) -> None:
-        self._assert_system32_exe(preflight_visibility._POWERSHELL_EXE, "powershell.exe")
         self._assert_system32_exe(
             official_app_summary_service._POWERSHELL_EXE, "powershell.exe"
         )

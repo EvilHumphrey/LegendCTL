@@ -271,6 +271,10 @@ _HOME_ROOTS = ("users", "home")
 # shapes"). The reducer treats ``$LOCALAPPDATA`` / ``$env:USERPROFILE`` as an
 # env-var root: an app-data marker still collapses to ``<APP_DATA>``, otherwise
 # the env-rooted path drops its (un-vettable) tail to a placeholder.
+_HOME_ENV_VARS = r"USERPROFILE|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA"
+_PCT_ENV_ANCHOR = rf"%(?:{_HOME_ENV_VARS})%[\\/]"
+_DOLLAR_ENV_ANCHOR = rf"\$(?:env:)?\{{?(?:{_HOME_ENV_VARS})\}}?[\\/]"
+
 _PATH_ANCHOR = (
     r"(?:[A-Za-z]:[\\/]"
     r"|\\\\"
@@ -278,8 +282,9 @@ _PATH_ANCHOR = (
     r"|/(?:Users|home)[. ]*/"
     r"|[\\/](?:Users|home)[. ]*[\\/]"
     r"|~[\\/]"
-    r"|%(?:USERPROFILE|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA)%[\\/]"
-    r"|\$(?:env:)?\{?(?:USERPROFILE|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA)\}?[\\/])"
+    + r"|" + _PCT_ENV_ANCHOR
+    + r"|" + _DOLLAR_ENV_ANCHOR
+    + r")"
 )
 # The body runs up to either a *real* terminator — a double quote, an angle
 # bracket, a pipe, a tab, or a line boundary (the chars that are **illegal in a
@@ -321,7 +326,18 @@ _PATH_ANCHOR = (
 # look-behind, a run with no following anchor is rescanned at every character,
 # making a long pasted note quadratic. Later positions in the same run cannot
 # find a different following anchor, so skipping them preserves token boundaries.
-_PATH_BODY = r"(?:(?!(?<![^\S\r\n\t])[^\S\r\n\t]+" + _PATH_ANCHOR + r")[^\"<>|\r\n\t])*"
+def _make_path_body(anchor: str, *, extra_neg_lookahead: str = "") -> str:
+    """Build the tempered path-body regex that stops before the next path anchor."""
+    return (
+        r"(?:"
+        + extra_neg_lookahead
+        + r"(?!(?<![^\S\r\n\t])[^\S\r\n\t]+"
+        + anchor
+        + r")[^\"<>|\r\n\t])*"
+    )
+
+
+_PATH_BODY = _make_path_body(_PATH_ANCHOR)
 _PATH_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])" + _PATH_ANCHOR + _PATH_BODY,
     re.IGNORECASE,
@@ -374,8 +390,8 @@ _PATH_ANCHOR_RE = re.compile(_PATH_ANCHOR, re.IGNORECASE)
 # is free to omit both ambiguous alternatives.
 _SECOND_PATH_ANCHOR_RE = re.compile(
     r"[A-Za-z]:(?:\\|/(?!/))"
-    r"|(?<![\\/])%(?:USERPROFILE|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA)%[\\/]"
-    r"|(?<![\\/])\$(?:env:)?\{?(?:USERPROFILE|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA)\}?[\\/]",
+    + r"|(?<![\\/])" + _PCT_ENV_ANCHOR
+    + r"|(?<![\\/])" + _DOLLAR_ENV_ANCHOR,
     re.IGNORECASE,
 )
 
@@ -392,8 +408,8 @@ _SECOND_PATH_ANCHOR_RE = re.compile(
 # directory merely *named* like an unrelated env var (e.g. ``%TEMP%``) is not
 # treated as a home re-root.
 _ENV_ROOT_RE = re.compile(
-    r"%(?P<pct>USERPROFILE|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA)%"
-    r"|\$(?:env:)?\{?(?P<dollar>USERPROFILE|HOMEPATH|HOMEDRIVE|APPDATA|LOCALAPPDATA)\}?"
+    rf"%(?P<pct>{_HOME_ENV_VARS})%"
+    rf"|\$(?:env:)?\{{?(?P<dollar>{_HOME_ENV_VARS})\}}?"
     r"|~",
     re.IGNORECASE,
 )
@@ -432,6 +448,14 @@ def _current_home_prefixes() -> tuple[str, ...]:
         return ()
 
 
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _is_windows_path(value: str) -> bool:
+    """Return True if ``value`` starts with a Windows drive or UNC prefix."""
+    return bool(_WINDOWS_DRIVE_RE.match(value) or value.startswith(("//", "\\\\")))
+
+
 def _normalized_home_prefixes(prefixes: tuple[str, ...]) -> tuple[str, ...]:
     normalized: set[str] = set()
     for value in prefixes:
@@ -441,7 +465,7 @@ def _normalized_home_prefixes(prefixes: tuple[str, ...]) -> tuple[str, ...]:
         extended = _EXT_LEN_PREFIX_RE.match(value)
         if extended:
             value = ("//" if extended.group("unc") else "") + value[extended.end():]
-        windows = bool(re.match(r"^[A-Za-z]:[\\/]", value) or value.startswith(("//", "\\\\")))
+        windows = _is_windows_path(value)
         if windows:
             value = value.replace("\\", "/")
         pure = PureWindowsPath(value) if windows else PurePosixPath(value)
@@ -469,7 +493,7 @@ def _home_path_patterns(prefixes: tuple[str, ...]) -> _PathPatterns:
     """Bound compiled patterns by the normalized context, never by first use."""
     patterns: list[str] = []
     for prefix in prefixes:
-        windows = bool(re.match(r"^[a-z]:/", prefix) or prefix.startswith("//"))
+        windows = _is_windows_path(prefix)
         comps = [c for c in prefix.split("/") if c]
         if windows:
             # Backslash runs include JSON/repr escaping. Optional namespace
@@ -494,11 +518,10 @@ def _home_path_patterns(prefixes: tuple[str, ...]) -> _PathPatterns:
     # pass through unless lexical normalization reaches a known home.
     posix = r"|(?<![\\/])/(?!/)" if custom_posix else ""
     anchor = "(?:" + home + "|" + _PATH_ANCHOR + posix + ")"
-    body = r"(?:(?!(?<![^\S\r\n\t])[^\S\r\n\t]+" + anchor + r")[^\"<>|\r\n\t])*"
-    if custom_posix:
-        # Comma/repr-separated POSIX siblings must be scanned independently,
-        # including alternate spellings which do not start with a home prefix.
-        body = r"(?:(?!(?<=[,;'()\]])/)(?!(?<![^\S\r\n\t])[^\S\r\n\t]+" + anchor + r")[^\"<>|\r\n\t])*"
+    # Comma/repr-separated POSIX siblings must be scanned independently,
+    # including alternate spellings which do not start with a home prefix.
+    extra_lookahead = r"(?!(?<=[,;'()\]])/)" if custom_posix else ""
+    body = _make_path_body(anchor, extra_neg_lookahead=extra_lookahead)
     token = r"(?<![A-Za-z0-9_])" + anchor + body
     if custom_posix:
         # Recognize complete URLs before looking for POSIX candidate starts
@@ -629,11 +652,7 @@ def _is_reroot_run(run: str) -> bool:
     root) this function exists to remove.
     """
 
-    if len(run) >= 2:
-        return True
-    if run.count("/") >= 2:
-        return True
-    return False
+    return len(run) >= 2 or run.count("/") >= 2
 
 
 def _tail_before_reanchor(
@@ -682,15 +701,23 @@ def _tail_before_reanchor(
     """
 
     for k, comp in enumerate(tail_comps):
-        if comp == "..":
-            return tail_comps[:k]
-        if _is_home_root(comp):
-            return tail_comps[:k]
-        if _is_reroot_run(tail_sep_runs[k]):
-            return tail_comps[:k]
-        if _env_root_placeholder(comp) is not None:
+        if (
+            comp == ".."
+            or _is_home_root(comp)
+            or _is_reroot_run(tail_sep_runs[k])
+            or _env_root_placeholder(comp) is not None
+        ):
             return tail_comps[:k]
     return tail_comps
+
+
+def _safe_tail_basename(tail_comps: list[str], tail_sep_runs: list[str]) -> str:
+    """Trim ``tail_comps`` at any re-root and return the safe basename or ``<HOME>``."""
+    safe_tail = [
+        c for c in _tail_before_reanchor(tail_comps, tail_sep_runs)
+        if c not in (".", "")
+    ]
+    return safe_tail[-1] if safe_tail else HOME_PLACEHOLDER
 
 
 def _reduce_single_path_token(token: str, home_re: re.Pattern[str] | None = None) -> str:
@@ -764,9 +791,7 @@ def _reduce_single_path_token(token: str, home_re: re.Pattern[str] | None = None
             )
 
     if actual_home is not None:
-        safe_tail = _tail_before_reanchor(comps, sep_runs)
-        safe_tail = [c for c in safe_tail if c not in (".", "")]
-        return safe_tail[-1] if safe_tail else HOME_PLACEHOLDER
+        return _safe_tail_basename(comps, sep_runs)
 
     # 3) Env-var / tilde-rooted path with NO marker → bare placeholder, tail
     #    DROPPED. A leading %USERPROFILE% / $env:APPDATA / ~ expands to a dir
@@ -809,11 +834,7 @@ def _reduce_single_path_token(token: str, home_re: re.Pattern[str] | None = None
                 j += 1
             if j >= len(rest):
                 return HOME_PLACEHOLDER      # bare home (only no-ops after root)
-            safe_tail = _tail_before_reanchor(rest[j + 1:], rest_runs[j + 1:])
-            safe_tail = [c for c in safe_tail if c not in (".", "")]
-            if safe_tail:
-                return safe_tail[-1]        # basename, username already excluded
-            return HOME_PLACEHOLDER         # path was the bare home directory
+            return _safe_tail_basename(rest[j + 1:], rest_runs[j + 1:])
 
     # 5) Any other drive/UNC path → basename.
     return comps[-1]
@@ -920,10 +941,12 @@ def scrub_value(value: object, *, home_prefixes: tuple[str, ...] | None = None) 
     return scrub_paths(text, home_prefixes=home_prefixes)
 
 
+_INSTANCE_ID_HEAD = r"(?:[A-Za-z0-9_]+\\)?VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4}"
+
 _INSTANCE_ID_INLINE_RE = re.compile(
     # The model head must begin a token, not an embedded product/name fragment
     # such as AVID_413D&PID_2104#REV-A. Delimiters and escaped paths still match.
-    r"(?<![A-Za-z0-9_])(?:[A-Za-z0-9_]+\\)?VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4}"
+    r"(?<![A-Za-z0-9_])" + _INSTANCE_ID_HEAD
     # Interface qualifiers include MI, IG, Col and REV, and can be combined.
     # Recognize qualifier chains only with a following instance separator/tail;
     # do not maintain an incomplete allowlist of hardware qualifier spellings.
@@ -938,7 +961,7 @@ _INSTANCE_ID_INLINE_RE = re.compile(
     # https://learn.microsoft.com/windows-hardware/drivers/kernel/irp-mn-query-id
     # A standalone interface hardware ID (for example &MI_02 with no instance
     # separator) is model-level evidence and must retain its qualifier.
-    r"(?:(?:&[0-9A-Za-z_]+)*[\\/#][\x21-\x2b\x2d-\x7f]+)?",
+    + r"(?:(?:&[0-9A-Za-z_]+)*[\\/#][\x21-\x2b\x2d-\x7f]+)?",
     re.IGNORECASE,
 )
 
@@ -1034,10 +1057,7 @@ def sanitize_shareable_json(value: Any, *, home_prefixes: tuple[str, ...] | None
     raise TypeError(f"unsupported shareable JSON value: {type(value).__name__}")
 
 
-_INSTANCE_ID_HEAD_RE = re.compile(
-    r"(?:[A-Za-z0-9_]+\\)?VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4}",
-    re.IGNORECASE,
-)
+_INSTANCE_ID_HEAD_RE = re.compile(_INSTANCE_ID_HEAD, re.IGNORECASE)
 
 
 def _truncate_instance_id(match: "re.Match[str]") -> str:

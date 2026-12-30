@@ -218,8 +218,8 @@ class _Recorder:
         return self._clock_value
 
 
-def _make_service(rec: _Recorder) -> SettingsService:
-    return SettingsService(
+def _make_service(rec: _Recorder, *, polling_read: bool = True) -> SettingsService:
+    service = SettingsService(
         enumerate_paths=rec.enumerate_paths,
         open_write_handle=rec.open_write_handle,
         open_read_write_handle=rec.open_read_write_handle,
@@ -229,6 +229,11 @@ def _make_service(rec: _Recorder) -> SettingsService:
         clock=rec.clock,
         sleep=rec.sleep,
     )
+    if polling_read:
+        # As if this connection had read the polling rate already, so that a test
+        # about writes in general sees only its own write.
+        service._polling_rate_suffix = POLLING_RATE_SUFFIX
+    return service
 
 
 class _ScriptedReadResponse:
@@ -1969,7 +1974,7 @@ class TestSetPollingRate(unittest.TestCase):
         self.assertEqual(result.rate, PollingRate.HZ_2000)
         self.assertIsNone(result.error_code)
         self.assertIsNone(result.bytes_written)
-        self.assertEqual(result.payload_hex, "001055aa511100040202" + ("00" * 55))
+        self.assertIsNone(result.payload_hex)
         self.assertEqual(rec.events, [("enumerate_paths",)])
 
     def test_set_when_open_fails_surfaces_open_error(self) -> None:
@@ -2071,12 +2076,147 @@ class TestSetPollingRate(unittest.TestCase):
         self.assertFalse(service.is_started)
 
     def test_elapsed_ms_uses_injected_clock(self) -> None:
-        rec = _Recorder(clock_ticks=[10.0, 10.017])
+        rec = _Recorder(clock_ticks=[10.0, 10.005, 10.012, 10.017])
         service = _make_service(rec)
 
         result = service.set_polling_rate(PollingRate.HZ_2000)
 
         self.assertEqual(result.elapsed_ms, 17)
+
+
+class TestPollingRateKeepsTheOtherRates(unittest.TestCase):
+    """The controller stores two more bytes after the USB rate. A write sets all three."""
+
+    def _sent(self, rec) -> list[bytes]:
+        return [
+            event[2]
+            for event in rec.events
+            if event[0] == "write_file" and event[2][1:5] == MAGIC_WRITE_PREFIX
+        ]
+
+    def test_sends_back_what_was_last_read(self) -> None:
+        rec = _Recorder(
+            read_results=[
+                _make_read_response(payload=bytes([5, 1, 3])),
+                _make_read_response(payload=bytes([5, 4, 6])),
+            ]
+        )
+        service = _make_service(rec, polling_read=False)
+        service.get_polling_rate()
+        service.get_polling_rate()
+        service.set_polling_rate(PollingRate.HZ_2000)
+
+        self.assertEqual([p[7:11] for p in self._sent(rec)], [bytes([4, 4, 6, 0])])
+
+    def test_reads_first_when_this_connection_has_not(self) -> None:
+        rec = _Recorder(
+            read_results=[
+                _make_read_response(payload=bytes([5, 1, 3])),
+                _make_read_response(payload=bytes([5, 0, 9])),
+            ]
+        )
+        service = _make_service(rec, polling_read=False)
+        for expected in ([4, 1, 3], [4, 0, 9]):  # A new connection reads again.
+            result = service.set_polling_rate(PollingRate.HZ_2000)
+            self.assertEqual(result.outcome, SetPollingRateOutcome.OK)
+            self.assertEqual(list(self._sent(rec)[-1][7:10]), expected)
+            service.stop()
+
+    def test_keeps_them_even_if_the_current_usb_rate_is_unknown(self) -> None:
+        rec = _Recorder(read_results=[_make_read_response(payload=bytes([9, 1, 3]))])
+        service = _make_service(rec, polling_read=False)
+        service.set_polling_rate(PollingRate.HZ_2000)
+        self.assertEqual(list(self._sent(rec)[0][7:10]), [4, 1, 3])
+
+    def test_sends_nothing_if_they_cannot_be_read(self) -> None:
+        for failure in (TimeoutError("no reply"), SettingsServiceError("bad reply"), OSError(5, "x")):
+            with self.subTest(failure=failure):
+                rec = _Recorder(read_results=[failure] * 9)
+                service = _make_service(rec, polling_read=False)
+                result = service.set_polling_rate(PollingRate.HZ_2000)
+                self.assertEqual(result.outcome, SetPollingRateOutcome.WRITE_FAILED)
+                self.assertIsNone(result.payload_hex)
+                self.assertEqual(self._sent(rec), [])
+
+    def test_a_missing_controller_is_still_reported_as_missing(self) -> None:
+        for paths, outcome in (
+            ([], SetPollingRateOutcome.DEVICE_NOT_FOUND),
+            ([_FAKE_PATH, _FAKE_PATH.replace("fake", "other")], SetPollingRateOutcome.AMBIGUOUS_DEVICE),
+        ):
+            with self.subTest(outcome=outcome):
+                rec = _Recorder(paths=paths)
+                service = _make_service(rec, polling_read=False)
+                self.assertEqual(service.set_polling_rate(PollingRate.HZ_2000).outcome, outcome)
+                self.assertFalse(any(e[0] == "write_file" for e in rec.events))
+
+    def test_a_reply_from_an_ended_connection_is_not_remembered(self) -> None:
+        rec = _Recorder()
+        service = _make_service(rec, polling_read=False)
+
+        def reply_then_end(*_args, **_kwargs) -> bytes:
+            service.stop()
+            return _make_read_response(payload=bytes([5, 1, 3]))
+
+        with mock.patch.object(service, "_read_response", reply_then_end):
+            service.get_polling_rate()
+        self.assertIsNone(service._polling_rate_suffix)
+
+    def test_a_swap_during_the_write_never_sends_them_to_the_other_controller(self) -> None:
+        """The first controller's bytes must not reach one that replaces it."""
+
+        other = _FAKE_PATH.replace("fake", "other")
+        for already_read in (True, False):
+            for swap_before in ("_execute_write_admitted", "_acquire_io_lease"):
+                with self.subTest(already_read=already_read, swap_before=swap_before):
+                    rec = _Recorder(
+                        read_results=[_make_read_response(payload=bytes([5, 1, 3]))]
+                        + [_make_read_response(payload=bytes([5, 7, 7]))] * 3
+                    )
+                    service = _make_service(rec, polling_read=False)
+                    if already_read:
+                        service.get_polling_rate()
+                    original = getattr(service, swap_before)
+                    swapped = []
+
+                    def swap_then_run(*args, _run=original, **kwargs):
+                        admission = kwargs.get("required_admission") or args[0]
+                        if not swapped and not admission.read_write:
+                            swapped.append(True)
+                            service.stop()
+                            rec.paths = [other]
+                            self.assertEqual(service.start(), SetPollingRateOutcome.OK)
+                            service.get_polling_rate()
+                        return _run(*args, **kwargs)
+
+                    with mock.patch.object(service, swap_before, swap_then_run):
+                        result = service.set_polling_rate(PollingRate.HZ_2000)
+
+                    self.assertTrue(swapped)
+                    self.assertEqual(service.target_path, other)
+                    self.assertEqual(result.outcome, SetPollingRateOutcome.WRITE_FAILED)
+                    self.assertEqual(self._sent(rec), [])
+
+    def test_a_swap_during_the_first_read_sends_nothing(self) -> None:
+        rec = _Recorder()
+        service = _make_service(rec, polling_read=False)
+        original = service.get_polling_rate
+
+        def swap_then_read():
+            service.stop()
+            rec.paths = [_FAKE_PATH.replace("fake", "other")]
+            service.start()
+            return original()
+
+        with mock.patch.object(service, "get_polling_rate", swap_then_read):
+            result = service.set_polling_rate(PollingRate.HZ_2000)
+
+        self.assertIsNotNone(service._polling_rate_suffix)  # The new controller's own.
+        self.assertEqual(result.outcome, SetPollingRateOutcome.WRITE_FAILED)
+        self.assertEqual(self._sent(rec), [])
+
+    def test_refuses_a_malformed_suffix(self) -> None:
+        with self.assertRaises(ValueError):
+            build_polling_rate_payload(PollingRate.HZ_250, b"\x02")
 
 
 class TestGetPollingRate(unittest.TestCase):
@@ -5603,6 +5743,7 @@ class TestSettingsServiceCleanup(unittest.TestCase):
 
         service.set_polling_rate(PollingRate.HZ_2000)
         service.stop()
+        service._polling_rate_suffix = POLLING_RATE_SUFFIX  # Read again.
         service.set_polling_rate(PollingRate.HZ_8000)
 
         self.assertEqual(

@@ -364,8 +364,6 @@ too; the build falls back to ZIP-only when Inno isn't present.
 
 Full technical architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Short map:
 
-- `zd_app/protocol/` — stable HID protocol layer (interface enumeration, two-handle
-  session helpers, preflight checks). Production code; shipped in the dist.
 - `zd_app/services/` — business logic, zero UI imports: settings transport + apply
   coordinator (per-field write outcomes, firmware-quirk trailers, and best-effort
   verify/retry setters for step size and lighting zones), restore points, snapshot

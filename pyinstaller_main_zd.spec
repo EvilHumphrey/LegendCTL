@@ -17,7 +17,6 @@ datas = [
     ("assets/fonts/*.otf", "assets/fonts"),
     ("assets/licenses/*.txt", "assets/licenses"),
     ("zd_app/i18n/locales/*.json", "zd_app/i18n/locales"),
-    ("zd_app/protocol/probe_official_connection_state.ps1", "zd_app/protocol"),
     ("LICENSE", "."),
     ("NOTICE", "."),
 ]

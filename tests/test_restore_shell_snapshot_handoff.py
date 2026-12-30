@@ -13,7 +13,10 @@ from tests.test_restore_points_screen import _acknowledge_identity, _rp
 from zd_app.i18n import set_locale, t
 from zd_app.services._log_entry import LogEntry, render_log_message
 from zd_app.services.device_service import DeviceService
-from zd_app.services.restore_point_service import _build_restore_preview
+from zd_app.services.restore_point_service import (
+    ControllerPresenceChangedError,
+    _build_restore_preview,
+)
 from zd_app.services.settings_service import (
     BackPaddleBinding,
     MacroSlot,
@@ -326,6 +329,44 @@ class RestoreShellSnapshotHandoffTests(unittest.TestCase):
         self.assertFalse(state.identity_unknown_acknowledged)
         self.assertEqual(state.view, restore_points.VIEW_DETAIL)
         self.assertIn(t("apply.device_changed_after_write"), values["footer_status_text"])
+
+    def test_restore_ended_by_a_write_timeout_does_not_claim_a_controller_swap(self) -> None:
+        for before_write, key in (
+            (False, "apply.not_responding_after_write"),
+            (True, "apply.not_responding_nothing_applied"),
+        ):
+            with self.subTest(before_write=before_write):
+                shell, service, values = self.footer_shell()
+                shell.settings_service = SimpleNamespace(write_timed_out=True)
+                service.restore.side_effect = ControllerPresenceChangedError(
+                    writes_may_have_occurred=not before_write
+                )
+                restore_points._execute_restore(shell)
+
+                self.assertIn(t(key), values["footer_status_text"])
+                status = shell.restore_points_screen_state.status_text
+                self.assertEqual(status, t(key))
+
+    def test_a_real_swap_after_a_write_timeout_is_still_reported_as_a_swap(self) -> None:
+        shell, service, values = self.footer_shell()
+        shell.settings_service = SimpleNamespace(
+            write_timed_out=True, stop=lambda: None
+        )
+        jobs = []
+        shell._hid_executor = lambda job, done: jobs.append((job, done))
+        service.restore.side_effect = ControllerPresenceChangedError(
+            writes_may_have_occurred=True
+        )
+        restore_points._execute_restore(shell)
+        job, done = jobs.pop()
+        outcome = shell._call_hid_job(job)
+        shell.device_service.state.stable_identifier = "controller-b"
+        done(outcome)
+        shell._drain_hid_job_completions()
+
+        changed = t("apply.device_changed_after_write")
+        self.assertIn(changed, values["footer_status_text"])
+        self.assertIn(changed, shell.restore_points_screen_state.status_text)
 
     def test_same_controller_write_only_paddles_survive_cache_retirement(self) -> None:
         shell, service = self.make_shell(self.new)

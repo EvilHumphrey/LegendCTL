@@ -396,7 +396,7 @@ class TrustSelfCheckFindingsPrecedenceTests(unittest.TestCase):
             (pkg / "bad.py").write_text("import socket\n", encoding="utf-8")
             result = trust_self_check.build_trust_self_check(package_root=pkg)
             net_row = next(r for r in result.rows if r.key == "network")
-            self.assertNotIn("No network:", net_row.claim)
+            self.assertNotIn("Static scan found no networking imports.", net_row.claim)
             self.assertIn("Networking imports detected:", net_row.claim)
             self.assertIn("bad.py:1 imports socket", net_row.evidence)
 
@@ -427,7 +427,7 @@ class TrustSelfCheckFindingsPrecedenceTests(unittest.TestCase):
                     frozen=True,
                 )
             net_row = next(r for r in result.rows if r.key == "network")
-            self.assertNotIn("No network:", net_row.claim)
+            self.assertNotIn("Static scan found no networking imports.", net_row.claim)
             self.assertIn("Networking imports detected:", net_row.claim)
             self.assertIn("bad.py:1 imports socket", net_row.evidence)
 

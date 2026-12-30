@@ -19,6 +19,7 @@ from zd_app.services.settings_service import (
     ButtonMapping,
     ButtonSlot,
     ControllerButtonTarget,
+    ControllerNotAcceptingWritesError,
     ControllerSnapshot,
     INVERSION_STICK_LEFT,
     INVERSION_STICK_RIGHT,
@@ -50,11 +51,12 @@ from zd_app.services.settings_service import (
     build_all_deadzones_payload,
     build_axis_inversion_payload,
     build_button_binding_payload,
-    build_lighting_payload,
     build_left_stick_sensitivity_curve_payload,
+    build_lighting_payload,
     build_right_stick_sensitivity_curve_payload,
     build_trigger_settings_payload,
     build_vibration_payload,
+    empty_controller_snapshot,
 )
 from zd_app.storage.wrapper_profile_store import WrapperProfileError
 from zd_app.ui.app_shell import (
@@ -72,6 +74,7 @@ from zd_app.ui.app_shell import (
     _last_apply_result_text,
     _windowed_viewport_kwargs,
 )
+from zd_app.ui.screens import live_verify
 
 
 def _make_shell(
@@ -130,7 +133,6 @@ def _make_shell(
         profile_service=profile_service,
         diagnostics_service=diagnostics_service,
         settings_store=settings_store,
-        preflight_service=MagicMock(),
         settings_service=settings_service,
         wrapper_profile_store=wrapper_profile_store,
         restore_point_service=restore_point_service,
@@ -3847,7 +3849,18 @@ class RefreshFromControllerTimeoutRegressionTests(unittest.TestCase):
             _run_with_widget_capture(shell.refresh_from_controller)
 
         self.assertIsNotNone(shell.last_snapshot_status)
-        self.assertIn("1500ms", shell.last_snapshot_status)
+        self.assertEqual(
+            shell.last_snapshot_status,
+            i18n.t("apply.read.not_responding") + "\n" + i18n.t("apply.read.check_firmware"),
+        )
+        # The technical reason stays in the event log.
+        logged = [
+            call
+            for call in shell.device_service.log_i18n_event.call_args_list
+            if call.args[0] == "log.snapshot.refresh_failed"
+        ]
+        self.assertEqual(len(logged), 1)
+        self.assertIn("1500ms", str(logged[0].kwargs["reason"]))
         self.assertIsNone(shell.last_snapshot_ts)
         # Two read attempts since the 2026-06-10 settle+retry mitigation: a
         # TimeoutError gets exactly one settle + retry before the failure
@@ -4929,12 +4942,121 @@ class ReadSettleRetryTests(unittest.TestCase):
         self.assertIsNone(shell.last_snapshot_ts)
         self.assertEqual(
             shell.last_snapshot_status,
-            i18n.t("apply.read.failed", reason=retry_exc),
+            i18n.t("apply.read.not_responding") + "\n" + i18n.t("apply.read.check_firmware"),
         )
-        self.assertIn("timed out", values["settings_v2_status_text"])
+        # Only the Controller page's hint shows the second line.
+        for tag in ("footer_status_text", "settings_v2_status_text"):
+            self.assertEqual(values[tag], i18n.t("apply.read.not_responding"))
         shell.device_service.log_i18n_event.assert_called_with(
             "log.snapshot.refresh_failed", reason=retry_exc
         )
+
+    # R2b — a controller that stops accepting commands latches its session, so
+    # that failure is final whether it hits the first read or the retry.
+    def test_refresh_never_retries_after_blocked_write(self) -> None:
+        reply_timeout = TimeoutError("HID read timed out after 1000ms")
+        blocked = ControllerNotAcceptingWritesError("HID write timed out")
+        for raises, expected_calls in (([blocked], 1), ([reply_timeout, blocked], 2)):
+            with self.subTest(expected_calls=expected_calls):
+                service = _FlakyReadSettingsService(list(raises), _full_snapshot())
+                shell = _make_shell(service)
+
+                with patch("zd_app.ui.app_shell.time.sleep") as sleep:
+                    _run_with_widget_capture(shell.refresh_from_controller)
+
+                self.assertEqual(service.read_calls, expected_calls)
+                self.assertEqual(sleep.call_count, expected_calls - 1)
+                self.assertIsNone(shell.last_controller_snapshot)
+                self.assertIsNone(shell.last_snapshot_ts)
+                self.assertEqual(
+                    shell.last_snapshot_status, i18n.t("apply.read.not_responding")
+                )
+
+    # R2b2 — same when the batch swallowed it and only the session remembers.
+    def test_a_blocked_write_is_not_blamed_on_the_firmware(self) -> None:
+        service = _FlakyReadSettingsService([], empty_controller_snapshot())
+        service.write_timed_out = True
+        shell = _make_shell(service)
+        shell.restore_point_service = None
+
+        _run_with_widget_capture(shell.refresh_from_controller)
+
+        self.assertEqual(shell.last_snapshot_status, i18n.t("apply.read.nothing_read"))
+
+    # R2c — a batch that read nothing is a failed read, not "Read complete".
+    def test_refresh_that_read_nothing_is_reported_as_failure(self) -> None:
+        # Zero skips is the refused batch: nothing was even attempted.
+        for skipped in (0, 27):
+            with self.subTest(skipped=skipped):
+                service = _FlakyReadSettingsService([], empty_controller_snapshot())
+                service.last_read_skipped_fields = skipped
+                shell = _make_shell(service)
+                shell.restore_point_service = None
+
+                _run_with_widget_capture(shell.refresh_from_controller)
+
+                self.assertEqual(
+                    shell.last_snapshot_status,
+                    i18n.t("apply.read.nothing_read") + "\n" + i18n.t("apply.read.check_firmware"),
+                )
+                self.assertIsNone(shell.last_controller_snapshot)
+                self.assertIsNone(shell.last_snapshot_ts)
+
+    # R2d — values from an earlier good read must not stay editable or saveable.
+    def test_refresh_that_read_nothing_retires_earlier_values(self) -> None:
+        service = _FlakyReadSettingsService([], _full_snapshot())
+        shell = _make_shell(service)
+        shell.restore_point_service = None
+        _run_with_widget_capture(shell.refresh_from_controller)
+        self.assertIsNotNone(shell.last_controller_snapshot)
+        self.assertTrue(shell._step_size_hydrated)
+        self.assertTrue(shell._polling_rate_hydrated)
+        shell._diag_deadzone_hydrated = True
+
+        service._snapshot = empty_controller_snapshot()
+        _values, config = _capture_widget_state(shell.refresh_from_controller)
+
+        self.assertIsNone(shell.last_controller_snapshot)
+        self.assertIsNone(shell.last_snapshot_ts)
+        self.assertFalse(shell._step_size_hydrated)
+        self.assertFalse(shell._polling_rate_hydrated)
+        # Live Verify's sliders lock too: one edit there writes all four values.
+        deadzone_sliders = [
+            live_verify._deadzone_slider_tag(side, kind)
+            for side in ("left", "right")
+            for kind in ("center", "outer")
+        ]
+        self.assertFalse(shell._diag_deadzone_hydrated)
+        for tag in deadzone_sliders:
+            self.assertIs(config[tag]["enabled"], False)
+        self.assertIs(config["step_size_slider"]["enabled"], False)
+        self.assertIs(config["usb_polling_rate_combo"]["enabled"], False)
+
+        shell.wrapper_profile_store = MagicMock()
+        _run_with_widget_capture(
+            lambda: shell.save_current_as_named_wrapper_profile("Stale")
+        )
+        shell.wrapper_profile_store.save.assert_not_called()
+
+        service._snapshot = _full_snapshot()
+        values, config = _capture_widget_state(shell.refresh_from_controller)
+        self.assertTrue(shell._diag_deadzone_hydrated)
+        for tag in deadzone_sliders:
+            self.assertIs(config[tag]["enabled"], True)
+        self.assertEqual(
+            values[live_verify._deadzone_slider_tag("left", "center")],
+            _full_snapshot().deadzones.left_center,
+        )
+
+    # R2e — the restore point captured alongside such a read is still announced.
+    def test_refresh_that_read_nothing_still_shows_the_first_connect_card(self) -> None:
+        shell = _make_shell(_FlakyReadSettingsService([], empty_controller_snapshot()))
+        identity = object()
+        with patch.object(
+            shell, "_capture_first_readable_connect", return_value=identity
+        ), patch.object(shell, "_show_first_readable_connect_card") as show_card:
+            _run_with_widget_capture(shell.refresh_from_controller)
+        show_card.assert_called_once_with(identity)
 
     # R3 — non-timeout read failures keep today's behavior: no retry, no
     # settle sleep.

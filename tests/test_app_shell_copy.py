@@ -49,7 +49,6 @@ class AppShellCopyTests(unittest.TestCase):
             profile_service=profile_service,
             diagnostics_service=diagnostics_service,
             settings_store=settings_store,
-            preflight_service=MagicMock(),
         )
         shell.rebuild_current_screen = lambda: None
         return shell

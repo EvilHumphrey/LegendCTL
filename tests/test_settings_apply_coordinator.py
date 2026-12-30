@@ -176,6 +176,7 @@ class CoordinatorAggregationTests(unittest.TestCase):
             close_handle=lambda handle: events.append(("close_handle", handle)) or True,
             sleep=lambda _seconds: None,
         )
+        service._polling_rate_suffix = b"\x02\x02"  # Already read.
         coordinator = SettingsApplyCoordinator(
             service,
             field_trailer_delay_s=0.0,
@@ -452,6 +453,7 @@ class CoordinatorRetryTests(unittest.TestCase):
             close_handle=lambda _handle: True,
         )
         self.assertEqual(service.start(), SetPollingRateOutcome.OK)
+        service._polling_rate_suffix = b"\x02\x02"  # Already read.
 
         def retry_a_then_replace_with_b():
             result = service.set_polling_rate(PollingRate.HZ_1000)

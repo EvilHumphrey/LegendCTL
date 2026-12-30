@@ -315,27 +315,6 @@ class WrapperProfileStore:
         profile.name = unique_display_name(payload.get("name"), existing_slugs)
         return profile
 
-    def export_to_file(self, name: str, dest_dir: str | Path) -> Path:
-        """Write a stored profile's JSON into ``dest_dir`` and return the path.
-
-        The filename is ``slugify(name)`` plus a numeric disambiguator so the
-        export can never escape ``dest_dir`` (``_contained``) and never
-        silently clobbers an unrelated file already in a shared destination.
-        """
-
-        profile = self.load(name)
-        dest = Path(dest_dir)
-        dest.mkdir(parents=True, exist_ok=True)
-        base = slugify(profile.name) or "profile"
-        filename = f"{base}.json"
-        counter = 2
-        while (dest / filename).exists():
-            filename = f"{base}-{counter}.json"
-            counter += 1
-        destination = _contained(dest, filename)
-        destination.write_text(json.dumps(profile.to_dict(), indent=2), encoding="utf-8")
-        return destination
-
     def _path_for_slug(self, slug: str) -> Path:
         return self.base_dir / f"{slug}.json"
 
