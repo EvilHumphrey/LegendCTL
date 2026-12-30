@@ -10,6 +10,8 @@ deadzones, sensitivity curves, polling rate, button mapping, triggers, vibration
 **standalone** (no official ZD app required), talks to the controller over USB-HID, makes **zero network calls**, and
 has no telemetry, drivers, macros, or background service.
 
+**New:** [use LegendCTL in Chrome or Edge](https://evilhumphrey.github.io/LegendCTL/app/), with nothing to install. Your browser loads that page from GitHub Pages; the Windows app described here makes no network calls.
+
 [⬇ Download the latest release](https://github.com/EvilHumphrey/LegendCTL/releases/latest) ·
 [Source on GitHub](https://github.com/EvilHumphrey/LegendCTL)
 
