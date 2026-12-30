@@ -9,10 +9,8 @@ winget install --id EvilHumphrey.LegendCTL --exact
 winget show --id EvilHumphrey.LegendCTL --exact
 ```
 
-The versioned folders beside this file are historical submission snapshots.
-They are not the live catalog and must not be copied forward as a new release
-template. Microsoft accepted the package at 2.6.2; future updates are generated
-from the accepted upstream manifest.
+Microsoft accepted the package at 2.6.2; future updates are generated directly
+from the accepted upstream manifest in `microsoft/winget-pkgs`.
 
 ## Automated update workflow
 

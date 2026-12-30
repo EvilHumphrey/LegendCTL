@@ -1,12 +1,8 @@
 name: Publish winget update
 
-# The release-build workflow deliberately stops at a DRAFT release so the
-# maintainer can hardware-smoke the exact CI-built installer before publishing.
-# This separate workflow begins only after that release is published; draft or
-# prerelease assets must never be submitted to the winget community repository.
-#
-# One-time repository setup is documented in packaging/winget/README.md. The
-# job stays inert until WINGET_AUTOMATION_ENABLED is exactly "true".
+# Submits a version update to microsoft/winget-pkgs only after a stable GitHub
+# release is published. Stays inert until WINGET_AUTOMATION_ENABLED == "true".
+# Setup: packaging/winget/README.md.
 
 on:
   release:
@@ -33,11 +29,6 @@ concurrency:
 jobs:
   publish:
     name: Submit version update to microsoft/winget-pkgs
-    # Scopes the PAT to this job: an environment secret is unreadable by any job
-    # that does not name its environment, so ci.yml and release-build.yml cannot
-    # reach it. Configure winget-publish with a required reviewer to get a manual
-    # approval gate before a submission is opened against microsoft/winget-pkgs.
-    # A repository-level secret of the same name still works if you prefer that.
     environment: winget-publish
     if: ${{ github.repository == 'EvilHumphrey/LegendCTL' && vars.WINGET_AUTOMATION_ENABLED == 'true' }}
     runs-on: windows-2025
@@ -47,19 +38,12 @@ jobs:
       RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
 
     steps:
-      - name: Checkout workflow verification helpers
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Guard published stable release and exact installer asset
+      - name: Guard published stable release and attest exact installer asset
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = $env:RELEASE_TAG
-          # \z, not $: .NET's $ also matches before a trailing newline, so a
-          # dispatched "v1.2.3`n" would otherwise pass this gate.
           if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+\z') {
             throw "Refusing winget submission: '$tag' is not vMAJOR.MINOR.PATCH."
           }
@@ -72,27 +56,19 @@ jobs:
             throw "GitHub CLI 2.102.0 or newer is required for strict attestation verification."
           }
 
-          # Only ever move the catalog forward. Without this, a dispatch naming
-          # an older tag passes every other gate and opens a PR that rewrites
-          # manifests Microsoft has already validated and merged.
-          $latest = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq '.tag_name'
-          if ($LASTEXITCODE -ne 0) { throw "Could not read the latest release." }
-          $latest = "$latest".Trim()
-          if ($latest -cne $tag) {
+          $latest = (gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq '.tag_name').Trim()
+          if ($LASTEXITCODE -ne 0 -or $latest -cne $tag) {
             throw "Refusing winget submission: $tag is not the latest published release ($latest)."
           }
 
           $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw "Could not read release $tag." }
-          if ($release.draft) { throw "Refusing winget submission: $tag is still a draft." }
-          if ($release.prerelease) { throw "Refusing winget submission: $tag is a prerelease." }
-          if ($release.tag_name -cne $tag) { throw "Release/tag mismatch: expected $tag, got $($release.tag_name)." }
+          if ($release.draft -or $release.prerelease -or $release.tag_name -cne $tag) {
+            throw "Refusing winget submission: $tag is not a published stable release."
+          }
 
           $version = $tag.Substring(1)
           $assetName = "ZDUltimateLegend-v$version-Setup.exe"
-          # -ceq: PowerShell's -eq is case-insensitive, but GitHub asset URLs
-          # are case-sensitive, so a differently-cased asset would pass here and
-          # then 404 at download time.
           $assets = @($release.assets | Where-Object { $_.name -ceq $assetName })
           if ($assets.Count -ne 1) {
             throw "Expected exactly one published $assetName asset, found $($assets.Count)."
@@ -106,13 +82,6 @@ jobs:
             throw "Published installer has no GitHub SHA-256 digest; refusing submission."
           }
 
-          # The digest check above only proves GitHub recorded *a* hash. WingetCreate
-          # downloads the URL itself and hashes whatever bytes it receives, so without
-          # the binding below the submitted InstallerSha256 would be self-consistent
-          # with whatever was served rather than with anything this project verified.
-          # release-build.yml already publishes SHA256SUMS.txt and a build-provenance
-          # attestation; this is the one path pushing bytes into a public catalog, so
-          # it checks both before anything is generated.
           New-Item -ItemType Directory -Force -Path verify | Out-Null
           gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern $assetName --dir verify
           if ($LASTEXITCODE -ne 0) { throw "Could not download $assetName for verification." }
@@ -121,16 +90,12 @@ jobs:
 
           $localHash = (Get-FileHash -LiteralPath "verify/$assetName" -Algorithm SHA256).Hash.ToLowerInvariant()
           if ("sha256:$localHash" -cne $assets[0].digest) {
-            throw "Asset bytes do not match the API digest: API $($assets[0].digest), bytes sha256:$localHash."
+            throw "Asset bytes do not match API digest: API $($assets[0].digest), bytes sha256:$localHash."
           }
 
-          # SHA256SUMS.txt lines are "<64-hex> *<filename>".
           $sumsLines = @(Get-Content -LiteralPath "verify/SHA256SUMS.txt" |
             Where-Object { $_ -cmatch ('^([0-9a-f]{64}) \*' + [regex]::Escape($assetName) + '\z') })
-          if ($sumsLines.Count -ne 1) {
-            throw "Expected exactly one $assetName line in SHA256SUMS.txt, found $($sumsLines.Count)."
-          }
-          if ($sumsLines[0] -cnotmatch ('^' + [regex]::Escape($localHash) + ' \*')) {
+          if ($sumsLines.Count -ne 1 -or $sumsLines[0] -cnotmatch ('^' + [regex]::Escape($localHash) + ' \*')) {
             throw "SHA256SUMS.txt disagrees with the published bytes for $assetName."
           }
 
@@ -147,9 +112,8 @@ jobs:
           "INSTALLER_SHA256=$localHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           $releaseDate = ([datetimeoffset] $release.published_at).ToString('yyyy-MM-dd')
           "RELEASE_DATE=$releaseDate" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "$tag installer bound to SHA256SUMS.txt and to its build-provenance attestation."
 
-      - name: Set up the pinned .NET 9 SDK required by WingetCreate
+      - name: Set up pinned .NET 9 SDK
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '9.0.316'
@@ -161,13 +125,11 @@ jobs:
           $expected = "24042bd37915805615e6cf969ac57c6439124c3fe85823327f5f3fb24bd9ffea"
           Invoke-WebRequest -Uri $toolUrl -OutFile wingetcreate.exe
           $actual = (Get-FileHash -LiteralPath wingetcreate.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) {
-            throw "WingetCreate hash mismatch: expected $expected, got $actual."
-          }
+          if ($actual -ne $expected) { throw "WingetCreate hash mismatch: expected $expected, got $actual." }
           & .\wingetcreate.exe info
           if ($LASTEXITCODE -ne 0) { throw "Pinned WingetCreate failed its startup check." }
 
-      - name: Generate and normalize the version manifest
+      - name: Generate, normalize, and hash-verify manifest
         shell: pwsh
         run: |
           & .\wingetcreate.exe update EvilHumphrey.LegendCTL `
@@ -179,86 +141,62 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "WingetCreate update failed." }
 
           $yaml = @(Get-ChildItem -Path winget-manifest -Recurse -File -Filter '*.yaml')
-          if ($yaml.Count -ne 3) {
-            throw "Expected exactly three generated manifest YAML files, found $($yaml.Count)."
-          }
+          if ($yaml.Count -ne 3) { throw "Expected 3 manifest YAML files, found $($yaml.Count)." }
           $manifestDirs = @($yaml | ForEach-Object { $_.Directory.FullName } | Sort-Object -Unique)
-          if ($manifestDirs.Count -ne 1) {
-            throw "Expected all generated YAML files in one version directory, found $($manifestDirs.Count) directories."
-          }
-          $installer = @($yaml | Where-Object { $_.Name -eq 'EvilHumphrey.LegendCTL.installer.yaml' })
-          $locale = @($yaml | Where-Object { $_.Name -eq 'EvilHumphrey.LegendCTL.locale.en-US.yaml' })
-          if ($installer.Count -ne 1 -or $locale.Count -ne 1) {
-            throw "Could not resolve exactly one installer manifest and one en-US locale manifest."
-          }
+          if ($manifestDirs.Count -ne 1) { throw "Expected all manifest files in one directory." }
+          $installer = @($yaml | Where-Object { $_.Name -ceq 'EvilHumphrey.LegendCTL.installer.yaml' })
+          $locale = @($yaml | Where-Object { $_.Name -ceq 'EvilHumphrey.LegendCTL.locale.en-US.yaml' })
+          if ($installer.Count -ne 1 -or $locale.Count -ne 1) { throw "Missing installer or locale manifest." }
 
-          function Set-SingleYamlField {
-            param(
-              [Parameter(Mandatory)] [string] $Path,
-              [Parameter(Mandatory)] [string] $Field,
-              [Parameter(Mandatory)] [string] $Value
-            )
+          function Set-SingleYamlField([string]$Path, [string]$Field, [string]$Value) {
             $raw = [IO.File]::ReadAllText($Path)
             $pattern = '(?m)^' + [regex]::Escape($Field) + ':[^\r\n]*'
-            # Deliberately not named $matches: that is a PowerShell automatic
-            # variable, and shadowing it here reads as a bug even though it is not.
-            $found = [regex]::Matches($raw, $pattern)
-            if ($found.Count -ne 1) {
-              throw "Expected exactly one $Field field in $Path, found $($found.Count)."
-            }
-            $updated = [regex]::Replace($raw, $pattern, ($Field + ': ' + $Value))
-            [IO.File]::WriteAllText($Path, $updated, [Text.UTF8Encoding]::new($false))
+            if (([regex]::Matches($raw, $pattern)).Count -ne 1) { throw "Expected one $Field in $Path." }
+            [IO.File]::WriteAllText($Path, [regex]::Replace($raw, $pattern, "$Field`: $Value"), [Text.UTF8Encoding]::new($false))
           }
 
-          # WingetCreate carries version-independent locale fields forward from
-          # the previous manifest. Re-pin the three root-level version-specific
-          # references it does not update itself. Set-SingleYamlField is anchored
-          # at column 0, so it deliberately cannot reach nested fields; the
-          # DisplayVersion sweep below covers the one nested field that could
-          # carry a stale version if upstream ever reintroduces it.
           Set-SingleYamlField -Path $installer[0].FullName -Field 'ReleaseDate' -Value $env:RELEASE_DATE
-          Set-SingleYamlField -Path $locale[0].FullName -Field 'LicenseUrl' `
-            -Value "https://github.com/$env:GITHUB_REPOSITORY/blob/v$env:VERSION/LICENSE"
-          Set-SingleYamlField -Path $locale[0].FullName -Field 'ReleaseNotesUrl' `
-            -Value "https://github.com/$env:GITHUB_REPOSITORY/releases/tag/v$env:VERSION"
+          Set-SingleYamlField -Path $locale[0].FullName -Field 'LicenseUrl' -Value "https://github.com/$env:GITHUB_REPOSITORY/blob/v$env:VERSION/LICENSE"
+          Set-SingleYamlField -Path $locale[0].FullName -Field 'ReleaseNotesUrl' -Value "https://github.com/$env:GITHUB_REPOSITORY/releases/tag/v$env:VERSION"
 
-          # (?:-\s+)? because AppsAndFeaturesEntries is a YAML *list*, so the field
-          # can appear as "- DisplayVersion: x" on the entry's first key.
           $staleDisplay = @(Get-Content -LiteralPath $installer[0].FullName |
             Where-Object { $_ -match '^\s*(?:-\s+)?DisplayVersion:\s*(\S+)\s*\z' -and $Matches[1] -cne $env:VERSION })
-          if ($staleDisplay.Count -ne 0) {
-            throw "Installer manifest carries a DisplayVersion that is not $env:VERSION: $($staleDisplay -join '; ')"
-          }
+          if ($staleDisplay.Count -ne 0) { throw "Stale DisplayVersion in installer manifest: $($staleDisplay -join '; ')" }
 
           foreach ($file in $yaml | Sort-Object FullName) {
             $raw = [IO.File]::ReadAllText($file.FullName)
             if ($raw -notmatch ('(?m)^PackageVersion: ' + [regex]::Escape($env:VERSION) + '\r?$')) {
               throw "$($file.Name) does not carry PackageVersion $env:VERSION."
             }
-            Write-Host "::group::$($file.Name)"
-            Get-Content -LiteralPath $file.FullName
-            Write-Host "::endgroup::"
           }
-          & .\.github\scripts\verify-winget-installer.ps1 `
-            -ManifestDirectory $manifestDirs[0] `
-            -InstallerUrl $env:INSTALLER_URL -InstallerSha256 $env:INSTALLER_SHA256
+
+          # Compare generated manifest URL and SHA-256 directly against the attested installer.
+          $instLines = @(Get-Content -LiteralPath $installer[0].FullName)
+          $archLines = @($instLines | Where-Object { $_ -cmatch '^\s*-\s+Architecture:\s*(\S+)\s*\z' })
+          $urlLines  = @($instLines | Where-Object { $_ -cmatch '^\s+InstallerUrl:\s*(\S+)\s*\z' })
+          $shaLines  = @($instLines | Where-Object { $_ -cmatch '^\s+InstallerSha256:\s*([0-9a-fA-F]{64})\s*\z' })
+          if ($archLines.Count -ne 1 -or $urlLines.Count -ne 1 -or $shaLines.Count -ne 1) {
+            throw "Expected exactly one x64 Architecture, InstallerUrl, and InstallerSha256 entry."
+          }
+          if ($archLines[0] -cnotmatch 'Architecture:\s*x64\s*\z') { throw "Unexpected Architecture entry." }
+          if ($urlLines[0] -cnotmatch ('InstallerUrl:\s*' + [regex]::Escape($env:INSTALLER_URL) + '\s*\z')) {
+            throw "Generated InstallerUrl differs from attested release URL."
+          }
+          if ($shaLines[0] -inotmatch ('InstallerSha256:\s*' + [regex]::Escape($env:INSTALLER_SHA256) + '\s*\z')) {
+            throw "Generated InstallerSha256 differs from attested installer SHA-256."
+          }
+
           "MANIFEST_DIR=$($manifestDirs[0])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Report a dry run and stop before submitting
+      - name: Report dry run and stop before submitting
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         shell: pwsh
-        run: |
-          Write-Host "Dry run: manifest generated and verified for $env:RELEASE_TAG, not submitted."
-          Write-Host "Re-run with dry_run unchecked to open the winget-pkgs pull request."
+        run: Write-Host "Dry run: manifest generated and verified against attested installer for $env:RELEASE_TAG, not submitted."
 
-      - name: Submit the reviewed manifest set
-        # A dispatch is a rehearsal unless dry_run is explicitly unchecked; a
-        # published release always submits.
+      - name: Verify hash and submit manifest
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
         shell: pwsh
         env:
-          # Microsoft recommends the environment variable for CI because
-          # passing --token can expose a classic PAT in process/log output.
           WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_CREATE_GITHUB_TOKEN }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:WINGET_CREATE_GITHUB_TOKEN)) {
@@ -266,11 +204,19 @@ jobs:
           }
           $expected = "24042bd37915805615e6cf969ac57c6439124c3fe85823327f5f3fb24bd9ffea"
           $actual = (Get-FileHash -LiteralPath wingetcreate.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) {
-            throw "WingetCreate changed after generation: expected $expected, got $actual."
+          if ($actual -ne $expected) { throw "WingetCreate changed after generation." }
+
+          # Re-verify generated manifest InstallerUrl and InstallerSha256 immediately before submit.
+          $instPath = Join-Path $env:MANIFEST_DIR 'EvilHumphrey.LegendCTL.installer.yaml'
+          $instLines = @(Get-Content -LiteralPath $instPath)
+          $urlLines = @($instLines | Where-Object { $_ -cmatch '^\s+InstallerUrl:\s*(\S+)\s*\z' })
+          $shaLines = @($instLines | Where-Object { $_ -cmatch '^\s+InstallerSha256:\s*([0-9a-fA-F]{64})\s*\z' })
+          if ($urlLines.Count -ne 1 -or $urlLines[0] -cnotmatch ('InstallerUrl:\s*' + [regex]::Escape($env:INSTALLER_URL) + '\s*\z')) {
+            throw "Pre-submit InstallerUrl check failed."
           }
-          & .\.github\scripts\verify-winget-installer.ps1 `
-            -ManifestDirectory $env:MANIFEST_DIR `
-            -InstallerUrl $env:INSTALLER_URL -InstallerSha256 $env:INSTALLER_SHA256
+          if ($shaLines.Count -ne 1 -or $shaLines[0] -inotmatch ('InstallerSha256:\s*' + [regex]::Escape($env:INSTALLER_SHA256) + '\s*\z')) {
+            throw "Pre-submit InstallerSha256 check failed."
+          }
+
           & .\wingetcreate.exe submit $env:MANIFEST_DIR
           if ($LASTEXITCODE -ne 0) { throw "WingetCreate submission failed." }
