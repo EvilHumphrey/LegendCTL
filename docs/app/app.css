@@ -29,7 +29,7 @@ main { display: flex; flex-direction: column; min-width: 0; height: 100vh }
 #title { font-size: 30px; line-height: 36px; font-weight: 600; letter-spacing: -.025em }
 #side { width: 150px; background: #dcdde1 }
 .seg { display: flex; border-radius: 8px; padding: 2px }
-.seg button { flex: 1; text-align: center; padding: 4px 10px; border-radius: 6px }
+.seg button { flex: 1; text-align: center; white-space: nowrap; padding: 4px 8px; border-radius: 6px }
 .seg [aria-pressed=true] { background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .18) }
 
 #page { flex: 1; overflow: auto; scrollbar-width: thin; padding: 6px var(--gut) 20px }
