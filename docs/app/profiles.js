@@ -86,9 +86,9 @@ const tidy = p => p.schema_version !== 1 ? wrong() : ({ schema_version: 1, name:
   last_modified_at: time(p.last_modified_at ?? p.created_at), snapshot: toSnapshot(fromSnapshot(p.snapshot)) });
 const make = (name, settings, description = '') => tidy({ schema_version: 1, name, description, snapshot: toSnapshot(settings) });
 
-// Whether two names differ only by the number `unique` adds, which can cut a long name short.
+// Whether two names differ only by the numbers `unique` adds, which can cut a long name short.
 function akin(a, b) {
-  const end = /(?: \(\d+\))?$/, room = 64 - Math.max(a.match(end)[0].length, b.match(end)[0].length);
+  const end = /(?: \(\d+\))*$/, room = 64 - Math.max(a.match(end)[0].length, b.match(end)[0].length);
   const [x, y] = [a, b].map(n => n.replace(end, '').slice(0, room).trimEnd().toLowerCase());
   return x === y;
 }
