@@ -24,7 +24,6 @@ LOCK_TOOLS_INPUT = ROOT / "requirements-lock-tools.in"
 BUILD_INPUT = ROOT / "requirements-build.txt"
 RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "release-build.yml"
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
-WEEKLY_AUDIT_WORKFLOW = ROOT / ".github" / "workflows" / "weekly-dependency-audit.yml"
 PYTHON_VERSION_FILE = ROOT / ".python-version"
 SETUP = ROOT / "tools" / "setup_dev_env.ps1"
 BUILD = ROOT / "tools" / "build_release.ps1"
@@ -238,15 +237,12 @@ class ReleaseOfflineInstallationTests(unittest.TestCase):
         self.assertIn("--pip-args='--isolated --only-binary=:all:'", header)
         self.assertIn("--only-binary :all:", LOCK.read_text(encoding="utf-8"))
 
-    def test_ci_and_weekly_audit_cover_both_release_and_lock_tools_closures(self) -> None:
-        for workflow_path in (CI_WORKFLOW, WEEKLY_AUDIT_WORKFLOW):
-            with self.subTest(workflow=workflow_path.name):
-                body = workflow_path.read_text(encoding="utf-8")
-                self.assertIn("python-version-file: '.python-version'", body)
-                self.assertIn("requirements-release.lock", body)
-                self.assertIn("requirements-lock-tools.lock", body)
-                self.assertIn("-m pip_audit -r requirements-lock-tools.lock --no-deps --disable-pip", body)
+    def test_ci_audit_covers_both_release_and_lock_tools_closures(self) -> None:
         ci_body = CI_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("python-version-file: '.python-version'", ci_body)
+        self.assertIn("requirements-release.lock", ci_body)
+        self.assertIn("requirements-lock-tools.lock", ci_body)
+        self.assertIn("-m pip_audit -r requirements-lock-tools.lock --no-deps --disable-pip", ci_body)
         self.assertNotIn("pip install --upgrade pip", ci_body)
 
     @unittest.skipUnless(PY_PINNED.is_file(), "requires the supported local pinned Python refresh runtime")

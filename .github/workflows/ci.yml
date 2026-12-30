@@ -15,6 +15,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: '43 13 * * 1'
+  workflow_dispatch:
 
 # Least-privilege token. PR CI only needs to read the checked-out tree. Never
 # escalate to `write` here — this workflow runs untrusted code from fork PRs.
@@ -30,6 +33,7 @@ concurrency:
 jobs:
   test_windows:
     name: Test suite (Windows)
+    if: github.event_name != 'schedule'
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -82,6 +86,7 @@ jobs:
   audit:
     name: Dependency CVE audit (pip-audit)
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

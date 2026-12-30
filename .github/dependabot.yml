@@ -1,6 +1,6 @@
 # Dependabot — keeps GitHub Actions pinned to current full SHAs.
 # Python dependencies are hash-locked in requirements-release.lock and refreshed
-# via tools/refresh_release_lock.ps1 when weekly-dependency-audit.yml flags a CVE.
+# via tools/refresh_release_lock.ps1 when ci.yml's scheduled audit flags a CVE.
 
 version: 2
 updates:
