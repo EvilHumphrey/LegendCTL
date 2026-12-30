@@ -1,6 +1,6 @@
 # Changelog
 
-## v2.6.7 — Unreleased
+## v2.6.7 — 2026-12-30
 
 Fixes for settings being overwritten and for the app getting stuck. Release
 notes: [v2.6.7](docs/release-notes/RELEASE_NOTES_v2.6.7.md).
