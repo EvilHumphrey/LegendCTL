@@ -9,10 +9,8 @@ winget install --id EvilHumphrey.LegendCTL --exact
 winget show --id EvilHumphrey.LegendCTL --exact
 ```
 
-The versioned folders beside this file are historical submission snapshots.
-They are not the live catalog and must not be copied forward as a new release
-template. Microsoft accepted the package at 2.6.2; future updates are generated
-from the accepted upstream manifest.
+Microsoft accepted the package at 2.6.2; future updates are generated directly
+from the accepted upstream manifest in `microsoft/winget-pkgs`.
 
 ## Automated update workflow
 
@@ -78,10 +76,10 @@ Before a submission, the workflow:
   the exact release tag. Without this the
   submitted `InstallerSha256` would only be self-consistent with whatever the
   URL happened to serve;
-- requires the generated manifest's single x64 installer URL and SHA-256 to
-  match that verified download, both after generation and immediately before
-  submission, so a changed second download is rejected. The guard accepts the
-  pinned generator's block-style YAML and fails closed on unsupported forms;
+- requires the generated installer manifest to carry exactly one `x64`
+  `Architecture`, one `InstallerUrl`, and one `InstallerSha256` matching that
+  verified download, both after generation and immediately before submission,
+  so a changed second download is rejected;
 - installs the exact .NET 9.0.316 SDK through a full-SHA-pinned official
   `actions/setup-dotnet` step;
 - downloads Microsoft's WingetCreate v1.12.13.0 from its immutable release URL
