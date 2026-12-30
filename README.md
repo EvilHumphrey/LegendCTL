@@ -52,8 +52,9 @@ settings as the Windows app, keeps profiles and restore points in your browser, 
   which the controller can't report. A restore point is saved first.
 - **Network:** your browser loads the page's own files from GitHub Pages, and checks for newer ones when you open it. The page sends
   your settings nowhere, and its content policy blocks other connections. Everything below about zero network calls is about the Windows app.
-- **It's new.** It has been tried on one real controller, where a full read and a rumble change worked. Other changes have been
-  tested on a simulated controller. The Windows app is still here and has live stick testing, which the web version doesn't.
+- **It's new.** It has been tried on one real controller, on firmware 1.24. Every kind of setting was changed, read back and put
+  back there, except the extra buttons, which have only been tested on a simulated controller.
+  The Windows app is still here and has live stick testing, which the web version doesn't.
 - The code is in [`docs/app`](docs/app), as readable files with no build step.
 
 ## Why LegendCTL?
