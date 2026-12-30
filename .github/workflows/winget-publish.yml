@@ -194,7 +194,8 @@ jobs:
       - name: Report dry run and stop before submitting
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         shell: pwsh
-        run: Write-Host "Dry run: manifest generated and verified against attested installer for $env:RELEASE_TAG, not submitted."
+        run: |
+          Write-Host "Dry run: manifest generated and verified against attested installer for $env:RELEASE_TAG, not submitted."
 
       - name: Verify hash and submit manifest
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}

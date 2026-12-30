@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -23,6 +24,14 @@ class WingetInstallerProvenanceTests(unittest.TestCase):
         self.assertGreaterEqual(workflow.count("$env:INSTALLER_SHA256"), 2)
         self.assertGreaterEqual(workflow.count("$env:INSTALLER_URL"), 2)
         self.assertLess(workflow.rindex("$env:INSTALLER_SHA256"), workflow.index("& .\\wingetcreate.exe submit"))
+
+    def test_one_line_commands_are_valid_yaml(self) -> None:
+        # An unquoted value can't contain ": ". GitHub then rejects the whole workflow.
+        for path in sorted(WORKFLOW.parent.glob("*.yml")):
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                command = re.match(r"\s*(?:- )?run: ([^|>'\"].*)", line)
+                if command:
+                    self.assertNotIn(": ", command[1], f"{path.name}:{number}")
 
 
 if __name__ == "__main__":
