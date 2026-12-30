@@ -19,6 +19,7 @@ from zd_app.services.restore_point_service import (
 )
 from zd_app.services.settings_service import (
     BackPaddleBinding,
+    ControllerButtonTarget,
     MacroSlot,
     PollingRate,
 )
@@ -145,6 +146,24 @@ class RestoreShellSnapshotHandoffTests(unittest.TestCase):
         self.assertIs(acknowledgement, False)
         self.assertTrue(presence_guard())
 
+    def test_a_restored_paddle_replaces_the_remembered_one(self) -> None:
+        shell = make_shell(settings_service=MagicMock())
+        shell.restore_point_service = None
+        with patch.object(app_shell_module, "RestorePointService") as service, patch.object(
+            app_shell_module, "RestorePointStore"
+        ):
+            shell.attach_settings_service(MagicMock())
+        report_paddle = service.call_args.kwargs["on_back_paddle_apply"]
+        shell._remember_back_paddle_binding(
+            MacroSlot.M1, BackPaddleBinding(ControllerButtonTarget.A)
+        )
+        shell._prepare_controller_snapshot_for_restore()
+        report_paddle(MacroSlot.M1, BackPaddleBinding(ControllerButtonTarget.B))
+        readback = shell._with_last_back_paddle_bindings(empty_snapshot())
+        self.assertEqual(
+            readback.back_paddle_bindings[MacroSlot.M1].target, ControllerButtonTarget.B
+        )
+
     def test_restore_then_controller_hydrates_actual_readback(self) -> None:
         shell, service = self.make_shell(self.new)
         restore_points._execute_restore(shell)
@@ -223,6 +242,17 @@ class RestoreShellSnapshotHandoffTests(unittest.TestCase):
         self.assertIn("fixture failure after partial write", shell.restore_points_screen_state.status_text)
         shell.wrapper_profile_store.save.assert_not_called()
 
+    def test_restore_drops_only_the_queued_edits_it_replaces(self) -> None:
+        # This restore writes step size and polling rate, but no deadzones.
+        shell, _service = self.make_shell(self.new)
+        for field in ("step_size", "deadzones"):
+            for now in (100.0, 100.001):
+                shell._slider_throttle.should_write_now(
+                    field, object(), now=now, no_restore_point=False, stable_identifier="controller-a",
+                )
+        restore_points._execute_restore(shell)
+        self.assertEqual(shell._slider_throttle.peek_pending(), ["deadzones"])
+
     def test_busy_refusal_preserves_cache_without_starting_restore(self) -> None:
         shell, service = self.make_shell(self.new)
         shell._hid_executor = MagicMock()
@@ -254,9 +284,9 @@ class RestoreShellSnapshotHandoffTests(unittest.TestCase):
         prepare = shell._prepare_controller_snapshot_for_restore
         publish = shell._publish_restore_readback
 
-        def record_prepare():
+        def record_prepare(*args):
             observed_threads.append(("prepare", threading.get_ident()))
-            prepare()
+            prepare(*args)
 
         def record_publish(*args):
             observed_threads.append(("publish", threading.get_ident()))

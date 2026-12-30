@@ -133,6 +133,10 @@ class SampleCollector:
         self._stop_event.clear()
         with self._lock:
             self._samples = []
+        # The checks reuse one provider, so let it pick this run's controller.
+        begin_capture = getattr(self._provider, "begin_capture", None)
+        if callable(begin_capture):
+            begin_capture()
         self._thread = threading.Thread(
             target=self._run_loop,
             name="health-report-sample-collector",
@@ -249,10 +253,10 @@ def make_xinput_sample_provider(
     controller returns an unexpected non-disconnect error code; the collector
     skips ``None`` samples.
 
-    When ``user_index_provider`` is supplied, it is consulted on each poll:
-    an explicit index in ``0..3`` pins polling to that player slot, while
-    ``None`` falls back to sticky Auto selection (first connected pad in
-    ``0..3``, re-scanning on disconnect, or disconnected if none is connected).
+    When ``user_index_provider`` is supplied, it is consulted when a capture
+    begins (or on each poll, for callers that never begin one): an explicit index in ``0..3`` pins polling to that player slot, while
+    ``None`` falls back to sticky Auto selection: the first connected pad in
+    ``0..3``, kept until the next capture begins, or disconnected if none is.
     Without ``user_index_provider``, ``user_index`` (default ``0``) sets the
     fixed slot — or ``user_index=None`` enables Auto selection.
 
@@ -270,6 +274,7 @@ def make_xinput_sample_provider(
 
     state = _XINPUT_STATE()
     sticky_auto_slot: Optional[int] = None
+    capture_selection: Optional[tuple[Optional[int]]] = None  # Set once one begins.
 
     def _disconnected_sample(ts: int) -> Sample:
         return Sample(
@@ -303,16 +308,20 @@ def make_xinput_sample_provider(
             return None, time_source_ns()
         return rc, time_source_ns()
 
+    def _selected_index() -> Optional[int]:
+        if user_index_provider is None:
+            return _normalize_user_index(user_index)
+        try:
+            return _normalize_user_index(user_index_provider())
+        except Exception:  # noqa: BLE001 — fall back to auto scan
+            logger.debug("XInput user_index_provider raised", exc_info=True)
+            return None
+
     def _provider() -> Optional[Sample]:
         nonlocal sticky_auto_slot
-        if user_index_provider is not None:
-            try:
-                target_index = _normalize_user_index(user_index_provider())
-            except Exception:  # noqa: BLE001 — fall back to auto scan
-                logger.debug("XInput user_index_provider raised", exc_info=True)
-                target_index = None
-        else:
-            target_index = _normalize_user_index(user_index)
+        target_index = (
+            capture_selection[0] if capture_selection is not None else _selected_index()
+        )
 
         if target_index is not None:
             rc, ts = _poll_slot(target_index)
@@ -347,6 +356,12 @@ def make_xinput_sample_provider(
             return _disconnected_sample(time_source_ns())
         return None
 
+    def _begin_capture() -> None:
+        nonlocal sticky_auto_slot, capture_selection
+        sticky_auto_slot = None
+        capture_selection = (_selected_index(),)
+
+    _provider.begin_capture = _begin_capture  # type: ignore[attr-defined]
     return _provider
 
 

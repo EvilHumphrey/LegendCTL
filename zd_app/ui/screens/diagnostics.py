@@ -953,6 +953,9 @@ def _trust_matrix_signals(shell) -> TrustMatrixSignals:
         active_profile_protocol_verified_this_connection=active_profile_protocol_verified_this_connection,
         settings_read_current=settings_read_current,
         has_retained_settings=has_retained_settings,
+        settings_edited_since_read=(
+            getattr(shell, "settings_edited_since_read", False) is True
+        ),
         settings_skipped_fields=settings_skipped_fields,
         fingerprint_present=fingerprint_present,
         fingerprint_complete=fingerprint_complete,

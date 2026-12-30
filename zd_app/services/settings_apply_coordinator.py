@@ -21,6 +21,7 @@ from zd_app.services.settings_service import (
     ERROR_WRITE_TIMEOUT,
     MacroSlot,
     SettingsService,
+    WRITE_QUIET_S,
 )
 from zd_app.services.write_verification import ApplyReadbackVerification
 
@@ -119,6 +120,12 @@ class ApplyResult:
     # their current result semantics.
     readback_verification: ApplyReadbackVerification | None = None
     no_restore_point: bool = False
+
+    @property
+    def nothing_sent(self) -> bool:
+        """No setter was called. ``total_attempted`` also counts skipped fields."""
+
+        return not self.attempted_labels and len(self.failed) >= self.total_attempted
 
 
 @dataclass
@@ -279,22 +286,17 @@ class SettingsApplyCoordinator:
         settings_service: SettingsService | None,
         on_apply_started: Callable[[], None] | None = None,
         on_apply_finished: Callable[[ApplyResult], None] | None = None,
-        step_size_trailer_delay_s: float = 0.1,
-        field_trailer_delay_s: float = 0.1,
+        step_size_trailer_delay_s: float = WRITE_QUIET_S,
+        field_trailer_delay_s: float = WRITE_QUIET_S,
     ) -> None:
         self._settings_service = settings_service
         self._on_apply_started = on_apply_started
         self._on_apply_finished = on_apply_finished
-        # Firmware quirk: 8 of 9 testable in-burst-eligible fields (vibration,
-        # deadzones, sensitivities, triggers, button bindings, lighting zones —
-        # and originally step_size) commit only intermittently (14-90%) inside
-        # a multi-field burst. The cascade is broad, not specific to one cat.
-        # The fix is a per-field trailer: each vulnerable write is preceded by
-        # ~100 ms of firmware-quiet time. Hardware-validated at 100% commit per
-        # field. A bulk-batch alternative was rejected after
-        # the same cascade re-triggered inside a back-to-back batch
-        # (sensitivity_right dropped to 14% at trailer position 4). Configurable
-        # so tests can drive trailers with zero delay.
+        # Settings sent back to back are not always kept by the controller, and
+        # this is not specific to one category. Each write is preceded by
+        # WRITE_QUIET_S of quiet time. SettingsService enforces the same gap for
+        # every caller, so the wait is not added twice. Configurable so tests can
+        # drive trailers with zero delay.
         self._step_size_trailer_delay_s = step_size_trailer_delay_s
         self._field_trailer_delay_s = field_trailer_delay_s
 
@@ -388,13 +390,11 @@ class SettingsApplyCoordinator:
                 ),
             )
 
-        # --- Main burst (back-to-back, no inter-write settle) ---
-        # Only polling_rate and back_paddle_bindings remain in the burst.
-        # polling_rate is empirically clean in-burst (100% commit rate — first
-        # write into a quiet firmware). back_paddle_bindings is write-only (no
-        # read-back channel; field characterization never pinned it down) so we
-        # can't observe whether it shares the burst-rejection quirk; left in
-        # its current position to minimize unverifiable changes.
+        # --- First write, then the paddles ---
+        # Only polling_rate remains in the burst: it is the first write into a
+        # quiet firmware. back_paddle_bindings keeps its position right after it,
+        # but each paddle now waits like every other field. Paddles are
+        # write-only, so we can't observe whether the controller kept one.
         if snapshot.polling_rate is not None:
             write(
                 "polling",
@@ -402,7 +402,7 @@ class SettingsApplyCoordinator:
             )
         for slot, binding in (snapshot.back_paddle_bindings or {}).items():
             slot_label = slot.name if hasattr(slot, "name") else str(slot)
-            write(
+            trailer_write(
                 f"back_paddle_{slot_label}",
                 lambda slot=slot, binding=binding: settings_service.set_back_paddle_binding(
                     slot,
@@ -416,19 +416,13 @@ class SettingsApplyCoordinator:
             )
 
         # --- Vulnerable-field trailers (each preceded by field_delay sleep) ---
-        # Hardware-validated safe pattern: one isolated write per ~100 ms
-        # firmware-quiet window. A bulk-batch alternative was rejected — the
-        # back-to-back cascade dropped sensitivity_right to 14% commit. Order
+        # Safe pattern: one isolated write per firmware-quiet window
+        # (WRITE_QUIET_S). Order
         # within the trailer is stable for predictable diagnostics; no field
         # is written in both the main burst and the trailer.
         #
-        # axis_inversion is included here as of the axis_inversion
-        # investigation: the prior "axis_inv is 0% always"
-        # framing was a get_axis_inversion read-offset bug, not a write
-        # failure. Post-fix re-validation showed axis_inv writes share the
-        # same in-burst-cascade band (20-27% commit) as the other vulnerable
-        # fields, so axis_inv joins the trailer at its original burst-order
-        # position (after deadzones, before sensitivities).
+        # axis_inversion needs the quiet time like the other fields and keeps
+        # its original position (after deadzones, before sensitivities).
         for label, attr_name, setter_name in _PRE_SENSITIVITY_TRAILER_STEPS:
             value = getattr(snapshot, attr_name)
             if value is not None:
@@ -511,10 +505,7 @@ class SettingsApplyCoordinator:
 
         # --- step_size trailer (unchanged from prior work) ---
         # step_size (cat 0x0d) was the first field characterized with this
-        # quirk; 100% commit rate at 100 ms settle, hardware-validated
-        # across N=60 trials. Kept as its own configurable delay
-        # so the step_size work's separate hardware envelope (100/200/500 ms)
-        # remains the source of truth for that field's settle.
+        # quirk. Kept as its own configurable delay.
         if snapshot.step_size is not None:
             if (
                 not write_state.abort_remaining
@@ -528,9 +519,7 @@ class SettingsApplyCoordinator:
             # burst, the noisiest moment for the in-burst-rejection quirk. A
             # single un-verified write here is exactly where the revert-to-1 bug
             # bites, so read back and re-write on mismatch; a real reject now
-            # surfaces as a failed apply row instead of a silent revert. The
-            # default verify settle (100 ms) matches the hardware-validated
-            # step_size envelope.
+            # surfaces as a failed apply row instead of a silent revert.
             write(
                 "step_size",
                 lambda: settings_service.set_step_size_verified(snapshot.step_size),

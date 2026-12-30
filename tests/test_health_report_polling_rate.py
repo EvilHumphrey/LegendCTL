@@ -133,6 +133,26 @@ class HealthReportProfileAttributionTests(unittest.TestCase):
 
         self.assertIsNone(ctx.profile_name)
 
+    def test_profile_with_failed_writes_is_not_named(self) -> None:
+        stable_id = "HID\\VID_413D&PID_2104\\UNIT_A"
+        self.last_applied_store.save_for_controller(
+            LastAppliedRecord(
+                profile_name="Never Landed",
+                applied_at="2026-12-15T00:00:00Z",
+                include_device=True,
+                failed_fields=("vibration",),
+                snapshot=empty_controller_snapshot(),
+            ),
+            stable_id,
+        )
+        service = _build_default_health_report_service(
+            settings_service=None,
+            device_service=_FakeDeviceService(stable_identifier=stable_id),
+            wrapper_profile_store=_FakeProfileStore(profiles=[]),
+            last_applied_store=self.last_applied_store,
+        )
+        self.assertIsNone(service._device_context_provider().profile_name)
+
     def test_last_applied_profile_wins_over_newer_local_draft(self) -> None:
         stable_id = "HID\\VID_413D&PID_2104\\UNIT_A"
         self.last_applied_store.save_for_controller(

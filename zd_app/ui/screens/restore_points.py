@@ -48,6 +48,7 @@ from zd_app.services.restore_point_service import (
     ControllerPresenceChangedError,
     RestorePointService,
     restorable_field_names,
+    restored_field_names,
 )
 from zd_app.storage.restore_point_models import (
     CaptureSource,
@@ -1541,7 +1542,9 @@ def _execute_restore(shell) -> None:
         return
     prepare_snapshot = getattr(shell, "_prepare_controller_snapshot_for_restore", None)
     runner_options = (
-        {"before_start": prepare_snapshot} if callable(prepare_snapshot) else {}
+        {"before_start": lambda: prepare_snapshot(restored_field_names(prepared))}
+        if callable(prepare_snapshot)
+        else {}
     )
     if not runner(job, on_done, **runner_options):
         # Refused — another flow is in flight. Leave IN_PROGRESS (it would

@@ -24,6 +24,7 @@ from zd_app.services.settings_service import (
     ButtonMapping,
     ButtonSlot,
     ControllerSnapshot,
+    LIGHTING_VERIFY_SETTLE_S,
     LightingMode,
     LightingSettings,
     LightingZone,
@@ -37,12 +38,14 @@ from zd_app.services.settings_service import (
     SetPollingRateResult,
     SetStepSizeOutcome,
     SetStepSizeResult,
+    STEP_SIZE_VERIFY_SETTLE_S,
     SettingsService,
     StickDeadzones,
     TriggerMode,
     TriggerSettings,
     TriggerVibrationMode,
     VibrationSettings,
+    WRITE_QUIET_S,
 )
 
 
@@ -327,6 +330,54 @@ class CoordinatorAggregationTests(unittest.TestCase):
         settings_service.set_vibration.assert_called_once()
         settings_service.set_all_deadzones.assert_not_called()
         settings_service.set_step_size_verified.assert_not_called()
+
+
+class CoordinatorQuietTimeTests(unittest.TestCase):
+    def test_default_quiet_time_outlasts_the_controller_store_window(self) -> None:
+        # Bench runs lost writes with gaps up to 0.12 s. Keep a real margin.
+        self.assertGreaterEqual(WRITE_QUIET_S, 0.2)
+        self.assertEqual(STEP_SIZE_VERIFY_SETTLE_S, WRITE_QUIET_S)
+        self.assertEqual(LIGHTING_VERIFY_SETTLE_S, WRITE_QUIET_S)
+
+    def test_every_write_after_the_first_waits(self) -> None:
+        events: list[object] = []
+        service = mock.Mock()
+        for name in (
+            "set_polling_rate",
+            "set_back_paddle_binding",
+            "set_vibration",
+            "set_button_binding",
+            "set_zone_lighting_verified",
+            "set_step_size_verified",
+        ):
+            getattr(service, name).side_effect = lambda *_args, name=name: (
+                events.append(name) or _polling_result(SetPollingRateOutcome.OK)
+            )
+
+        with mock.patch(
+            "zd_app.services.settings_apply_coordinator.time.sleep", events.append
+        ):
+            result = SettingsApplyCoordinator(service).apply_snapshot(
+                _empty_snapshot(
+                    polling_rate=PollingRate.HZ_1000,
+                    back_paddle_bindings={
+                        MacroSlot.M1: BackPaddleBinding(target=None),
+                        MacroSlot.M2: BackPaddleBinding(target=None),
+                    },
+                    vibration=_vibration_delta(),
+                    button_bindings={
+                        ButtonSlot.A: ButtonMapping(),
+                        ButtonSlot.B: ButtonMapping(),
+                    },
+                    lighting_zones={LightingZone.HOME: mock.Mock()},
+                    step_size=73,
+                )
+            )
+
+        self.assertEqual(result.failed, [])
+        self.assertEqual(len(events), 15)
+        self.assertEqual(events[1::2], [WRITE_QUIET_S] * 7)
+        self.assertNotIn(WRITE_QUIET_S, events[0::2])
 
 
 class CoordinatorBackPaddleTests(unittest.TestCase):
@@ -838,9 +889,8 @@ def _real_service_with_raising_readback() -> SettingsService:
 class CoordinatorStepSizeTrailerTests(unittest.TestCase):
     """The step_size write is deferred to AFTER the rest of the burst.
 
-    Background: hardware testing on 2026-05-25 showed the firmware silently
-    rejects step_size (cat 0x0d) writes inside multi-field bursts at ~67% rate.
-    Deferring to a trailer after a short settle restores 100% commit.
+    Background: hardware testing showed that a step_size (cat 0x0d) write sent
+    straight after other settings is not always kept.
     """
 
     def test_step_size_writes_after_all_other_settings(self) -> None:
@@ -955,10 +1005,9 @@ class CoordinatorStepSizeTrailerTests(unittest.TestCase):
         # WRITE_FAILED is transient per the existing convention.
         self.assertTrue(failure.is_transient)
 
-    def test_step_size_trailer_default_delay_is_100ms(self) -> None:
-        """Default trailer delay matches the 100ms hardware-validated commit threshold."""
+    def test_step_size_trailer_default_delay_is_the_quiet_time(self) -> None:
         coordinator = SettingsApplyCoordinator(mock.Mock())
-        self.assertAlmostEqual(coordinator._step_size_trailer_delay_s, 0.1)
+        self.assertAlmostEqual(coordinator._step_size_trailer_delay_s, WRITE_QUIET_S)
 
     def test_step_size_trailer_uses_verified_setter(self) -> None:
         """The apply trailer must drive step_size through set_step_size_verified.
@@ -1078,9 +1127,8 @@ def _full_vulnerable_snapshot(**overrides) -> ControllerSnapshot:
     """Snapshot with all 10 vulnerable fields set to deltas (no polling/step_size).
 
     axis_inversion was reclassified into the vulnerable bucket on 2026-05-25
-    after the axis_inversion investigation found the prior 0% reading
-    was a read-offset bug, not a write failure. Writes share the same in-
-    burst-cascade band as the other 8 fields.
+    after a read-offset bug that hid its writes was fixed. It needs the same
+    quiet time as the other 8 fields.
     """
     base = dict(
         vibration=_vibration_delta(),
@@ -1119,15 +1167,9 @@ _VULNERABLE_SETTER_NAMES = (
 class CoordinatorFieldTrailerTests(unittest.TestCase):
     """The 8 vulnerable fields are deferred to per-field trailers.
 
-    Background: hardware testing found 8 of 9 testable in-burst-
-    eligible fields share the step_size firmware-rejection quirk (commit rates
-    14-90% in burst). A bulk-batch trailer alternative was tested + rejected —
-    the cascade re-triggers in the back-to-back batch and
-    sensitivity_right drops to 14%. The chosen fix: each
-    vulnerable field is preceded by a ``field_trailer_delay_s`` sleep so the
-    firmware has a quiet window before the next write. polling_rate stays in
-    the main burst (clean in burst). axis_inversion and back_paddle_bindings
-    keep their original main-burst positions as out of scope here.
+    Background: hardware testing showed that settings sent back to back are not
+    always kept. Each one is preceded by a ``field_trailer_delay_s`` sleep.
+    polling_rate goes first, so it needs no wait. Paddles follow it and wait too.
     """
 
     def _coordinator_with_all_setters_ok(self, **kwargs) -> tuple[mock.Mock, SettingsApplyCoordinator]:
@@ -1348,10 +1390,9 @@ class CoordinatorFieldTrailerTests(unittest.TestCase):
             "VERIFY_FAILED already retried internally -- not transient",
         )
 
-    def test_field_trailer_default_delay_is_100ms(self) -> None:
-        """Default field-trailer delay matches the 100ms hardware-validated threshold."""
+    def test_field_trailer_default_delay_is_the_quiet_time(self) -> None:
         coordinator = SettingsApplyCoordinator(mock.Mock())
-        self.assertAlmostEqual(coordinator._field_trailer_delay_s, 0.1)
+        self.assertAlmostEqual(coordinator._field_trailer_delay_s, WRITE_QUIET_S)
 
     def test_axis_inversion_writes_in_per_field_trailer(self) -> None:
         """axis_inversion was absorbed into the per-field trailer after the
@@ -1386,8 +1427,8 @@ class CoordinatorFieldTrailerTests(unittest.TestCase):
             ],
         )
 
-    def test_back_paddle_bindings_stay_in_main_burst_not_trailer(self) -> None:
-        """back_paddle writes must fire BEFORE the first trailer sleep (write-only field; spec keeps in burst)."""
+    def test_back_paddle_bindings_wait_and_keep_their_position(self) -> None:
+        """Paddles can't be read back, so a write sent too early would be lost unseen."""
         settings_service, coordinator = self._coordinator_with_all_setters_ok(
             field_trailer_delay_s=0.1,
             step_size_trailer_delay_s=0.0,
@@ -1404,8 +1445,8 @@ class CoordinatorFieldTrailerTests(unittest.TestCase):
         with mock.patch("zd_app.services.settings_apply_coordinator.time.sleep") as sleep:
             coordinator.apply_snapshot(snapshot)
 
-        # Exactly one sleep (for vibration) — back_paddle is NOT trailered.
-        sleep.assert_called_once_with(0.1)
+        # One sleep before each paddle and one before vibration.
+        self.assertEqual(sleep.call_args_list, [mock.call(0.1)] * 3)
         method_calls = [c[0] for c in settings_service.method_calls]
         # Both back_paddle writes occur before the vulnerable trailer.
         vibration_idx = method_calls.index("set_vibration")

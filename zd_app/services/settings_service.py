@@ -1,9 +1,8 @@
 """Settings protocol service for ZD Gaming Zone 1.2.7 feature reads/writes.
 
 This service targets the stock ``VID_413D&PID_2104`` MI_02 vendor-defined
-HID interface. It is independent of the opt-in standalone trigger service:
-polling-rate writes do not require ``VID_20BC`` enumeration and do not run a
-background keepalive loop.
+HID interface. Polling-rate writes do not require ``VID_20BC`` enumeration and
+do not run a background keepalive loop.
 
 Protocol source: the documented v1.2.7 vendor HID protocol.
 """
@@ -14,11 +13,12 @@ import ctypes as c
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from ctypes import wintypes as w
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import partial
-from typing import Callable, Optional, TypeVar
+from typing import Callable, Iterator, Optional, TypeVar
 
 from zd_app.system_dll import load_system_dll
 
@@ -70,6 +70,12 @@ WRITE_FILE_CANCEL_JOIN_TIMEOUT_MS = 250
 STOP_READER_REAP_TIMEOUT_S = 0.5
 READ_STALE_RESPONSE_MAX_DISCARDS = 64
 WRITE_RETRY_DELAY_S = 0.05
+# Leave this long between two settings. The controller can ignore a write that
+# follows another too closely: WriteFile returns OK but a later read shows the
+# old value. Bench runs on one unit (firmware 1.24, 2026-12-30) saw that with
+# gaps up to 0.12 s and not from 0.14 s up; the rest is margin for other units.
+# _write_payload_with_retry enforces it for every setting this service sends.
+WRITE_QUIET_S = 0.2
 ERROR_DEVICE_NOT_CONNECTED = 1167
 # Reported by _default_write_file when a write outlives WRITE_FILE_TIMEOUT_MS.
 ERROR_WRITE_TIMEOUT = 1460
@@ -104,7 +110,7 @@ STEP_SIZE_VALUE_DEFAULT = 73
 # surfacing VERIFY_FAILED. The settle rides the injected self._sleep seam, so
 # tests stub it to a no-op (no real sleep in the suite).
 STEP_SIZE_VERIFY_ATTEMPTS = 3
-STEP_SIZE_VERIFY_SETTLE_S = 0.1
+STEP_SIZE_VERIFY_SETTLE_S = WRITE_QUIET_S
 CATEGORY_BUTTON_BINDING = 0x02
 BUTTON_BINDING_SUBCOMMAND = 0x00
 # The 16 sequential per-slot button-binding reads intermittently drop or
@@ -160,7 +166,7 @@ LIGHTING_SUBCOMMAND = 0x00
 # set_step_size_verified uses. The settle rides the injected self._sleep seam, so
 # tests stub it to a no-op (no real sleep in the suite).
 LIGHTING_VERIFY_ATTEMPTS = 3
-LIGHTING_VERIFY_SETTLE_S = 0.1
+LIGHTING_VERIFY_SETTLE_S = WRITE_QUIET_S
 CATEGORY_BACK_PADDLE_PRIMARY = 0x03
 CATEGORY_BACK_PADDLE_BINDING = 0x05
 CATEGORY_BACK_PADDLE_BULK = 0x12
@@ -1924,6 +1930,13 @@ class SettingsService:
         # The two bytes read after the USB polling rate on the current HID
         # connection, so a write can send them back. None = not read yet.
         self._polling_rate_suffix: Optional[bytes] = None
+        # When the last setting finished sending. Kept across connections: a
+        # quick restart can reach the same controller.
+        self._last_setting_sent_at: Optional[float] = None
+        # Held for one whole setting, including its wait, its retry and every
+        # frame of a paddle pair, so two threads can't share one quiet interval.
+        # Taken before the lifecycle lock, never while holding it.
+        self._setting_send_lock = threading.RLock()
 
     @property
     def target_path(self) -> Optional[str]:
@@ -2156,13 +2169,39 @@ class SettingsService:
             self._active_writers[writer] = handle
             return True
 
-    def _writer_finished(self, writer: threading.Thread, handle: int) -> None:
+    def _writer_finished(
+        self, writer: threading.Thread, admission: _HandleAdmission
+    ) -> None:
+        handle = admission.handle
+        # First: a write can finish after its caller gave up or the session was
+        # stopped, and the next session must still keep its distance from it.
+        self._note_setting_sent(admission)
         # Release (which may close the retired handle) before unregistering, so a
         # replacement handle never overlaps the old one.
         self._release_io_lease(handle)
         with self._handle_lock:
             self._active_writers.pop(writer, None)
             self._stuck_writers.discard(writer)
+
+    @contextmanager
+    def try_hold_setting_send(self) -> Iterator[bool]:
+        """Reserve the next send without waiting; yields False if one is running.
+
+        For a thread that must not wait seconds for another thread's write.
+        """
+
+        held = self._setting_send_lock.acquire(blocking=False)
+        try:
+            yield held
+        finally:
+            if held:
+                self._setting_send_lock.release()
+
+    def _note_setting_sent(self, admission: _HandleAdmission) -> None:
+        """Start the quiet interval. Read queries use the read/write handle."""
+
+        if not admission.read_write:
+            self._last_setting_sent_at = self._clock()
 
     def _has_orphaned_writer_locked(self) -> bool:
         """Whether a write is still pending on a handle already retired.
@@ -2197,12 +2236,15 @@ class SettingsService:
     ) -> tuple[bool, int, int]:
         handle = admission.handle
         if self._write_file is not _default_write_file:
-            return self._write_file(handle, payload)
+            try:
+                return self._write_file(handle, payload)
+            finally:
+                self._note_setting_sent(admission)
         return _default_write_file(
             handle,
             payload,
             on_writer_started=lambda writer: self._writer_started(writer, admission),
-            on_writer_finished=lambda writer: self._writer_finished(writer, handle),
+            on_writer_finished=lambda writer: self._writer_finished(writer, admission),
         )
 
     def _register_active_reader(
@@ -2484,7 +2526,33 @@ class SettingsService:
         payload: bytes,
         *,
         context: str,
+        same_setting: bool = False,
     ) -> _WritePayloadResult:
+        """Send one setting frame, retrying once if ``WriteFile`` fails.
+
+        Waits out ``WRITE_QUIET_S`` since the previous setting first.
+        ``same_setting`` marks a later frame of a multi-frame setting, which
+        follows directly.
+        """
+
+        with self._setting_send_lock:
+            return self._write_payload_with_retry_locked(
+                admission, payload, context=context, same_setting=same_setting
+            )
+
+    def _write_payload_with_retry_locked(
+        self,
+        admission: _HandleAdmission,
+        payload: bytes,
+        *,
+        context: str,
+        same_setting: bool,
+    ) -> _WritePayloadResult:
+        if not same_setting and self._last_setting_sent_at is not None:
+            wait_s = WRITE_QUIET_S - (self._clock() - self._last_setting_sent_at)
+            if wait_s > 0:
+                self._sleep(wait_s)
+        # After the wait, so a controller swapped meanwhile is still refused.
         if admission.read_write or not self._admission_is_current(admission):
             return _WritePayloadResult(
                 ok=False,
@@ -3118,11 +3186,12 @@ class SettingsService:
 
             written = 0
             retried_any = False
-            for payload in payloads:
+            for index, payload in enumerate(payloads):
                 write_result = self._write_payload_with_retry(
                     handle_result.admission,
                     payload,
                     context=f"back_paddle:{slot.name}",
+                    same_setting=index > 0,
                 )
                 written += write_result.bytes_written or 0
                 retried_any = retried_any or write_result.retried
@@ -3131,25 +3200,25 @@ class SettingsService:
             return True, written, retried_any, None
 
         admitted_target_path = handle_result.target_path
-        ok, total_written, retried, last_err = _write_pair()
         # Back-paddle categories are write-only (no read-back channel), so a
-        # frame that fails AFTER an earlier frame in the pair committed would
-        # otherwise leave the firmware half-configured (binding written,
-        # terminator missing) with nothing able to detect it. Re-attempt the
-        # FULL pair as a UNIT once before giving up: a transient terminator
-        # rejection (the firmware in-burst quirk) recovers to a fully-written
-        # pair; a permanent failure still returns WRITE_FAILED — never a false
-        # OK. Single-frame (unbound) writes already self-retry per frame, so the
-        # unit re-attempt only applies to the multi-frame bound case.
-        if (
-            not ok
-            and len(payloads) > 1
-            and not _is_disconnect_win32_error(last_err)
-            and self.target_path == admitted_target_path
-        ):
-            retried = True
-            ok, retry_written, _, last_err = _write_pair()
-            total_written += retry_written
+        # frame whose write fails AFTER an earlier frame in the pair was sent
+        # would otherwise leave half a pair (binding sent, terminator missing)
+        # with nothing able to detect it. Re-attempt the FULL pair as a UNIT once
+        # before giving up; a second failure still returns WRITE_FAILED. OK only
+        # means both writes completed, not that the firmware kept them.
+        # Single-frame (unbound) writes already self-retry per frame, so the unit
+        # re-attempt only applies to the multi-frame bound case.
+        with self._setting_send_lock:
+            ok, total_written, retried, last_err = _write_pair()
+            if (
+                not ok
+                and len(payloads) > 1
+                and not _is_disconnect_win32_error(last_err)
+                and self.target_path == admitted_target_path
+            ):
+                retried = True
+                ok, retry_written, _, last_err = _write_pair()
+                total_written += retry_written
 
         if not ok:
             return SetBackPaddleBindingResult(

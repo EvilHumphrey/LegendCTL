@@ -1978,6 +1978,20 @@ class DiagnosticsDeadzoneWriteTests(unittest.TestCase):
         _capture(shell._flush_slider_throttle)
         self.assertEqual(shell._diag_deadzone_status_key, "mismatch")
 
+    def test_mismatch_shows_the_values_that_were_found(self) -> None:
+        # The next slider edit sends all four values.
+        shell, service = self._shell(StickDeadzones(0, 0, 0, 0))
+        shell._dpg_context_ready = True
+        found = StickDeadzones(9, 9, 9, 9)
+        service.readback = found
+        self._queue_elapsed_deadzone_write(shell, StickDeadzones(3, 3, 3, 3))
+        with patch("zd_app.ui.app_shell.live_verify.sync_deadzone_card") as sync, patch(
+            "zd_app.ui.app_shell.controller.refresh_state"
+        ), patch.object(shell, "refresh_shell"):
+            _capture(shell._flush_slider_throttle)
+        sync.assert_called_once_with(shell, found)
+        self.assertEqual(shell._diag_deadzone_status_key, "mismatch")
+
     def test_flush_timeout_marks_sent_unverified(self) -> None:
         # Item J: a read-back TimeoutError after a SUCCESSFUL write reports
         # "sent, could not verify" — never a mismatch/failure — and never raises

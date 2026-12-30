@@ -215,6 +215,43 @@ class XInputSampleProviderPlayerIndexTests(unittest.TestCase):
         self.assertFalse(second.connected)
         self.assertEqual(calls, [0, 1, 1])
 
+    def test_auto_provider_scans_again_for_each_capture(self) -> None:
+        slot_states = {1: (30, -32768)}
+        dll, _calls = self._multi_slot_dll(slot_states)
+        provider = make_xinput_sample_provider(
+            user_index_provider=lambda: None,
+            dll_loader=lambda: dll,
+        )
+
+        def capture() -> Sample:
+            collector = SampleCollector(provider, sample_cap=1, poll_yield_ns=0)
+            collector.start()
+            collector._thread.join(timeout=5)
+            return collector.stop()[0]
+
+        self.assertTrue(capture().connected)
+        # Replugged between two checks, the controller comes back in slot 2.
+        del slot_states[1]
+        slot_states[2] = (40, 32767)
+        second = capture()
+        self.assertTrue(second.connected)
+        self.assertEqual(second.left_stick_x, 100)
+
+    def test_capture_keeps_the_slot_it_started_with(self) -> None:
+        dll, calls = self._multi_slot_dll({0: (1, 16384), 1: (2, -16384)})
+        selected = {"slot": 0}
+        provider = make_xinput_sample_provider(
+            user_index_provider=lambda: selected["slot"],
+            dll_loader=lambda: dll,
+        )
+        provider.begin_capture()
+        provider()
+        selected["slot"] = 1
+        provider()
+        provider.begin_capture()
+        provider()
+        self.assertEqual(calls, [0, 0, 1])
+
     def test_dynamic_switch_from_player_1_to_player_2(self) -> None:
         dll, calls = self._multi_slot_dll({0: (1, 16384), 1: (2, -16384)})
         selected = {"slot": 0}

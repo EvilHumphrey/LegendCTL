@@ -428,6 +428,22 @@ class NamedApplyRecordingTests(unittest.TestCase):
             self._apply(shell)
             self.assertIsNone(store.load())
 
+    def test_apply_that_sent_nothing_keeps_the_earlier_record(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = LastAppliedStore(base_dir=tmp)
+            shell = _make_shell(
+                _RecordingService(empty_snapshot()), last_applied_store=store
+            )
+            for name, attempted in (("sent", 1), ("nothing selected", 0)):
+                shell._record_last_applied_safe(
+                    name,
+                    _APPLY_SNAPSHOT,
+                    ApplyResult(total_attempted=attempted),
+                    include_device=True,
+                    controller_stable_identifier=_UNIT_A,
+                )
+            self.assertEqual(store.load_for_controller(_UNIT_A).profile_name, "sent")
+
     def test_unknown_controller_identity_abstains_without_recording(self) -> None:
         with TemporaryDirectory() as tmp:
             store = LastAppliedStore(base_dir=tmp)

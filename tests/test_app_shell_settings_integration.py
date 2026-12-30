@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 import unittest
+from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -142,6 +145,9 @@ def _make_shell(
     )
     shell.refresh_shell = lambda: None
     shell.rebuild_current_screen = lambda: None
+    # Write spacing has its own tests; don't really sleep between fake writes.
+    shell._apply_coordinator._field_trailer_delay_s = 0
+    shell._apply_coordinator._step_size_trailer_delay_s = 0
     return shell
 
 
@@ -150,6 +156,11 @@ def _controller_button_mapping(target: ControllerButtonTarget) -> ButtonMapping:
 
 
 _DEFAULT = object()
+
+
+def _full_snapshot_8point() -> ControllerSnapshot:
+    curve = SENSITIVITY_PRESETS_8POINT["Linear"]
+    return _full_snapshot(sensitivity_left_8point=curve, sensitivity_right_8point=curve)
 
 
 def _full_snapshot(
@@ -485,7 +496,22 @@ class _ReadbackVerificationSettingsService:
         )
 
 
-class TestAppShellSettingsIntegration(unittest.TestCase):
+class _DpgContextTestCase(unittest.TestCase):
+    """Widget syncs ask DearPyGui whether an item exists.
+
+    With no context that can crash the process, depending on what ran before.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        import dearpygui.dearpygui as dpg
+
+        dpg.create_context()
+        cls.addClassCleanup(dpg.destroy_context)
+
+
+class TestAppShellSettingsIntegration(_DpgContextTestCase):
     def test_app_shell_accepts_settings_service_parameter(self) -> None:
         settings_service = MagicMock()
 
@@ -2136,6 +2162,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
         )
         settings_service.set_vibration.return_value = result
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         values = {
             "vibration_lg_slider": 30,
             "vibration_rg_slider": 50,
@@ -2162,6 +2189,168 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
             "OK: Vibration settings written.",
         )
 
+    def test_group_edits_are_refused_while_the_group_is_unread(self) -> None:
+        # Its widgets hold defaults or an older read; one edit would send them all.
+        cases = {
+            "apply_vibration_settings": {"vibration": None},
+            "apply_left_trigger_settings": {"trigger_left": None},
+            "apply_right_axis_inversion": {"axis_inversion_right": None},
+            "apply_lighting": {"lighting_zones": {}},
+            "apply_left_sensitivity_curve": {"sensitivity_left": None},
+            "apply_right_sensitivity_curve_8point": {"sensitivity_right_8point": None},
+        }
+        values = {"lighting_zone_combo": "Right", "lighting_mode_combo": "Fade"}
+        for name, missing in cases.items():
+            with self.subTest(name):
+                settings_service = MagicMock()
+                shell = _make_shell(settings_service)
+                shell.last_controller_snapshot = replace(_full_snapshot(), **missing)
+                with patch(
+                    "zd_app.ui.app_shell.dpg.get_value", side_effect=values.__getitem__
+                ):
+                    self.assertIsNone(getattr(shell, name)())
+                self.assertEqual(settings_service.mock_calls, [])
+                shell.device_service.record_apply_result.assert_called_once_with(
+                    False, i18n.t("controller.read_required")
+                )
+
+    def test_group_edits_replace_the_cached_values(self) -> None:
+        # Otherwise Save Current stores the values from before the edit.
+        ok = SimpleNamespace(outcome=SetVibrationOutcome.OK, error_code=None)
+        before = _full_snapshot()
+        settings_service = MagicMock()
+        settings_service.set_left_stick_inversion.return_value = ok
+        settings_service.set_left_trigger_settings.return_value = ok
+        settings_service.set_vibration.return_value = ok
+        settings_service.set_zone_lighting.return_value = ok
+        shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = before
+        values = {
+            "axis_inv_left_x_checkbox": not before.axis_inversion_left.x_inverted,
+            "axis_inv_left_y_checkbox": before.axis_inversion_left.y_inverted,
+            "trigger_left_min_slider": 11,
+            "trigger_left_max_slider": 77,
+            "trigger_left_mode_combo": "Long",
+            "vibration_lg_slider": 31,
+            "vibration_rg_slider": 32,
+            "vibration_lm_slider": 33,
+            "vibration_rm_slider": 34,
+            "vibration_mode_combo": "Stereo Resonance",
+            "lighting_zone_combo": "Right",
+            "lighting_mode_combo": "Fade",
+            "lighting_on_checkbox": True,
+            "lighting_brightness_slider": 99,
+            "lighting_r_slider": 1,
+            "lighting_g_slider": 2,
+            "lighting_b_slider": 3,
+        }
+        with patch("zd_app.ui.app_shell.dpg.get_value", side_effect=values.__getitem__):
+            shell.apply_left_axis_inversion()
+            shell.apply_left_trigger_settings()
+            shell.apply_vibration_settings()
+            shell.apply_lighting()
+        after = shell.last_controller_snapshot
+        self.assertEqual(
+            after.axis_inversion_left, settings_service.set_left_stick_inversion.call_args.args[0]
+        )
+        self.assertEqual(
+            after.trigger_left, settings_service.set_left_trigger_settings.call_args.args[0]
+        )
+        self.assertEqual(after.vibration, settings_service.set_vibration.call_args.args[0])
+        zone, lighting = settings_service.set_zone_lighting.call_args.args
+        self.assertEqual(after.lighting_zones, {**before.lighting_zones, zone: lighting})
+        self.assertEqual(after.trigger_right, before.trigger_right)
+
+    def test_a_curve_edit_keeps_the_last_read_curve_to_go_back_to(self) -> None:
+        read = _full_snapshot(
+            sensitivity_left_8point=SENSITIVITY_PRESETS_8POINT["Smooth"],
+            sensitivity_right_8point=SENSITIVITY_PRESETS_8POINT["Balanced"],
+        )
+        edited = SENSITIVITY_PRESETS_8POINT["Aggressive"]
+        settings_service = MagicMock()
+        settings_service.get_all_settings.return_value = read
+        settings_service.set_left_stick_sensitivity_curve_8point.return_value = (
+            SimpleNamespace(outcome=SetSensitivityCurveOutcome.OK, error_code=None)
+        )
+        shell = _make_shell(settings_service)
+        _run_with_widget_capture(shell.refresh_from_controller)
+        values = {
+            f"sensitivity_left_a{i}{axis}_slider_8point": getattr(anchor, axis)
+            for i, anchor in enumerate(edited, start=1)
+            for axis in "xy"
+        }
+        with patch("zd_app.ui.app_shell.dpg.get_value", side_effect=values.__getitem__):
+            shell.apply_left_sensitivity_curve_8point()
+        self.assertEqual(shell.last_controller_snapshot.sensitivity_left_8point, edited)
+        self.assertEqual(
+            shell.last_read_controller_snapshot.sensitivity_left_8point,
+            read.sensitivity_left_8point,
+        )
+        self.assertTrue(shell.settings_edited_since_read)
+        shell._invalidate_cached_controller_settings()
+        self.assertIsNone(shell.last_read_controller_snapshot)
+        self.assertFalse(shell.settings_edited_since_read)
+
+    def test_a_failed_group_edit_keeps_the_cached_values(self) -> None:
+        settings_service = MagicMock()
+        settings_service.set_left_stick_inversion.return_value = SimpleNamespace(
+            outcome=SetVibrationOutcome.WRITE_FAILED, error_code=31
+        )
+        shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = before = _full_snapshot()
+        with patch("zd_app.ui.app_shell.dpg.get_value", return_value=True):
+            shell.apply_left_axis_inversion()
+        self.assertEqual(shell.last_controller_snapshot, before)
+
+    def test_save_current_is_refused_while_a_controller_job_runs(self) -> None:
+        # An Apply or Safe Import is replacing the values read before it.
+        shell = _make_shell(MagicMock())
+        shell.last_controller_snapshot = _full_snapshot()
+        shell.wrapper_profile_store = MagicMock()
+        shell._hid_job_in_flight = True
+        shell._refuse_hid_job = MagicMock()
+        shell.save_current_as_named_wrapper_profile("Stale")
+        shell._refuse_hid_job.assert_called_once()
+        shell.wrapper_profile_store.save.assert_not_called()
+        shell._hid_job_in_flight = False
+        shell.save_current_as_named_wrapper_profile("Fresh")
+        shell.wrapper_profile_store.save.assert_called_once()
+
+    def test_save_current_waits_until_a_finished_job_is_published(self) -> None:
+        # DearPyGui runs callbacks on another thread, so a click can land while
+        # the finished job is still replacing the cached values.
+        shell = _make_shell(MagicMock())
+        shell.last_controller_snapshot = _full_snapshot()
+        shell.wrapper_profile_store = MagicMock()
+        shell._hid_job_in_flight = True
+
+        def on_done(_result) -> None:
+            self.assertFalse(shell._hid_job_in_flight)
+            shell.save_current_as_named_wrapper_profile("Stale")
+
+        shell._hid_job_completions.put((on_done, None, True))
+        shell._drain_hid_job_completions()
+        shell.wrapper_profile_store.save.assert_not_called()
+        shell.save_current_as_named_wrapper_profile("Fresh")
+        shell.wrapper_profile_store.save.assert_called_once()
+
+    def test_a_direct_edit_is_not_shown_as_read_from_the_controller(self) -> None:
+        from zd_app.ui.screens.diagnostics import _trust_matrix_signals
+
+        settings_service = MagicMock()
+        settings_service.set_left_stick_inversion.return_value = SimpleNamespace(
+            outcome=SetAxisInversionOutcome.OK, error_code=None
+        )
+        settings_service.get_all_settings.return_value = _full_snapshot()
+        shell = _make_shell(settings_service)
+        _run_with_widget_capture(shell.refresh_from_controller)
+        self.assertFalse(_trust_matrix_signals(shell).settings_edited_since_read)
+        with patch("zd_app.ui.app_shell.dpg.get_value", return_value=True):
+            shell.apply_left_axis_inversion()
+        self.assertTrue(_trust_matrix_signals(shell).settings_edited_since_read)
+        _run_with_widget_capture(shell.refresh_from_controller)
+        self.assertFalse(_trust_matrix_signals(shell).settings_edited_since_read)
+
     def test_apply_vibration_settings_maps_all_mode_labels(self) -> None:
         cases = [
             ("Native Trigger Vibration", TriggerVibrationMode.NATIVE),
@@ -2176,6 +2365,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
                     error_code=None,
                 )
                 shell = _make_shell(settings_service)
+                shell.last_controller_snapshot = _full_snapshot()
                 values = {
                     "vibration_lg_slider": 15,
                     "vibration_rg_slider": 15,
@@ -2197,6 +2387,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
             error_code=None,
         )
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         values = {
             "vibration_lg_slider": 15,
             "vibration_rg_slider": 15,
@@ -2220,6 +2411,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
     def test_apply_vibration_settings_unknown_mode_logs_and_returns_early(self) -> None:
         settings_service = MagicMock()
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         values = {
             "vibration_lg_slider": 15,
             "vibration_rg_slider": 15,
@@ -2261,6 +2453,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
             error_code=None,
         )
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         shell._dpg_context_ready = True
         values = {
             "vibration_lg_slider": 15,
@@ -2293,6 +2486,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
             error_code=995,
         )
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         shell._dpg_context_ready = True
         values = {
             "vibration_lg_slider": 15,
@@ -2408,6 +2602,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
         )
         settings_service.set_left_trigger_settings.return_value = result
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         values = {
             "trigger_left_min_slider": 10,
             "trigger_left_max_slider": 80,
@@ -2443,6 +2638,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
         )
         settings_service.set_right_trigger_settings.return_value = result
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         values = {
             "trigger_right_min_slider": 20,
             "trigger_right_max_slider": 90,
@@ -2467,6 +2663,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
     def test_apply_trigger_unknown_mode_no_write(self) -> None:
         settings_service = MagicMock()
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         values = {
             "trigger_left_mode_combo": "Hair",
         }
@@ -2487,6 +2684,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
     def test_apply_trigger_min_gt_max_no_write(self) -> None:
         settings_service = MagicMock()
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         values = {
             "trigger_right_mode_combo": "Short",
             "trigger_right_min_slider": 80,
@@ -2678,6 +2876,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
         )
         settings_service.set_left_stick_sensitivity_curve.return_value = result
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         values = {
             "sensitivity_left_a1x_slider": 0,
             "sensitivity_left_a1y_slider": 0,
@@ -2716,6 +2915,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
         )
         settings_service.set_right_stick_sensitivity_curve.return_value = result
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         values = {
             "sensitivity_right_a1x_slider": 10,
             "sensitivity_right_a1y_slider": 5,
@@ -2752,6 +2952,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
         )
         settings_service.set_left_stick_sensitivity_curve_8point.return_value = result
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot_8point()
         values = {}
         for index in range(1, 9):
             values[f"sensitivity_left_a{index}x_slider_8point"] = (index - 1) * 12
@@ -2781,6 +2982,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
         )
         settings_service.set_right_stick_sensitivity_curve_8point.return_value = result
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot_8point()
         values = {}
         for index in range(1, 9):
             values[f"sensitivity_right_a{index}x_slider_8point"] = (index - 1) * 10 + 1
@@ -2809,6 +3011,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
         )
         settings_service.set_left_stick_sensitivity_curve_8point.return_value = result
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot_8point()
         values = {}
         for index in range(1, 9):
             values[f"sensitivity_left_a{index}x_slider_8point"] = 0
@@ -2874,6 +3077,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
         )
         settings_service.set_left_stick_sensitivity_curve_8point.return_value = result
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot_8point()
         expected = SENSITIVITY_PRESETS_8POINT["Aggressive"]
 
         # Real DPG widgets aren't created here; the preset writes sliders via
@@ -2903,6 +3107,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
         )
         settings_service.set_right_stick_sensitivity_curve_8point.return_value = result
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot_8point()
         expected = SENSITIVITY_PRESETS_8POINT["Smooth"]
 
         values: dict = {}
@@ -3077,6 +3282,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
                     )
                     getattr(settings_service, setter_name).return_value = result
                     shell = _make_shell(settings_service)
+                    shell.last_controller_snapshot = _full_snapshot()
                     values = {}
 
                     def set_value(tag, value):
@@ -3152,6 +3358,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
         )
         settings_service.set_left_stick_inversion.return_value = result
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         values = {
             "axis_inv_left_x_checkbox": True,
             "axis_inv_left_y_checkbox": False,
@@ -3182,6 +3389,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
         )
         settings_service.set_right_stick_inversion.return_value = result
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         values = {
             "axis_inv_right_x_checkbox": False,
             "axis_inv_right_y_checkbox": True,
@@ -3365,6 +3573,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
         )
         settings_service.set_zone_lighting.return_value = result
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         values = {
             "lighting_zone_combo": "Home",
             "lighting_mode_combo": "Breath",
@@ -3399,6 +3608,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
             error_code=None,
         )
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         values = {
             "lighting_zone_combo": "Home 区域",
             "lighting_mode_combo": "常亮",
@@ -3442,6 +3652,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
     def test_apply_lighting_unknown_mode_no_write(self) -> None:
         settings_service = MagicMock()
         shell = _make_shell(settings_service)
+        shell.last_controller_snapshot = _full_snapshot()
         values = {
             "lighting_zone_combo": "Home",
             "lighting_mode_combo": "Rainbow",
@@ -3474,7 +3685,7 @@ class TestAppShellSettingsIntegration(unittest.TestCase):
         shell.device_service.log_event.assert_not_called()
 
 
-class ProfileApplyReadbackVerificationTests(unittest.TestCase):
+class ProfileApplyReadbackVerificationTests(_DpgContextTestCase):
     def _apply_profile(
         self,
         settings_service: _ReadbackVerificationSettingsService,
@@ -3770,7 +3981,7 @@ class ProfileApplyReadbackVerificationTests(unittest.TestCase):
         self.assertIsNone(verification.fields[0].verify_matched)
 
 
-class RestoreAppDefaultsRegressionTests(unittest.TestCase):
+class RestoreAppDefaultsRegressionTests(_DpgContextTestCase):
     """Regression guard for N-C1.
 
     An earlier refactor moved bind_default_font + rebuild_full_ui into
@@ -3817,7 +4028,7 @@ class RestoreAppDefaultsRegressionTests(unittest.TestCase):
         self.assertGreaterEqual(rebuild.call_count, 1)
 
 
-class RefreshFromControllerTimeoutRegressionTests(unittest.TestCase):
+class RefreshFromControllerTimeoutRegressionTests(_DpgContextTestCase):
     """refresh_from_controller must degrade cleanly when the
     settings service raises TimeoutError (the _default_read_file 1500ms
     timeout for unresponsive HID). Without this, a wedged controller would
@@ -3869,7 +4080,7 @@ class RefreshFromControllerTimeoutRegressionTests(unittest.TestCase):
         sleep.assert_called_once_with(READ_TIMEOUT_RETRY_SETTLE_S)
 
 
-class StepSizeAndPollingReadMissGuardTests(unittest.TestCase):
+class StepSizeAndPollingReadMissGuardTests(_DpgContextTestCase):
     """Read-miss display/clobber fix (2026-05-22).
 
     The live-write widgets (step-size slider, polling-rate combo) must stay
@@ -4034,7 +4245,7 @@ class StepSizeAndPollingReadMissGuardTests(unittest.TestCase):
         settings_service.set_polling_rate.assert_not_called()
 
 
-class PollingRate8000FirmwareHonestyTests(unittest.TestCase):
+class PollingRate8000FirmwareHonestyTests(_DpgContextTestCase):
     """8000 Hz needs controller fw v1.18+ — honest non-commit handling.
 
     The manual polling-rate combo write ACKs on a pre-1.18 device but the
@@ -4197,7 +4408,7 @@ class PollingRate8000FirmwareHonestyTests(unittest.TestCase):
         self.assertFalse(success)
 
 
-class DeviceSettingsTests(unittest.TestCase):
+class DeviceSettingsTests(_DpgContextTestCase):
     """Device settings: Profile vs Device persistence model (D3, D5, D6)."""
 
     # --- Save As (D3) -------------------------------------------------------
@@ -4471,7 +4682,7 @@ class DeviceSettingsTests(unittest.TestCase):
         settings_service.set_polling_rate.assert_not_called()
 
 
-class ApplyProfileOnlyDeviceWidgetSnapbackTests(unittest.TestCase):
+class ApplyProfileOnlyDeviceWidgetSnapbackTests(_DpgContextTestCase):
     """Step-size apply-snapback diagnostic (2026-05-24).
 
     "Apply profile only" must not touch the step-size slider or polling-rate
@@ -4565,13 +4776,13 @@ class ApplyProfileOnlyDeviceWidgetSnapbackTests(unittest.TestCase):
         self.assertTrue(shell._polling_rate_hydrated)
 
 
-class SliderWriteThrottleTests(unittest.TestCase):
+class SliderWriteThrottleTests(_DpgContextTestCase):
     """Drag-storm debounce (2026-05-24).
 
     These tests drive ``apply_step_size`` / ``apply_polling_rate`` through
     the inner :class:`_SliderWriteThrottle` and assert leading-edge fire +
     trailing-edge flush semantics. ``time.monotonic`` is mocked so the
-    150 ms window is deterministic; the throttle's internal ``_last_write_ts``
+    200 ms window is deterministic; the throttle's internal ``_last_write_ts``
     dict could be manipulated directly (see ``test_restore_points_hooks.py``
     for that pattern), but the explicit clock-mock here also covers the
     ``apply_*`` call sites' own ``time.monotonic()`` lookups.
@@ -4608,7 +4819,7 @@ class SliderWriteThrottleTests(unittest.TestCase):
     def test_slider_throttle_burst_within_window_writes_once(self) -> None:
         shell, settings_service = self._make_shell_with_settings()
         # 5 calls spaced 20 ms apart — total span 80 ms, all within the
-        # 150 ms window. Only the leading-edge value (140) should reach the
+        # 200 ms window. Only the leading-edge value (140) should reach the
         # service; the rest are stored as pending.
         clock = [100.0]
         with patch(
@@ -4641,11 +4852,118 @@ class SliderWriteThrottleTests(unittest.TestCase):
             [((140,), {}), ((144,), {})],
         )
 
+    def test_slider_flush_sends_one_setting_per_frame(self) -> None:
+        # Each may wait out the quiet time on the render thread.
+        shell, settings_service = self._make_shell_with_settings()
+        with patch("zd_app.ui.app_shell.time.monotonic", return_value=100.0):
+            shell.apply_step_size(140)
+            shell.apply_polling_rate("1000Hz")
+            shell.apply_step_size(141)
+            shell._slider_throttle.should_write_now(
+                "polling_rate",
+                (PollingRate.HZ_2000, "2000Hz"),
+                now=100.0,
+                no_restore_point=False,
+                stable_identifier=shell._manual_write_stable_identifier(),
+            )
+        self.assertEqual(len(shell._slider_throttle.peek_pending()), 2)
+        with patch("zd_app.ui.app_shell.time.monotonic", return_value=101.0):
+            shell._flush_slider_throttle()
+            self.assertEqual(settings_service.set_step_size.call_count, 2)
+            settings_service.set_polling_rate.assert_called_once()
+            shell._flush_slider_throttle()
+        self.assertEqual(settings_service.set_polling_rate.call_count, 2)
+        self.assertEqual(shell._slider_throttle.peek_pending(), [])
+
+    def test_slider_flush_does_not_wait_for_another_thread(self) -> None:
+        # A stuck write holds the send lock until its deadline.
+        shell, settings_service = self._make_shell_with_settings()
+        with patch("zd_app.ui.app_shell.time.monotonic", return_value=100.0):
+            shell.apply_step_size(140)
+            shell.apply_step_size(141)
+        lock = threading.RLock()
+        held_during_send: list[bool] = []
+
+        @contextmanager
+        def try_hold():
+            held = lock.acquire(blocking=False)
+            try:
+                yield held
+            finally:
+                if held:
+                    lock.release()
+
+        def send(_value):
+            # Another thread can't slip in between the check and the write.
+            probe = threading.Thread(
+                target=lambda: held_during_send.append(not lock.acquire(blocking=False))
+            )
+            probe.start()
+            probe.join(5)
+            return SimpleNamespace(outcome=SetStepSizeOutcome.OK, error_code=None)
+
+        settings_service.try_hold_setting_send = try_hold
+        settings_service.set_step_size.side_effect = send
+        release = threading.Event()
+        taken = threading.Event()
+
+        def other_writer() -> None:
+            with lock:
+                taken.set()
+                release.wait(5)
+
+        other = threading.Thread(target=other_writer)
+        other.start()
+        taken.wait(5)
+        with patch("zd_app.ui.app_shell.time.monotonic", return_value=101.0):
+            shell._flush_slider_throttle()
+            settings_service.set_step_size.assert_called_once_with(140)
+            self.assertEqual(shell._slider_throttle.peek_pending(), ["step_size"])
+            release.set()
+            other.join(5)
+            shell._flush_slider_throttle()
+        settings_service.set_step_size.assert_called_with(141)
+        self.assertEqual(held_during_send, [True])
+
+    def test_slider_flush_reserves_even_when_nothing_is_queued_yet(self) -> None:
+        # An edit can be queued from another thread right after the flush starts.
+        shell, settings_service = self._make_shell_with_settings()
+        with patch("zd_app.ui.app_shell.time.monotonic", return_value=100.0):
+            shell.apply_step_size(140)
+
+        @contextmanager
+        def busy():
+            shell._slider_throttle.should_write_now(
+                "step_size",
+                141,
+                now=100.0,
+                no_restore_point=False,
+                stable_identifier=shell._manual_write_stable_identifier(),
+            )
+            yield False
+
+        settings_service.try_hold_setting_send = busy
+        with patch("zd_app.ui.app_shell.time.monotonic", return_value=101.0):
+            shell._flush_slider_throttle()
+        settings_service.set_step_size.assert_called_once_with(140)
+        self.assertEqual(shell._slider_throttle.peek_pending(), ["step_size"])
+
+    def test_a_replaced_edit_is_not_checked_against_the_new_value(self) -> None:
+        shell, _settings_service = self._make_shell_with_settings()
+        shell._queue_device_setting_verify("step_size", 130, no_restore_point=False)
+        shell._queue_device_setting_verify(
+            "polling_rate", PollingRate.HZ_1000, no_restore_point=False
+        )
+        shell._supersede_slider_writes(["step_size"])
+        self.assertEqual(list(shell._device_setting_pending_verify), ["polling_rate"])
+        self.assertEqual(list(shell._device_setting_status), ["polling_rate"])
+
     def test_slider_throttle_per_field_state(self) -> None:
         shell, settings_service = self._make_shell_with_settings()
         # Interleaved step_size + polling_rate at the same instant — each
         # field has its own throttle window, so both leading-edge writes
-        # fire even though they're in the same global tick.
+        # fire even though they're in the same global tick. SettingsService
+        # keeps them apart on the way to the controller.
         with patch("zd_app.ui.app_shell.time.monotonic", return_value=100.0):
             shell.apply_step_size(140)
             shell.apply_polling_rate("1000Hz")
@@ -4875,7 +5193,7 @@ class _FlakyReadSettingsService:
         return self._snapshot
 
 
-class ReadSettleRetryTests(unittest.TestCase):
+class ReadSettleRetryTests(_DpgContextTestCase):
     """Settle + retry-once mitigation for the transient first-read-after-burst
     HID timeout (two hardware occurrences 2026-06-10 — see
     READ_TIMEOUT_RETRY_SETTLE_S / POST_APPLY_READ_SETTLE_S in app_shell).
@@ -5159,7 +5477,7 @@ class ReadSettleRetryTests(unittest.TestCase):
         )
 
 
-class StartupWindowedViewportTests(unittest.TestCase):
+class StartupWindowedViewportTests(_DpgContextTestCase):
     """The 2026-06-21 maximize-on-startup rule was reversed on 2026-07-02.
 
     The app now launches as a standard window at the suite-budgeted 1480x1040
@@ -5318,7 +5636,7 @@ class GeometryLoggingTests(unittest.TestCase):
             dpg.destroy_context()
 
 
-class DeviceConfirmBodyShowsValuesTests(unittest.TestCase):
+class DeviceConfirmBodyShowsValuesTests(_DpgContextTestCase):
     """Fix A (2026-06-24): the "Apply device settings?" confirm must list the
     ACTUAL device values it will write — not a generic blurb — so applying a
     profile saved with step_size 1 can no longer silently clobber a manually
@@ -5429,7 +5747,7 @@ class DeviceConfirmBodyShowsValuesTests(unittest.TestCase):
         self.assertNotIn("1000Hz -> 8000Hz", body)
 
 
-class StepSizeSaveToProfileNudgeTests(unittest.TestCase):
+class StepSizeSaveToProfileNudgeTests(_DpgContextTestCase):
     """Fix B (2026-06-24): after a successful live step_size change that diverges
     from the active profile's stored value, offer a one-click "save into that
     profile" affordance — never on every change, never with no profile loaded.

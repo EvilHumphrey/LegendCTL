@@ -70,7 +70,9 @@ from zd_app.services.settings_service import (
     VIBRATION_STRENGTH_MAX,
     VIBRATION_STRENGTH_MIN,
     VIBRATION_SUBCOMMAND,
+    WRITE_QUIET_S,
     WRITE_RETRY_DELAY_S,
+    WriteOutcome,
     AxisInversion,
     BackPaddleBinding,
     ButtonMapping,
@@ -148,8 +150,13 @@ _READ_WRITE_HANDLE = 0x6161
 
 
 def _io_events(events: list[tuple]) -> list[tuple]:
-    """Native call order; fresh endpoint enumerations are tested separately."""
-    return [event for event in events if event[0] != "enumerate_paths"]
+    """Native call order; enumerations and the quiet time are tested separately."""
+    return [
+        event
+        for event in events
+        if event[0] != "enumerate_paths"
+        and not (event[0] == "sleep" and event[1] > WRITE_RETRY_DELAY_S)
+    ]
 
 
 class _Recorder:
@@ -2076,7 +2083,7 @@ class TestSetPollingRate(unittest.TestCase):
         self.assertFalse(service.is_started)
 
     def test_elapsed_ms_uses_injected_clock(self) -> None:
-        rec = _Recorder(clock_ticks=[10.0, 10.005, 10.012, 10.017])
+        rec = _Recorder(clock_ticks=[10.0, 10.005, 10.012, 10.017, 10.017])
         service = _make_service(rec)
 
         result = service.set_polling_rate(PollingRate.HZ_2000)
@@ -2471,6 +2478,163 @@ class TestGetStepSize(unittest.TestCase):
         self.assertIn("step_size byte out of range: 0x00", "\n".join(logs.output))
 
 
+class TestQuietTimeBetweenSettings(unittest.TestCase):
+    """Every setting waits WRITE_QUIET_S after the one before it was sent."""
+
+    def _service(self, *, write_takes: float = 0.0, fail: tuple[int, ...] = ()):
+        self.now = 50.0
+        self.sent: list[tuple[int, float, float]] = []
+        self.on_sleep = lambda: None
+
+        def write_file(_handle, payload):
+            started = self.now
+            self.now += write_takes
+            ok = len(self.sent) not in fail
+            self.sent.append((payload[5], started, self.now))
+            return ok, 0 if ok else 31, len(payload) if ok else 0
+
+        def sleep(seconds):
+            self.now += seconds
+            self.on_sleep()
+
+        self.paths = [_FAKE_PATH]
+        service = SettingsService(
+            enumerate_paths=lambda: list(self.paths),
+            open_write_handle=lambda _path: (0x5151, 0),
+            write_file=write_file,
+            close_handle=lambda _handle: True,
+            clock=lambda: self.now,
+            sleep=sleep,
+        )
+        self.assertEqual(service.start(), SetPollingRateOutcome.OK)
+        return service
+
+    def _gaps(self) -> list[float]:
+        return [b[1] - a[2] for a, b in zip(self.sent, self.sent[1:])]
+
+    def test_direct_setters_are_kept_apart_from_the_end_of_the_last_write(self) -> None:
+        service = self._service(write_takes=0.09)
+        service.set_all_deadzones(StickDeadzones(1, 2, 3, 4))
+        service.set_step_size(80)
+        service.set_all_deadzones(StickDeadzones(4, 3, 2, 1))
+        self.assertEqual(len(self.sent), 3)
+        for gap in self._gaps():
+            self.assertAlmostEqual(gap, WRITE_QUIET_S)
+
+    def test_no_wait_once_the_controller_has_been_quiet(self) -> None:
+        service = self._service()
+        self.on_sleep = lambda: self.fail("nothing to wait for")
+        service.set_step_size(80)
+        self.now += WRITE_QUIET_S + 0.01
+        service.set_step_size(81)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_paddle_frames_stay_together_but_paddles_are_kept_apart(self) -> None:
+        service = self._service()
+        service.set_back_paddle_binding(MacroSlot.M1, ControllerButtonTarget.A)
+        service.set_back_paddle_binding(MacroSlot.M2, ControllerButtonTarget.B)
+        gaps = self._gaps()
+        self.assertEqual(len(gaps), 3)
+        self.assertEqual((gaps[0], gaps[2]), (0, 0))
+        self.assertAlmostEqual(gaps[1], WRITE_QUIET_S)
+
+    def test_a_repeated_paddle_pair_waits(self) -> None:
+        # The second frame fails twice, so the whole pair is sent again.
+        service = self._service(fail=(1, 2))
+        result = service.set_back_paddle_binding(MacroSlot.M1, ControllerButtonTarget.A)
+        self.assertEqual(result.outcome, WriteOutcome.OK_WITH_RETRY)
+        self.assertEqual(len(self.sent), 5)
+        self.assertGreaterEqual(self.sent[3][1] - self.sent[0][2], WRITE_QUIET_S)
+
+    def test_a_session_that_ends_during_the_wait_sends_nothing_more(self) -> None:
+        service = self._service()
+        service.set_step_size(80)
+        self.on_sleep = service.stop
+        result = service.set_all_deadzones(StickDeadzones(1, 2, 3, 4))
+        self.assertNotEqual(result.outcome, WriteOutcome.OK)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_two_threads_do_not_share_one_quiet_interval(self) -> None:
+        service = self._service()
+        service.set_step_size(80)
+        other = threading.Thread(target=service.set_step_size, args=(81,))
+
+        def start_other_writer() -> None:
+            self.on_sleep = lambda: None
+            other.start()
+            other.join(0.2)
+
+        self.on_sleep = start_other_writer
+        service.set_all_deadzones(StickDeadzones(1, 2, 3, 4))
+        other.join(5)
+        self.assertFalse(other.is_alive())
+        self.assertEqual(len(self.sent), 3)
+        for gap in self._gaps():
+            self.assertGreaterEqual(round(gap, 6), WRITE_QUIET_S)
+
+    def test_another_thread_cannot_split_a_paddle_pair(self) -> None:
+        service = self._service(write_takes=0.01)
+        other = threading.Thread(target=service.set_step_size, args=(81,))
+        send = service._write_file
+
+        def write_file(handle, payload):
+            result = send(handle, payload)
+            if len(self.sent) == 1:
+                other.start()
+                other.join(0.2)
+            return result
+
+        service._write_file = write_file
+        service.set_back_paddle_binding(MacroSlot.M1, ControllerButtonTarget.A)
+        other.join(5)
+        self.assertEqual([entry[0] for entry in self.sent][2], CATEGORY_STEP_SIZE)
+        self.assertGreaterEqual(round(self._gaps()[1], 6), WRITE_QUIET_S)
+
+    def test_another_thread_waits_for_a_repeated_paddle_pair(self) -> None:
+        # The second frame fails twice; nothing may come before the full resend.
+        service = self._service(fail=(1, 2))
+        other = threading.Thread(target=service.set_step_size, args=(81,))
+        send = service._write_file
+        busy: list[bool] = []
+
+        def write_file(handle, payload):
+            result = send(handle, payload)
+            if len(self.sent) == 3:
+
+                def reserve() -> None:
+                    with service.try_hold_setting_send() as held:
+                        busy.append(not held)
+
+                check = threading.Thread(target=reserve)
+                check.start()
+                check.join(5)
+                other.start()
+                other.join(0.2)
+            return result
+
+        service._write_file = write_file
+        service.set_back_paddle_binding(MacroSlot.M1, ControllerButtonTarget.A)
+        other.join(5)
+        self.assertEqual(len(self.sent), 6)
+        self.assertEqual(self.sent[-1][0], CATEGORY_STEP_SIZE)
+        self.assertEqual(busy, [True])
+        with service.try_hold_setting_send() as held:
+            self.assertTrue(held)
+
+    def test_a_write_that_finishes_after_stop_still_starts_the_interval(self) -> None:
+        service = self._service()
+        admission = service._ensure_handle().admission
+        writer = threading.Thread()
+        self.assertTrue(service._writer_started(writer, admission))
+        service.stop()
+        self.now += 5
+        finished = self.now
+        service._writer_finished(writer, admission)
+        self.assertEqual(service.start(), SetPollingRateOutcome.OK)
+        service.set_step_size(80)
+        self.assertGreaterEqual(round(self.sent[0][1] - finished, 6), WRITE_QUIET_S)
+
+
 class TestSetStepSizeVerified(unittest.TestCase):
     """The verify-and-retry step_size setter (revert-to-1 fix, 2026-06-23).
 
@@ -2514,7 +2678,7 @@ class TestSetStepSizeVerified(unittest.TestCase):
         # Exactly two device writes of the value: the rejected one + the retry.
         self.assertEqual(self._step_size_set_writes(rec, value), 2)
         # The settle seam ran between write and read-back.
-        self.assertIn(("sleep", 0.1), rec.events)
+        self.assertIn(("sleep", WRITE_QUIET_S), rec.events)
 
     def test_never_commits_returns_verify_failed_after_attempts(self) -> None:
         # (b) The device never commits across the full attempt budget -> the
@@ -2780,7 +2944,7 @@ class TestSetZoneLightingVerified(unittest.TestCase):
         # Exactly two device set-writes of the zone: the rejected one + the retry.
         self.assertEqual(self._zone_set_writes(rec, self._ZONE, self._TARGET), 2)
         # The settle seam ran between write and read-back.
-        self.assertIn(("sleep", 0.1), rec.events)
+        self.assertIn(("sleep", WRITE_QUIET_S), rec.events)
 
     def test_never_commits_returns_verify_failed_after_attempts(self) -> None:
         # The device never commits across the full attempt budget: the write layer
@@ -4773,7 +4937,7 @@ class TestSetButtonBinding(unittest.TestCase):
         self.assertFalse(service.is_started)
 
     def test_button_binding_elapsed_ms_uses_injected_clock(self) -> None:
-        rec = _Recorder(clock_ticks=[10.0, 10.023])
+        rec = _Recorder(clock_ticks=[10.0, 10.023, 10.023])
         service = _make_service(rec)
 
         result = service.set_button_binding(
@@ -5036,7 +5200,7 @@ class TestSetDeadzone(unittest.TestCase):
         self.assertFalse(service.is_started)
 
     def test_deadzone_elapsed_ms_uses_injected_clock(self) -> None:
-        rec = _Recorder(clock_ticks=[10.0, 10.019])
+        rec = _Recorder(clock_ticks=[10.0, 10.019, 10.019])
         service = _make_service(rec)
 
         result = service.set_all_deadzones(StickDeadzones(5, 0, 0, 0))
@@ -5168,7 +5332,7 @@ class TestSetSensitivityCurve(unittest.TestCase):
         self.assertFalse(service.is_started)
 
     def test_sensitivity_elapsed_ms_uses_injected_clock(self) -> None:
-        rec = _Recorder(clock_ticks=[10.0, 10.021])
+        rec = _Recorder(clock_ticks=[10.0, 10.021, 10.021])
         service = _make_service(rec)
 
         result = service.set_left_stick_sensitivity_curve((
@@ -5336,7 +5500,7 @@ class TestSetAxisInversion(unittest.TestCase):
                 self.assertFalse(service.is_started)
 
     def test_axis_inversion_elapsed_ms_uses_injected_clock(self) -> None:
-        rec = _Recorder(clock_ticks=[10.0, 10.022])
+        rec = _Recorder(clock_ticks=[10.0, 10.022, 10.022])
         service = _make_service(rec)
 
         result = service.set_right_stick_inversion(AxisInversion(False, True))
@@ -5498,7 +5662,7 @@ class TestSetTriggerSettings(unittest.TestCase):
                 self.assertFalse(service.is_started)
 
     def test_trigger_elapsed_ms_uses_injected_clock(self) -> None:
-        rec = _Recorder(clock_ticks=[10.0, 10.024])
+        rec = _Recorder(clock_ticks=[10.0, 10.024, 10.024])
         service = _make_service(rec)
 
         result = service.set_left_trigger_settings(TriggerSettings(0, 100, TriggerMode.SHORT))
@@ -5609,7 +5773,7 @@ class TestSetVibration(unittest.TestCase):
         self.assertFalse(service.is_started)
 
     def test_vibration_elapsed_ms_uses_injected_clock(self) -> None:
-        rec = _Recorder(clock_ticks=[10.0, 10.026])
+        rec = _Recorder(clock_ticks=[10.0, 10.026, 10.026])
         service = _make_service(rec)
 
         result = service.set_vibration(
@@ -5725,7 +5889,7 @@ class TestSetLighting(unittest.TestCase):
         self.assertFalse(service.is_started)
 
     def test_lighting_elapsed_ms_uses_injected_clock(self) -> None:
-        rec = _Recorder(clock_ticks=[10.0, 10.027])
+        rec = _Recorder(clock_ticks=[10.0, 10.027, 10.027])
         service = _make_service(rec)
 
         result = service.set_zone_lighting(

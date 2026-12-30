@@ -87,11 +87,11 @@ _INTERNAL_GUARDED_SINK_CALLERS = {
         "_apply_wrapper_profile_snapshot",
         "safe_import_apply",
     },
-    "_do_write_polling_rate": {"apply_polling_rate", "_flush_slider_throttle"},
-    "_do_write_step_size": {"apply_step_size", "_flush_slider_throttle"},
+    "_do_write_polling_rate": {"apply_polling_rate", "_flush_slider_writes"},
+    "_do_write_step_size": {"apply_step_size", "_flush_slider_writes"},
     "_do_write_deadzones": {
         "apply_diagnostics_deadzone",
-        "_flush_slider_throttle",
+        "_flush_slider_writes",
     },
 }
 _EXEMPT_READ_JOB_OWNERS = frozenset(
@@ -225,6 +225,16 @@ class PendingConsentWriteRegistryTests(unittest.TestCase):
                 if call_name in _calls(method)
             }
             self.assertEqual(actual_callers, expected_callers, sink_owner)
+
+        # The queued edits it sends were accepted by a guarded entry point.
+        self.assertEqual(
+            {
+                method_name
+                for method_name, method in self.methods.items()
+                if "self._flush_slider_writes" in _calls(method)
+            },
+            {"_flush_slider_throttle"},
+        )
 
         for method_name in _EXEMPT_READ_JOB_OWNERS:
             self.assertEqual(

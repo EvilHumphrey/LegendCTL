@@ -57,6 +57,7 @@ from zd_app.services.write_verification import (
 from zd_app.services.wear_ledger import WearLedgerService
 from zd_app.services.wear_ledger.models import RP_CAPTURE, RP_DELETE, RP_RESTORE
 from zd_app.services.settings_service import (
+    BackPaddleBinding,
     ButtonSlot,
     ControllerSnapshot,
     LightingZone,
@@ -200,7 +201,13 @@ class RestorePointService:
         batch_read_budget_s: float = 8.0,
         post_apply_read_settle_s: float = 0.25,
         sleep: Callable[[float], None] = time.sleep,
+        on_back_paddle_apply: Optional[
+            Callable[[MacroSlot, BackPaddleBinding], None]
+        ] = None,
     ) -> None:
+        # Paddles can't be read back, so each one sent has to be reported here or
+        # the caller keeps showing the binding from before the restore.
+        self._on_back_paddle_apply = on_back_paddle_apply
         self._store = store
         self._settings_service = settings_service
         self._apply_coordinator = apply_coordinator
@@ -574,7 +581,12 @@ class RestorePointService:
             presence_guard,
             writes_may_have_occurred=False,
         )
-        apply_result = self._apply_coordinator.apply_snapshot(filtered)
+        if self._on_back_paddle_apply is None:
+            apply_result = self._apply_coordinator.apply_snapshot(filtered)
+        else:
+            apply_result = self._apply_coordinator.apply_snapshot(
+                filtered, on_back_paddle_apply=self._on_back_paddle_apply
+            )
         _require_restore_presence(
             presence_guard,
             writes_may_have_occurred=True,
@@ -922,6 +934,16 @@ def _build_coverage(
         fields=fields,
         capture_source=capture_source,
     )
+
+
+def restored_field_names(prepared: PreparedRestore) -> tuple[str, ...]:
+    """The snapshot fields a confirmed ``prepared`` restore will write."""
+
+    target = prepared.materialize()
+    _filtered, attempted = _filter_snapshot_for_restore(
+        target.snapshot, target.coverage, set(prepared.excluded_fields)
+    )
+    return tuple(attempted)
 
 
 def _filter_snapshot_for_restore(

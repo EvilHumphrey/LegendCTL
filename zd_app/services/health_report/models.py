@@ -4,7 +4,7 @@ All field names follow the Health Report schema's suggested-field-names honest-n
 discipline: prefer ``observed_*`` / ``configured_*`` / ``suggested_*``. Never
 ``true_*``, ``latency_*``, ``polling_verified_*``, ``defect_*``,
 ``calibrated_*``, ``hardware_health_*``. The forbidden-field-name test in
-``tests/test_health_report_forbidden_phrases.py`` enforces this against the
+``tests/test_claim_boundaries.py`` enforces this against the
 dataclass attribute names AND the JSON exporter output.
 """
 

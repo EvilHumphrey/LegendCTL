@@ -33,9 +33,7 @@ _SHIPPED_ROOTS = (_REPO_ROOT / "zd_app", _REPO_ROOT / "main_zd.py")
 
 # The app's own packages + the only permitted third-party runtime deps.
 #   dearpygui — the UI toolkit (the sole hard runtime dependency).
-#   hid       — optional HID backend (hidapi), imported guarded; talks to the
-#               controller over USB HID, not a network/injection surface.
-_ALLOWED_THIRD_PARTY = frozenset({"zd_app", "main_zd", "dearpygui", "hid"})
+_ALLOWED_THIRD_PARTY = frozenset({"zd_app", "main_zd", "dearpygui"})
 
 # Imports that would contradict the published constraints. Roots only.
 _DENIED_ROOTS = frozenset(

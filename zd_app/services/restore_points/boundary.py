@@ -9,7 +9,7 @@ They must appear unchanged in:
 - the list-view footer caveat (short paragraph).
 
 The forbidden-phrase test in
-``tests/test_restore_point_forbidden_phrases.py`` deliberately whitelists
+``tests/test_claim_boundaries.py`` deliberately whitelists
 both paragraphs because they intentionally use the never-words
 (``factory image``, ``firmware backup``) in denial — the same pattern the Health Report
 follows for its own claim boundary.
