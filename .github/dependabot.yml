@@ -1,22 +1,9 @@
-# Dependabot — keeps dependencies and CI actions patched against known CVEs.
-# Destination in the public repo: .github/dependabot.yml
-#
-# Pairs with the pip-audit job in ci.yml: pip-audit catches a CVE at PR/run time;
-# Dependabot proactively opens the bump PRs (which CI then gates).
+# Dependabot — keeps GitHub Actions pinned to current full SHAs.
+# Python dependencies are hash-locked in requirements-release.lock and refreshed
+# via tools/refresh_release_lock.ps1 when weekly-dependency-audit.yml flags a CVE.
 
 version: 2
 updates:
-  # Python runtime + build deps (requirements.txt, requirements-build.txt at root).
-  - package-ecosystem: pip
-    directory: "/"
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    labels:
-      - dependencies
-    commit-message:
-      prefix: deps
-
   # GitHub Actions pinned by full SHA in the workflows (checkout, CodeQL, …).
   # Group CodeQL's coupled init/analyze entry points so Dependabot cannot open
   # individually broken version-mismatch PRs for the same upstream action.

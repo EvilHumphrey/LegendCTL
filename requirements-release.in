@@ -3,7 +3,7 @@
 # `tools/refresh_release_lock.ps1` resolves these roots and writes the complete,
 # hash-verified wheel lock consumed by both the release workflow and the local
 # release builder. Keep runtime and PyInstaller roots in their existing files
-# so Dependabot can continue to propose familiar, reviewable updates.
+# so lock refreshes stay reviewable.
 -r requirements-build.txt
 
 # This command audits the exact venv that invokes PyInstaller; pin it too so
@@ -22,6 +22,6 @@ pip==26.2.2
 # Keep release locking and extraction above their advisory-fixed floors.
 # These are transitive build-tool dependencies, but pinning them here prevents
 # a future resolver change from selecting a known-vulnerable release.
-filelock==4.2.9
+filelock==4.7.0
 setuptools==84.2.1
 msgpack==1.2.4
