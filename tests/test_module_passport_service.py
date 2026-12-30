@@ -215,7 +215,10 @@ class AssignTests(BaseServiceTestCase):
         active_path = self.service.path_for(SIDE_LEFT)
         original_bytes = active_path.read_bytes()
 
-        with mock.patch("builtins.open", side_effect=OSError("simulated write failure")):
+        with mock.patch(
+            "zd_app.storage.atomic_write.tempfile.mkstemp",
+            side_effect=OSError("simulated write failure"),
+        ):
             self.assertIsNone(self.service.assign(SIDE_LEFT, "K_SILVER"))
 
         self.assertEqual(active_path.read_bytes(), original_bytes)
@@ -226,7 +229,7 @@ class AssignTests(BaseServiceTestCase):
         original_bytes = active_path.read_bytes()
 
         with mock.patch(
-            "zd_app.services.module_passport.service.os.replace",
+            "zd_app.storage.atomic_write.os.replace",
             side_effect=OSError("simulated replace failure"),
         ):
             self.assertIsNone(self.service.assign(SIDE_LEFT, "K_SILVER"))

@@ -555,6 +555,15 @@ class ControllerReadbackStateTests(unittest.TestCase):
         self.assertFalse(dpg.does_item_exist("sensitivity_left_a1x_slider"))
         self.assertEqual(dpg.get_value("deadzone_left_center_slider"), 1)
 
+    def test_failed_read_stops_offering_the_earlier_values(self) -> None:
+        self.build()
+        self.assertIsNotNone(self.shell.last_controller_snapshot)
+        self.shell._refresh_read_on_done(TimeoutError("fixture timeout"), include_device=True)
+        self.assertIsNone(self.shell.last_controller_snapshot)
+        self.assertFalse(self.shell._step_size_hydrated)
+        self.shell.save_current_as_named_wrapper_profile("Stale", include_device=True)
+        self.shell.wrapper_profile_store.save.assert_not_called()
+
     def test_failed_first_read_is_not_presented_as_still_loading(self) -> None:
         self.shell.last_controller_snapshot = None
         self.build()

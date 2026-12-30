@@ -153,6 +153,19 @@ class MarkdownExporterTests(unittest.TestCase):
 
         self.assertIn(CLAIM_BOUNDARY_PARAGRAPH, md)
 
+    def test_device_table_labels_last_applied_profile_and_handles_none(self) -> None:
+        md_applied = to_markdown(_fixture_report())
+        self.assertIn("| Last-applied profile | Apex |", md_applied)
+        self.assertNotIn("| Active profile |", md_applied)
+
+        base = _fixture_report()
+        none_report = dataclasses.replace(
+            base,
+            device=dataclasses.replace(base.device, profile_name=None),
+        )
+        md_none = to_markdown(none_report)
+        self.assertIn("| Last-applied profile | (none) |", md_none)
+
     def test_all_eight_sections_present(self) -> None:
         md = to_markdown(_fixture_report(caveats=("Test caveat",)))
 

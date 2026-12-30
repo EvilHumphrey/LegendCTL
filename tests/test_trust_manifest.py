@@ -132,6 +132,64 @@ class TrustManifestGeneratorTests(unittest.TestCase):
             self._generate(repo, dist)
             self.assertEqual(manifest_path.read_bytes(), first)
 
+    def test_imported_input_injection_fails_release_gate(self) -> None:
+        cases = (
+            "import ctypes\nctypes.windll.user32.SendInput(0, None, 0)\n",
+            "import ctypes\ngetattr(ctypes.windll.user32, 'SetCursorPos')(0, 0)\n",
+            "import ctypes\nctypes.windll.user32.__getattribute__('keybd_event')(0, 0, 0, 0)\n",
+            "from operator import attrgetter\nattrgetter('SendInput')(object())\n",
+            "import ctypes\nctypes.windll.user32['mouse_event'](0, 0, 0, 0, 0)\n",
+            "import pyautogui as automation\nautomation.click()\n",
+            "from pynput import mouse\nmouse.Controller()\n",
+            "import importlib\nimportlib.import_module('pyautogui')\n",
+            "__import__('pynput')\n",
+            "from operator import attrgetter\nattrgetter('foo', 'SendInput')(object())\n",
+            "from operator import attrgetter\nattrgetter('user32.SendInput')(object())\n",
+            "import ctypes\nctypes.WINFUNCTYPE(ctypes.c_uint)(('SendInput', ctypes.windll.user32))\n",
+            "import ctypes\nproto = ctypes.CFUNCTYPE(ctypes.c_uint)\nproto(('SendInput', ctypes.windll.user32))\n",
+            "import ctypes\nctypes.PYFUNCTYPE(ctypes.c_uint)(('SetCursorPos', ctypes.windll.user32))\n",
+            "import ctypes\nprotos = [ctypes.WINFUNCTYPE(ctypes.c_uint)]\nprotos[0](('SendInput', ctypes.windll.user32))\n",
+            "import ctypes\ngetattr(ctypes, 'WINFUNCTYPE')(ctypes.c_uint)(('SendInput', ctypes.windll.user32))\n",
+        )
+        for body in cases:
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as temporary:
+                repo, dist = self._mini_tree(Path(temporary))
+                (repo / "main_zd.py").write_text("import zd_app.clean\n", encoding="utf-8")
+                (repo / "zd_app" / "clean.py").write_text(body, encoding="utf-8")
+                with self.assertRaisesRegex(self.tool.ManifestBuildError, "input-injection surface"):
+                    self._generate(repo, dist)
+
+    def test_relative_import_matching_automation_root_is_not_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo, dist = self._mini_tree(Path(temporary))
+            (repo / "main_zd.py").write_text("import zd_app.clean\n", encoding="utf-8")
+            (repo / "zd_app" / "mouse.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (repo / "zd_app" / "clean.py").write_text("from .mouse import VALUE\n", encoding="utf-8")
+            self.assertTrue(self._generate(repo, dist).is_file())
+
+    def test_benign_tuple_argument_with_injection_name_is_not_flagged(self) -> None:
+        benign_cases = (
+            "print(('SendInput', 'label'))\n",
+            "rows = []\nrows.append(('SendInput', 'description'))\n",
+            "def display(pair):\n    return pair\ndisplay(('SendInput', 'label'))\n",
+            "tuple(('SendInput', 'label'))\n",
+        )
+        for body in benign_cases:
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as temporary:
+                repo, dist = self._mini_tree(Path(temporary))
+                (repo / "main_zd.py").write_text("import zd_app.clean\n", encoding="utf-8")
+                (repo / "zd_app" / "clean.py").write_text(body, encoding="utf-8")
+                self.assertTrue(self._generate(repo, dist).is_file())
+
+    def test_unimported_legacy_injection_is_outside_shipped_closure(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo, dist = self._mini_tree(Path(temporary))
+            (repo / "zd_app" / "legacy.py").write_text(
+                "import ctypes\nctypes.windll.user32.SendInput(0, None, 0)\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(self._generate(repo, dist).is_file())
+
     def test_raw_export_identity_requires_matching_full_version_label(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             repo, dist = self._mini_tree(Path(temporary))

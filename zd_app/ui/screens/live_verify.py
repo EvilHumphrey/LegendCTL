@@ -2626,6 +2626,53 @@ def _build_inline_deadzone_card(shell) -> None:
                 )
 
 
+def sync_deadzone_card(shell, deadzones: StickDeadzones | None) -> None:
+    """Bring a mounted deadzone card in line with a finished settings read.
+
+    One slider edit writes all four values, so sliders left on values from
+    before a profile Apply would put the other three back. ``None`` means the
+    read gave no deadzones: the sliders lock and the status says so until a
+    later read succeeds. A slider write still settling keeps its own values.
+    """
+
+    tags = [
+        _deadzone_slider_tag(side, kind)
+        for kind in ("center", "outer")
+        for side in ("left", "right")
+    ]
+    if not all(dpg.does_item_exist(tag) for tag in tags):
+        return
+    if not _device_write_supported(shell):
+        return
+    if (
+        shell._deadzone_pending_verify is not None
+        or "deadzones" in shell._slider_throttle.peek_pending()
+    ):
+        return
+    hydrated = deadzones is not None
+    # A status describes the write behind the values on screen, so it only
+    # outlives a read that found those same values.
+    keep_status = (
+        shell._diag_deadzone_hydrated == hydrated
+        and shell._diag_deadzone_status_key != "sent_unverified"
+        and (not hydrated or _collect_deadzone_sliders() == deadzones)
+    )
+    if hydrated:
+        values = (
+            deadzones.left_center,
+            deadzones.right_center,
+            deadzones.left_outer,
+            deadzones.right_outer,
+        )
+        for tag, value in zip(tags, values):
+            dpg.set_value(tag, int(value))
+    for tag in tags:
+        dpg.configure_item(tag, enabled=hydrated)
+    if not keep_status:
+        shell._diag_deadzone_status_key = "idle" if hydrated else "unavailable"
+    shell._diag_deadzone_hydrated = hydrated
+
+
 def _deadzone_label_indent(label: str) -> float:
     """Approximate left indent that centres ``label`` over its slider (item G).
 

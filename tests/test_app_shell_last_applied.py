@@ -82,7 +82,6 @@ def _make_shell(settings_service=None, *, last_applied_store=None) -> AppShell:
         profile_service=profile_service,
         diagnostics_service=MagicMock(),
         settings_store=settings_store,
-        preflight_service=MagicMock(),
         settings_service=settings_service,
         wrapper_profile_store=wrapper_profile_store,
         restore_point_service=restore_point_service,
@@ -205,6 +204,7 @@ class NamedApplyRecordingTests(unittest.TestCase):
             close_handle=lambda _handle: True,
             sleep=lambda _seconds: None,
         )
+        service._polling_rate_suffix = b"\x02\x02"  # Already read.
         with TemporaryDirectory() as tmp:
             store = LastAppliedStore(base_dir=tmp)
             shell = _make_shell(service, last_applied_store=store)
@@ -279,6 +279,7 @@ class NamedApplyRecordingTests(unittest.TestCase):
             close_handle=lambda _handle: True,
             sleep=lambda _seconds: None,
         )
+        service._polling_rate_suffix = b"\x02\x02"  # Already read.
         service.supports_8point_sensitivity = lambda: False  # type: ignore[method-assign]
         left_3point = (
             SensitivityAnchor(0, 0),
@@ -317,6 +318,7 @@ class NamedApplyRecordingTests(unittest.TestCase):
             # stop() is the SettingsService contract's explicit latch reset.
             service.stop()
             self.assertEqual(service.start().value, "ok")
+            service._polling_rate_suffix = b"\x02\x02"  # Read again.
             with patch("zd_app.ui.app_shell.time.sleep"):
                 _capture_widget_state(
                     lambda: shell._retry_failed_settings(
@@ -425,6 +427,22 @@ class NamedApplyRecordingTests(unittest.TestCase):
             shell = _make_shell(None, last_applied_store=store)
             self._apply(shell)
             self.assertIsNone(store.load())
+
+    def test_apply_that_sent_nothing_keeps_the_earlier_record(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = LastAppliedStore(base_dir=tmp)
+            shell = _make_shell(
+                _RecordingService(empty_snapshot()), last_applied_store=store
+            )
+            for name, attempted in (("sent", 1), ("nothing selected", 0)):
+                shell._record_last_applied_safe(
+                    name,
+                    _APPLY_SNAPSHOT,
+                    ApplyResult(total_attempted=attempted),
+                    include_device=True,
+                    controller_stable_identifier=_UNIT_A,
+                )
+            self.assertEqual(store.load_for_controller(_UNIT_A).profile_name, "sent")
 
     def test_unknown_controller_identity_abstains_without_recording(self) -> None:
         with TemporaryDirectory() as tmp:

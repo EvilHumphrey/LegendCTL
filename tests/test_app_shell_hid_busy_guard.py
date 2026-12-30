@@ -49,6 +49,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from tests.r2_shell_test_helpers import empty_snapshot
+from tests.test_app_shell_settings_integration import _full_snapshot_8point
 from tests.test_restore_points_screen import (
     _FakeService as _FakeRpScreenService,
     _PatchedScreen,
@@ -120,7 +121,6 @@ def _make_shell(
         profile_service=profile_service,
         diagnostics_service=MagicMock(),
         settings_store=settings_store,
-        preflight_service=MagicMock(),
         settings_service=settings_service,
         wrapper_profile_store=wrapper_profile_store,
         restore_point_service=restore_point_service,
@@ -486,8 +486,8 @@ class EntryPointBusyRefusalTests(_BusyWindowTestCase):
                 )
 
                 self._finish(shell, service)
-                if case["name"] == "apply_deadzone_settings":
-                    shell.last_controller_snapshot = empty_snapshot(deadzones=StickDeadzones(0, 0, 0, 0))
+                # Group editors refuse until their group has been read.
+                shell.last_controller_snapshot = _full_snapshot_8point()
 
                 with patch(
                     "zd_app.ui.app_shell.dpg.get_value",

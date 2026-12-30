@@ -94,6 +94,8 @@ class TrustMatrixSignals:
     fingerprint_present: bool
     fingerprint_complete: bool
     fingerprint_short_digest: str | None = None
+    # An edit made since the last read is shown as sent, not as read back.
+    settings_edited_since_read: bool = False
 
 
 @dataclass(frozen=True)
@@ -234,6 +236,14 @@ def _settings_row(signals: TrustMatrixSignals) -> TrustMatrixRow:
             qualifier = t(
                 "trust_matrix.row.settings.qualifier.partial",
                 count=signals.settings_skipped_fields,
+            )
+        if signals.settings_edited_since_read:
+            return TrustMatrixRow(
+                key="settings",
+                claim=t("trust_matrix.row.settings.claim"),
+                provenance=INFERRED,
+                why=t("apply.result.write_unverified"),
+                qualifier=qualifier,
             )
     elif signals.has_retained_settings:
         # A snapshot survives from a previous read but does not belong to the

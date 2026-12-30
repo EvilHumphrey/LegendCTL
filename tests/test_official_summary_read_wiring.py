@@ -28,6 +28,7 @@ from tests.test_app_shell_worker_thread import (
     _set_connected_identity,
 )
 from tests.test_device_services import FakeSummaryProbeService
+from zd_app.i18n import t
 from zd_app.services.device_service import DeviceService
 from zd_app.services.official_app_summary_service import OfficialAppSummary
 from zd_app.services.trust_matrix import (
@@ -73,6 +74,12 @@ class RefreshReadJobOfficialSummaryWiringTests(unittest.TestCase):
             lambda: shell._refresh_read_on_done(outcome, include_device=True)
         )
         shell.device_service._apply_official_app_summary.assert_called_once_with(summary)
+        # Nothing was read from the controller itself, so the read still fails.
+        self.assertIsNone(shell.last_snapshot_ts)
+        self.assertEqual(
+            shell.last_snapshot_status,
+            t("apply.read.nothing_read") + "\n" + t("apply.read.check_firmware"),
+        )
 
     def test_read_job_returns_snapshot_even_if_summary_step_misbehaves(self) -> None:
         # Belt-and-suspenders: the real method swallows failures internally
@@ -112,7 +119,7 @@ class RefreshReadJobOfficialSummaryWiringTests(unittest.TestCase):
         shell.device_service.state.stable_identifier = "zd-unit-b"
         shell.device_service.state.firmware_version = "B-existing"
         shell._observe_controller_presence()
-        shell._invalidate_cached_controller_settings()
+        _capture_widget_state(shell._invalidate_cached_controller_settings)
         shell._restart_settings_service_for_current_presence()
         probe.release.set()
 

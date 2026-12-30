@@ -12,10 +12,6 @@ adjust firmware-persisted settings, close wrapper, then play. Polling rate
 and other settings remain applied after the wrapper exits, so production
 boot keeps MI_02 visible and SettingsService functional.
 
-StandaloneTriggerService remains in ``zd_app/services/`` for opt-in code
-paths that genuinely need VID_20BC dual-mode held active. The default
-entry point does not currently need it.
-
 The VMware Workstation USB-redirect warning is preserved because VMware can
 still intercept USB device traffic regardless of which service drives the
 controller.

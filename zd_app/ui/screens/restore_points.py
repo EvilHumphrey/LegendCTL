@@ -48,6 +48,7 @@ from zd_app.services.restore_point_service import (
     ControllerPresenceChangedError,
     RestorePointService,
     restorable_field_names,
+    restored_field_names,
 )
 from zd_app.storage.restore_point_models import (
     CaptureSource,
@@ -722,6 +723,26 @@ def _bind_confirm_control_theme(item: str) -> None:
     dpg.bind_item_theme(item, TAG_CONFIRM_CONTROLS_THEME)
 
 
+def session_ended_text(shell, state: RestorePointsScreenState) -> str:
+    """Why an unconfirmed preview was withdrawn: a write timeout or a swap."""
+
+    timeout_message = getattr(shell, "write_timeout_message", None)
+    if (
+        callable(timeout_message)
+        and state.presence_key is not None
+        and state.presence_generation is not None
+        and timeout_message(
+            state.presence_key,
+            state.presence_generation,
+            writes_may_have_occurred=False,
+        )
+    ):
+        # The neutral read status: this restore sent nothing, but another
+        # operation may be the one that timed out.
+        return t("apply.read.not_responding")
+    return t("restore_points.confirm.connection_expired")
+
+
 def invalidate_if_session_changed(shell) -> bool:
     """Withdraw a confirmation when its cached endpoint session has expired.
 
@@ -737,7 +758,7 @@ def invalidate_if_session_changed(shell) -> bool:
         return False
     _invalidate_prepared_restore(state)
     state.view = VIEW_DETAIL
-    state.status_text = t("restore_points.confirm.connection_expired")
+    state.status_text = session_ended_text(shell, state)
     state.status_kind = "warn"
     return True
 
@@ -773,7 +794,7 @@ def _build_confirm(shell, service, state: RestorePointsScreenState) -> None:
         except ControllerPresenceChangedError:
             _invalidate_prepared_restore(state)
             state.view = VIEW_DETAIL
-            state.status_text = t("restore_points.confirm.connection_expired")
+            state.status_text = session_ended_text(shell, state)
             state.status_kind = "warn"
             _build_detail(shell, service, state)
             return
@@ -1349,7 +1370,7 @@ def _execute_restore(shell) -> None:
     if not _prepared_session_matches_cached(service, prepared):
         _invalidate_prepared_restore(state)
         state.view = VIEW_DETAIL
-        state.status_text = t("restore_points.confirm.connection_expired")
+        state.status_text = session_ended_text(shell, state)
         state.status_kind = "warn"
         shell.rebuild_current_screen()
         return
@@ -1435,7 +1456,14 @@ def _execute_restore(shell) -> None:
 
     def finish_presence_changed(*, writes_may_have_occurred: bool) -> None:
         _invalidate_prepared_restore(state)
+        timeout_message = None
         if presence_key is not None and presence_generation is not None:
+            # Resolve before the discard below, which can restart the service.
+            timeout_message = shell.write_timeout_message(
+                presence_key,
+                presence_generation,
+                writes_may_have_occurred=writes_may_have_occurred,
+            )
             discard_name = (
                 "_discard_stale_controller_operation_after_write"
                 if writes_may_have_occurred
@@ -1446,7 +1474,7 @@ def _execute_restore(shell) -> None:
                 discard(presence_key, presence_generation)
         state.view = VIEW_DETAIL
         recovery = t("restore_points.confirm.connection_expired")
-        state.status_text = (
+        state.status_text = timeout_message or (
             t("apply.device_changed_after_write") + "\n" + recovery
             if writes_may_have_occurred
             else recovery
@@ -1514,7 +1542,9 @@ def _execute_restore(shell) -> None:
         return
     prepare_snapshot = getattr(shell, "_prepare_controller_snapshot_for_restore", None)
     runner_options = (
-        {"before_start": prepare_snapshot} if callable(prepare_snapshot) else {}
+        {"before_start": lambda: prepare_snapshot(restored_field_names(prepared))}
+        if callable(prepare_snapshot)
+        else {}
     )
     if not runner(job, on_done, **runner_options):
         # Refused — another flow is in flight. Leave IN_PROGRESS (it would

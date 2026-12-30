@@ -364,7 +364,9 @@ class AtomicWriteTests(unittest.TestCase):
             for excess in (1, 600 * 1024):
                 with self.subTest(excess=excess):
                     rp = replace(base, title="x" * (MAX_IMPORT_BYTES - overhead + excess))
-                    with patch("builtins.open") as opened:
+                    with patch(
+                        "zd_app.storage.restore_point_store.atomic_write_bytes"
+                    ) as opened:
                         with self.assertRaises(RestorePointStoreError):
                             store.save(rp)
                     opened.assert_not_called()
@@ -372,35 +374,26 @@ class AtomicWriteTests(unittest.TestCase):
                     self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
                     self.assertEqual(store.load(original.id), original)
 
-    def test_save_uses_temp_then_replace(self) -> None:
-        """Per the "Atomic write" rule — verify the temp-file-then-replace dance.
-
-        We spy on ``Path.replace`` to confirm the final swap, and confirm
-        no stray ``.tmp`` is left on disk after a successful save.
-        """
-
+    def test_failed_publish_keeps_previous_file_and_leaves_no_temp(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = RestorePointStore(tmp)
             rp = _make_rp()
+            path = store.save(rp)
+            with patch("os.replace", side_effect=OSError("denied")):
+                with self.assertRaises(OSError):
+                    store.save(replace(rp, title="changed"))
+            self.assertEqual(store.load(rp.id), rp)
+            self.assertEqual(list(Path(tmp).iterdir()), [path])
 
-            original_replace = Path.replace
-            replace_calls: list[tuple[str, str]] = []
-
-            def _spy(self: Path, target):
-                replace_calls.append((self.name, Path(target).name))
-                return original_replace(self, target)
-
-            with patch.object(Path, "replace", _spy):
-                store.save(rp)
-
-            self.assertEqual(len(replace_calls), 1)
-            temp_name, final_name = replace_calls[0]
-            self.assertTrue(temp_name.endswith(".json.tmp"))
-            self.assertTrue(final_name.endswith(".json"))
-            self.assertFalse(final_name.endswith(".tmp"))
-
-            leftover_tmps = list(Path(tmp).glob("*.tmp"))
-            self.assertEqual(leftover_tmps, [])
+    def test_save_ignores_a_planted_file_at_the_old_temp_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RestorePointStore(tmp)
+            rp = _make_rp()
+            planted = Path(tmp) / (filename_for(rp) + ".tmp")
+            planted.write_text("someone else's file", encoding="utf-8")
+            store.save(rp)
+            self.assertEqual(planted.read_text(encoding="utf-8"), "someone else's file")
+            self.assertEqual(store.load(rp.id), rp)
 
     def test_partial_temp_file_does_not_appear_in_list(self) -> None:
         """A ``.tmp`` straggler from a crashed write must not show up."""

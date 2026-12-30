@@ -1036,7 +1036,11 @@ class ControllerScreenTests(unittest.TestCase):
             )
         )
         shell = make_shell(settings_service=MagicMock())
-        shell.last_controller_snapshot = empty_snapshot(sensitivity_left_8point=anchors)
+        shell.last_read_controller_snapshot = empty_snapshot(sensitivity_left_8point=anchors)
+        # An edit sent since then is cached too, but is not what to go back to.
+        shell.last_controller_snapshot = empty_snapshot(
+            sensitivity_left_8point=tuple(SensitivityAnchor(9, 9) for _ in range(8))
+        )
 
         dpg.create_context()
         try:

@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import MagicMock
 
 from tests.r2_shell_test_helpers import make_shell
+from zd_app.i18n import t
 from zd_app.ui.screens import restore_points
 
 
@@ -45,6 +46,9 @@ class RestoreConnectionInvalidationTests(unittest.TestCase):
         state.view = restore_points.VIEW_CONFIRM
         state.prepared_restore = object()
         state.identity_unknown_acknowledged = True
+        state.presence_key = shell._controller_presence_key()
+        state.presence_generation = shell._controller_presence_generation
+        service.write_timed_out = True
         shell.restore_points_screen_state = state
         generation = shell._controller_presence_generation
 
@@ -56,6 +60,7 @@ class RestoreConnectionInvalidationTests(unittest.TestCase):
 
         service.stop.side_effect = on_stop
         shell.read_current_connection()
+        self.assertEqual(state.status_text, t("apply.read.not_responding"))
         service.stop.assert_called_once()
         shell.refresh_from_controller.assert_called_once_with()
         shell._request_presence_rebuild.assert_called_once_with()

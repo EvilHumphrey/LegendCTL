@@ -38,6 +38,7 @@ from zd_app.services.xinput_poll_service import (
     _ERROR_DEVICE_NOT_CONNECTED,
     _ERROR_SUCCESS,
     _XINPUT_STATE,
+    _XUSER_MAX_COUNT,
     _load_dll,
 )
 
@@ -132,6 +133,10 @@ class SampleCollector:
         self._stop_event.clear()
         with self._lock:
             self._samples = []
+        # The checks reuse one provider, so let it pick this run's controller.
+        begin_capture = getattr(self._provider, "begin_capture", None)
+        if callable(begin_capture):
+            begin_capture()
         self._thread = threading.Thread(
             target=self._run_loop,
             name="health-report-sample-collector",
@@ -224,9 +229,20 @@ class SampleCollector:
 # ---------------------------------------------------------------------------
 
 
+def _normalize_user_index(value: object) -> Optional[int]:
+    """Return a valid XInput user index (0..3), or ``None``."""
+
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if 0 <= value < _XUSER_MAX_COUNT:
+        return value
+    return None
+
+
 def make_xinput_sample_provider(
     *,
-    user_index: int = 0,
+    user_index: Optional[int] = 0,
+    user_index_provider: Optional[Callable[[], Optional[int]]] = None,
     dll_loader: Optional[Callable[[], object]] = None,
     time_source_ns: Callable[[], int] = time.perf_counter_ns,
 ) -> SampleProvider:
@@ -234,7 +250,15 @@ def make_xinput_sample_provider(
 
     The DLL is loaded once at construction time and held inside the closure.
     Returns ``None`` if the DLL is unavailable (CI / non-Windows) or the
-    controller is disconnected; the collector skips ``None`` samples.
+    controller returns an unexpected non-disconnect error code; the collector
+    skips ``None`` samples.
+
+    When ``user_index_provider`` is supplied, it is consulted when a capture
+    begins (or on each poll, for callers that never begin one): an explicit index in ``0..3`` pins polling to that player slot, while
+    ``None`` falls back to sticky Auto selection: the first connected pad in
+    ``0..3``, kept until the next capture begins, or disconnected if none is.
+    Without ``user_index_provider``, ``user_index`` (default ``0``) sets the
+    fixed slot — or ``user_index=None`` enables Auto selection.
 
     Tests should *not* use this — pass a list-driven stub to
     :class:`SampleCollector` directly.
@@ -249,32 +273,20 @@ def make_xinput_sample_provider(
         return lambda: None
 
     state = _XINPUT_STATE()
+    sticky_auto_slot: Optional[int] = None
+    capture_selection: Optional[tuple[Optional[int]]] = None  # Set once one begins.
 
-    def _provider() -> Optional[Sample]:
-        try:
-            rc = dll.XInputGetState(user_index, ctypes.byref(state))
-        except OSError as exc:
-            logger.debug("XInputGetState raised OSError: %s", exc)
-            return Sample(
-                timestamp_ns=time_source_ns(),
-                packet_number=0,
-                left_stick_x=0, left_stick_y=0,
-                right_stick_x=0, right_stick_y=0,
-                left_trigger=0, right_trigger=0,
-                connected=False,
-            )
-        ts = time_source_ns()
-        if rc == _ERROR_DEVICE_NOT_CONNECTED:
-            return Sample(
-                timestamp_ns=ts,
-                packet_number=0,
-                left_stick_x=0, left_stick_y=0,
-                right_stick_x=0, right_stick_y=0,
-                left_trigger=0, right_trigger=0,
-                connected=False,
-            )
-        if rc != _ERROR_SUCCESS:
-            return None
+    def _disconnected_sample(ts: int) -> Sample:
+        return Sample(
+            timestamp_ns=ts,
+            packet_number=0,
+            left_stick_x=0, left_stick_y=0,
+            right_stick_x=0, right_stick_y=0,
+            left_trigger=0, right_trigger=0,
+            connected=False,
+        )
+
+    def _connected_sample(ts: int) -> Sample:
         gp = state.Gamepad
         return Sample(
             timestamp_ns=ts,
@@ -288,6 +300,68 @@ def make_xinput_sample_provider(
             connected=True,
         )
 
+    def _poll_slot(slot: int) -> tuple[Optional[int], int]:
+        try:
+            rc = dll.XInputGetState(slot, ctypes.byref(state))
+        except OSError as exc:
+            logger.debug("XInputGetState raised OSError: %s", exc)
+            return None, time_source_ns()
+        return rc, time_source_ns()
+
+    def _selected_index() -> Optional[int]:
+        if user_index_provider is None:
+            return _normalize_user_index(user_index)
+        try:
+            return _normalize_user_index(user_index_provider())
+        except Exception:  # noqa: BLE001 — fall back to auto scan
+            logger.debug("XInput user_index_provider raised", exc_info=True)
+            return None
+
+    def _provider() -> Optional[Sample]:
+        nonlocal sticky_auto_slot
+        target_index = (
+            capture_selection[0] if capture_selection is not None else _selected_index()
+        )
+
+        if target_index is not None:
+            rc, ts = _poll_slot(target_index)
+            if rc is None or rc == _ERROR_DEVICE_NOT_CONNECTED:
+                return _disconnected_sample(ts)
+            if rc != _ERROR_SUCCESS:
+                return None
+            return _connected_sample(ts)
+
+        # Auto fallback: scan slots 0..3 once until a connected controller is
+        # found, then stay pinned to that slot so a disconnect never silently
+        # hops to a different controller mid-capture.
+        if sticky_auto_slot is not None:
+            rc, ts = _poll_slot(sticky_auto_slot)
+            if rc == _ERROR_SUCCESS:
+                return _connected_sample(ts)
+            if rc is None or rc == _ERROR_DEVICE_NOT_CONNECTED:
+                return _disconnected_sample(ts)
+            return None
+
+        saw_disconnected = False
+        for candidate in range(_XUSER_MAX_COUNT):
+            rc, ts = _poll_slot(candidate)
+            if rc == _ERROR_SUCCESS:
+                sticky_auto_slot = candidate
+                return _connected_sample(ts)
+            if rc is None:
+                return _disconnected_sample(ts)
+            if rc == _ERROR_DEVICE_NOT_CONNECTED:
+                saw_disconnected = True
+        if saw_disconnected:
+            return _disconnected_sample(time_source_ns())
+        return None
+
+    def _begin_capture() -> None:
+        nonlocal sticky_auto_slot, capture_selection
+        sticky_auto_slot = None
+        capture_selection = (_selected_index(),)
+
+    _provider.begin_capture = _begin_capture  # type: ignore[attr-defined]
     return _provider
 
 

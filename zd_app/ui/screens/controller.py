@@ -26,9 +26,9 @@ from zd_app.services.settings_service import (
 
 POLLING_RATE_ITEMS = ["250Hz", "500Hz", "1000Hz", "2000Hz", "4000Hz", "8000Hz"]
 # Safe placeholder for the polling-rate combo BEFORE a real device read hydrates
-# it (and the fallback whenever the device's current rate is unknown). 1000 Hz is
-# supported on every firmware revision; 8000 Hz requires controller fw v1.18+, so
-# it must never be the value we silently nudge an as-yet-unread device toward.
+# it (and the fallback whenever the device's current rate is unknown). 8000 Hz
+# requires controller fw v1.18+, so it must never be the value we silently nudge an
+# as-yet-unread device toward.
 # Once a read lands, _hydrate_polling_rate replaces this with the device's actual
 # rate (see app_shell.AppShell._hydrate_polling_rate).
 POLLING_RATE_DEFAULT_LABEL = "1000Hz"
@@ -231,14 +231,14 @@ def _on_reset_sensitivity_8point_defaults(shell, side: str) -> None:
     last-read values.
 
     Distinct from the linear reset: this discards any unapplied editor edits and
-    puts the curve back to what the device reported at connect (the snapshot),
+    puts the curve back to what the last read returned (not to a later edit),
     then applies it — a "put it back the way it was" action. Loads the anchors via
     the same shell helper the hydrate + preset paths use, then dispatches the
     normal apply-curve callback; no new service path. Falls back to the linear
     reset when no snapshot curve is available for that side (defensive — the
     8-point editor only renders when that side's snapshot field is present)."""
 
-    snapshot = getattr(shell, "last_controller_snapshot", None)
+    snapshot = getattr(shell, "last_read_controller_snapshot", None)
     anchors = (
         getattr(snapshot, f"sensitivity_{side}_8point", None)
         if snapshot is not None

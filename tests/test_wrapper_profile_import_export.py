@@ -241,9 +241,9 @@ class ImportFromFileTests(unittest.TestCase):
         with self.assertRaises(WrapperProfileError):
             self.store.import_from_file(str(Path(self.temp_dir.name) / "nope.json"))
 
-    def test_import_save_export_discards_foreign_automation(self) -> None:
+    def test_import_save_discards_foreign_automation(self) -> None:
         # The codec preserves only known fields, so foreign automation keys are
-        # dropped on import and never reach the saved or exported file.
+        # dropped on import and never reach the saved file.
         payload = _valid_payload("Auto")
         payload["snapshot"]["turbo"] = {"enabled": True}
         slot_key = next(iter(payload["snapshot"]["button_bindings"]))
@@ -255,54 +255,9 @@ class ImportFromFileTests(unittest.TestCase):
         self.assertNotIn("macro_binding", json.dumps(profile.to_dict()))
 
         self.store.save(profile)
-        dest = Path(self.temp_dir.name) / "exp"
-        exported = self.store.export_to_file(profile.name, dest)
-        text = exported.read_text(encoding="utf-8")
+        text = next(self.base_dir.glob("*.json")).read_text(encoding="utf-8")
         self.assertNotIn("turbo", text)
         self.assertNotIn("macro_binding", text)
-
-
-class ExportToFileTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp_dir.cleanup)
-        self.base_dir = Path(self.temp_dir.name) / "wrapper_profiles"
-        self.store = WrapperProfileStore(self.base_dir)
-        self.dest = Path(self.temp_dir.name) / "exports"
-
-    def test_export_writes_slugified_contained_file(self) -> None:
-        self.store.save(_profile("Apex Tuned"))
-
-        path = self.store.export_to_file("Apex Tuned", self.dest)
-
-        self.assertEqual(path.name, "apex-tuned.json")
-        self.assertEqual(path.resolve().parent, self.dest.resolve())
-        self.assertTrue(path.exists())
-
-    def test_export_missing_profile_raises(self) -> None:
-        with self.assertRaises(WrapperProfileError):
-            self.store.export_to_file("Nope", self.dest)
-
-    def test_export_disambiguates_existing_file(self) -> None:
-        self.store.save(_profile("Apex Tuned"))
-
-        first = self.store.export_to_file("Apex Tuned", self.dest)
-        second = self.store.export_to_file("Apex Tuned", self.dest)
-
-        self.assertNotEqual(first, second)
-        self.assertTrue(first.exists())
-        self.assertTrue(second.exists())
-
-    def test_export_then_import_round_trip(self) -> None:
-        original = _profile("Round Trip", _full_snapshot(PollingRate.HZ_4000))
-        self.store.save(original)
-
-        exported = self.store.export_to_file("Round Trip", self.dest)
-        other = WrapperProfileStore(Path(self.temp_dir.name) / "other")
-        imported = other.import_from_file(str(exported))
-
-        self.assertEqual(imported.name, "Round Trip")
-        self.assertEqual(imported.snapshot, original.snapshot)
 
 
 class NameHelperTests(unittest.TestCase):

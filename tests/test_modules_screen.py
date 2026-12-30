@@ -413,6 +413,34 @@ class WizardCallbackTests(unittest.TestCase):
         # Tidy up the daemon collector thread.
         state.orchestrator.cancel()
 
+    def test_on_start_wizard_uses_shells_selected_xinput_player_2(self) -> None:
+        from unittest.mock import patch
+
+        captured: dict[str, object] = {}
+
+        def _fake_make_provider(*, user_index_provider=None, **_kwargs):
+            captured["user_index_provider"] = user_index_provider
+            return lambda: None
+
+        state = modules_screen.ModulesScreenState()
+        shell = _shell_with(self.service, state=state)
+        shell.selected_xinput_user_index = lambda: 1  # Player 2
+
+        with patch.object(
+            modules_screen,
+            "make_xinput_sample_provider",
+            side_effect=_fake_make_provider,
+        ):
+            modules_screen._on_start_wizard(shell, SIDE_LEFT)
+
+        self.assertIsNotNone(state.orchestrator)
+        assert state.orchestrator is not None
+        state.orchestrator.cancel()
+        provider_fn = captured.get("user_index_provider")
+        self.assertIsNotNone(provider_fn)
+        assert callable(provider_fn)
+        self.assertEqual(provider_fn(), 1)
+
     def test_on_wizard_save_appends_fingerprint(self) -> None:
         state = modules_screen.ModulesScreenState()
         shell = _shell_with(self.service, state=state)

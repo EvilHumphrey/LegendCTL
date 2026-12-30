@@ -28,11 +28,6 @@ def make_shell(
     profile_service = MagicMock()
     profile_service.pending_changes_count.return_value = 0
     profile_service.current_draft = SimpleNamespace(display_name="Unsaved Draft", origin="draft")
-    profile_service.last_switch_result = None
-    profile_service.switch_transport_candidate_source_label = "None"
-    profile_service.switch_transport_status_label = "No Current Candidate"
-    profile_service.last_verified_change_label = "No Verified Change Yet"
-    profile_service.last_switch_official_sync_label = "Not Checked Yet"
     diagnostics_service = MagicMock()
     diagnostics_service.logging_state = "Idle"
     diagnostics_service.build_snapshot.return_value = SimpleNamespace(
@@ -73,7 +68,6 @@ def make_shell(
         profile_service=profile_service,
         diagnostics_service=diagnostics_service,
         settings_store=settings_store,
-        preflight_service=MagicMock(),
         settings_service=settings_service,
         wrapper_profile_store=wrapper_store,
         restore_point_service=restore_point_service,

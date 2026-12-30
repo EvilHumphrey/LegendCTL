@@ -38,7 +38,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -46,6 +45,7 @@ from pathlib import Path
 
 from zd_app.services.settings_service import ControllerSnapshot
 from zd_app.storage._import_guards import read_guarded_json
+from zd_app.storage.atomic_write import atomic_write_bytes
 from zd_app.storage.last_applied_identity import (
     STABLE_IDENTIFIER_DIGEST_VERSION,
     DigestComparison,
@@ -62,7 +62,6 @@ logger = logging.getLogger(__name__)
 LEGACY_SCHEMA_VERSION = 1
 SCHEMA_VERSION = 2
 FILENAME = "last_applied.json"
-TEMP_SUFFIX = ".tmp"
 _HEX_64 = re.compile(r"[0-9a-f]{64}\Z")
 _HEX_12 = re.compile(r"[0-9a-f]{12}\Z")
 _UNUSABLE_STABLE_IDENTIFIERS = frozenset({"", "unknown", "none"})
@@ -217,27 +216,19 @@ class LastAppliedStore:
     def save(self, record: LastAppliedRecord) -> Path:
         """Persist (overwrite) the record with an atomic temp-then-replace.
 
-        Mirrors ``RestorePointStore.save``: write to ``last_applied.json.tmp``
-        (invisible to every ``*.json`` glob), flush+fsync, then
-        ``Path.replace()`` — a crash mid-write leaves either the previous
-        record or a ``.tmp`` straggler, never a half-written file.
+        A crash mid-write leaves either the previous record or a ``.tmp``
+        straggler (invisible to every ``*.json`` glob), never a half-written file.
         """
 
-        self.base_dir.mkdir(parents=True, exist_ok=True)
-        final_path = self.path
-        temp_path = final_path.with_suffix(final_path.suffix + TEMP_SUFFIX)
         payload = json.dumps(record_to_dict(record), indent=2)
-        with open(temp_path, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            try:
-                os.fsync(handle.fileno())
-            except OSError:
-                # Best-effort: fsync can be unavailable on some filesystems
-                # (e.g. Windows network shares). Replace below still happens.
-                logger.debug("fsync unavailable for %s", temp_path, exc_info=True)
-        temp_path.replace(final_path)
-        return final_path
+        # Best-effort fsync: it can be unavailable (e.g. Windows network shares).
+        return atomic_write_bytes(
+            self.path,
+            payload.encode("utf-8"),
+            on_fsync_error=lambda temp_path: logger.debug(
+                "fsync unavailable for %s", temp_path, exc_info=True
+            ),
+        )
 
     def binding_for_controller(
         self, stable_identifier: object

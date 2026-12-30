@@ -464,7 +464,7 @@ def _make_service(
 ) -> tuple[RestorePointService, _StubSettingsService, RestorePointStore]:
     stub = settings_stub if settings_stub is not None else _StubSettingsService()
     store = RestorePointStore(tmpdir)
-    coordinator = SettingsApplyCoordinator(stub)  # type: ignore[arg-type]
+    coordinator = SettingsApplyCoordinator(stub, field_trailer_delay_s=0, step_size_trailer_delay_s=0)  # type: ignore[arg-type]
     id_counter = {"n": 0}
 
     def _next_id(_moment) -> str:
@@ -765,7 +765,7 @@ def _make_prune_service(
     helper, each capture here must get a distinct timestamp."""
 
     stub = _full_populated_stub()
-    coordinator = SettingsApplyCoordinator(stub)  # type: ignore[arg-type]
+    coordinator = SettingsApplyCoordinator(stub, field_trailer_delay_s=0, step_size_trailer_delay_s=0)  # type: ignore[arg-type]
     tick = {"n": 0}
 
     def _next_moment() -> datetime:
@@ -1303,12 +1303,18 @@ class RestoreFlowTests(unittest.TestCase):
                         )
                 apply_snapshot.assert_not_called()
 
+            sent = []
+            service._on_back_paddle_apply = lambda *paddle: sent.append(paddle)
             result = service.restore(
                 prepared,
                 acknowledge_identity_unknown=True,
                 acknowledge_write_only_paddles=True,
             )
             self.assertIn("back_paddle_M1", stub.write_calls)
+            # Can't be read back, so the caller has to be told what was sent.
+            self.assertEqual(
+                sent, [(MacroSlot.M1, BackPaddleBinding(ControllerButtonTarget.A))]
+            )
             self.assertGreater(result.attempted, 0)
 
     def test_capture_guard_refuses_persistence_after_read(self) -> None:
@@ -2289,7 +2295,7 @@ class WearLedgerIntegrationTests(unittest.TestCase):
 
         stub = _full_populated_stub()
         store = RestorePointStore(tmp + "/restore_points")
-        coordinator = SettingsApplyCoordinator(stub)  # type: ignore[arg-type]
+        coordinator = SettingsApplyCoordinator(stub, field_trailer_delay_s=0, step_size_trailer_delay_s=0)  # type: ignore[arg-type]
         ledger = WearLedgerService(base_dir=Path(tmp) / "wear_ledger")
         service = RestorePointService(
             store=store,
@@ -2686,7 +2692,7 @@ class BatchReadBudgetTests(unittest.TestCase):
         service = RestorePointService(
             store=store,
             settings_service=stub,  # type: ignore[arg-type]
-            apply_coordinator=SettingsApplyCoordinator(stub),  # type: ignore[arg-type]
+            apply_coordinator=SettingsApplyCoordinator(stub, field_trailer_delay_s=0, step_size_trailer_delay_s=0),  # type: ignore[arg-type]
             app_version="2.0.0-test",
             app_build_commit="abc1234",
             clock=_exhausting_clock(0.0, 1.0),
@@ -2789,7 +2795,7 @@ class BatchReadBudgetTests(unittest.TestCase):
             service = RestorePointService(
                 store=RestorePointStore(tmp),
                 settings_service=stub,  # type: ignore[arg-type]
-                apply_coordinator=SettingsApplyCoordinator(stub),  # type: ignore[arg-type]
+                apply_coordinator=SettingsApplyCoordinator(stub, field_trailer_delay_s=0, step_size_trailer_delay_s=0),  # type: ignore[arg-type]
                 app_version="2.0.0-test",
                 clock=_exhausting_clock(),  # 10_000.0 from the first call
                 batch_read_budget_s=0,

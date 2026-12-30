@@ -976,6 +976,70 @@ class ConfirmViewTests(unittest.TestCase):
         finally:
             ps.__exit__(None, None, None)
 
+    def _timed_out_shell_state(self, shell, *, swapped=False):
+        shell.write_timeout_message = lambda key, generation, **_kwargs: (
+            None if swapped else "timed out"
+        )
+        state = shell.restore_points_screen_state
+        state.presence_key = ("connected", "zd_ultimate_legend", "controller-a")
+        state.presence_generation = 1
+        return state
+
+    def test_write_timeout_while_preparing_does_not_claim_a_controller_swap(self):
+        from zd_app.services.restore_point_service import ControllerPresenceChangedError
+
+        rp = _rp()
+        for swapped, key in (
+            (False, "apply.read.not_responding"),
+            (True, "restore_points.confirm.connection_expired"),
+        ):
+            with self.subTest(swapped=swapped):
+                shell = _shell_with(
+                    _FakeService(
+                        valid=[rp],
+                        preview_raises=ControllerPresenceChangedError(
+                            writes_may_have_occurred=False
+                        ),
+                    ),
+                    screen_state=screen.RestorePointsScreenState(
+                        view=screen.VIEW_CONFIRM, selected_rp_id=rp.id
+                    ),
+                )
+                state = self._timed_out_shell_state(shell, swapped=swapped)
+                with _PatchedScreen(shell) as ps:
+                    ps.build()
+                    self.assertIn(i18n.t(key), ps.text_strings())
+                self.assertEqual(state.status_text, i18n.t(key))
+                self.assertEqual(state.view, screen.VIEW_DETAIL)
+
+    def test_write_timeout_behind_an_open_preview_does_not_claim_a_swap(self):
+        class SessionService(_FakeService):
+            current = True
+
+            def prepared_session_matches_cached(self, prepared):
+                return self.current
+
+        rp = _rp()
+        for execute in (False, True):
+            with self.subTest(execute=execute):
+                service = SessionService(valid=[rp])
+                ps = self._open_confirm(service, rp.id)
+                try:
+                    state = self._timed_out_shell_state(ps.shell)
+                    _acknowledge_identity(ps.shell)
+                    service.current = False
+                    if execute:
+                        state.view = screen.VIEW_IN_PROGRESS
+                        screen._execute_restore(ps.shell)
+                    else:
+                        self.assertTrue(screen.invalidate_if_session_changed(ps.shell))
+                    self.assertEqual(
+                        state.status_text, i18n.t("apply.read.not_responding")
+                    )
+                    self.assertEqual([c for c in service.calls if c[0] == "restore"], [])
+                finally:
+                    ps.__exit__(None, None, None)
+
     def test_confirm_restore_button_transitions_to_in_progress(self) -> None:
         rp = _rp()
         service = _FakeService(valid=[rp])

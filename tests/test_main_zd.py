@@ -61,32 +61,6 @@ class _StopAfterWaits:
 
 
 class TestMainStockModeBoot(unittest.TestCase):
-    def test_main_module_does_not_wire_standalone_trigger_service(self) -> None:
-        import main_zd
-
-        self.assertFalse(hasattr(main_zd, "StandaloneTriggerService"))
-        self.assertFalse(hasattr(main_zd, "StandaloneStartStatus"))
-
-    def test_main_does_not_instantiate_standalone_trigger_service(self) -> None:
-        settings_service = _make_settings_service_mock()
-        app_shell_instance = MagicMock()
-
-        with patch(
-            "zd_app.services.standalone_trigger_service.StandaloneTriggerService",
-            side_effect=AssertionError("default boot must not trigger dual-mode"),
-        ) as trigger_constructor:
-            with ExitStack() as stack:
-                for p in _patches(settings_service_mock=settings_service):
-                    stack.enter_context(p)
-                from main_zd import AppShell
-
-                AppShell.return_value = app_shell_instance
-                from main_zd import main
-
-                self.assertEqual(main(), 0)
-
-        trigger_constructor.assert_not_called()
-
     def test_started_runs_app_shell_and_stops_settings_service(self) -> None:
         settings_service = _make_settings_service_mock()
         app_shell_instance = MagicMock()

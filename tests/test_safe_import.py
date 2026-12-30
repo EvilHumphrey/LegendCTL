@@ -817,6 +817,17 @@ class PreviewRenderTests(_DpgTestCase):
             self.assertEqual(result.generated_name, "Occupied (2)")
             self.assertEqual(result.audit.generated_profile_id, "occupied-2")
 
+    @staticmethod
+    def _queue_deadzone_edit(shell) -> None:
+        for now in (100.0, 100.001):
+            shell._slider_throttle.should_write_now(
+                "deadzones",
+                object(),
+                now=now,
+                no_restore_point=False,
+                stable_identifier="any",
+            )
+
     def test_save_and_apply_requires_confirm_then_writes(self) -> None:
         shell = make_shell(settings_service=MagicMock())
         shell.last_controller_snapshot = _snapshot()
@@ -838,9 +849,12 @@ class PreviewRenderTests(_DpgTestCase):
         shell.safe_import_request_apply_to_controller()
         self.assertTrue(dpg.does_item_exist(safe_import.CONFIRM_MODAL))
 
+        self._queue_deadzone_edit(shell)
         with patch("zd_app.ui.app_shell.time.sleep"):
             shell.safe_import_apply(apply_to_controller=True)
         shell._apply_snapshot_to_controller.assert_called_once()
+        # The import replaced those values; the older edit must not follow it.
+        self.assertEqual(shell._slider_throttle.peek_pending(), [])
         self.assertEqual(shell._safe_import_result.audit.controller_write, "verified")
         # A restore point was saved before applying (current snapshot present).
         self.assertIsNotNone(shell._safe_import_result.audit.restore_point_name)
@@ -961,8 +975,11 @@ class PreviewRenderTests(_DpgTestCase):
         self._full_ui(shell)
         self._scan(shell, _export_dict())
 
+        self._queue_deadzone_edit(shell)
         shell.safe_import_apply(apply_to_controller=True)
 
+        # Nothing was written, so the queued edit still stands.
+        self.assertEqual(shell._slider_throttle.peek_pending(), ["deadzones"])
         audit = shell._safe_import_result.audit
         shell.wrapper_profile_store.save_new.assert_not_called()
         shell._apply_snapshot_to_controller.assert_not_called()
@@ -1617,7 +1634,7 @@ class ApplyVerifyTests(_DpgTestCase):
         def fake_apply(snapshot):
             applied["snapshot"] = snapshot
             return ApplyResult(
-                unverified_writes=("step_size",),
+                total_attempted=1, succeeded=1, unverified_writes=("step_size",),
             )
 
         shell._apply_snapshot_to_controller = MagicMock(side_effect=fake_apply)
@@ -1651,6 +1668,8 @@ class ApplyVerifyTests(_DpgTestCase):
         def fake_apply(snapshot):
             applied["snapshot"] = snapshot
             return ApplyResult(
+                total_attempted=2,
+                succeeded=2,
                 unverified_writes=("step_size", "lighting_HOME"),
             )
 
@@ -1728,6 +1747,67 @@ class ApplyVerifyTests(_DpgTestCase):
         joined = "\n".join(self._labels(safe_import.RESULT_MODAL))
         self.assertIn(i18n.t("safe_import.result.write_sent_verify_failed"), joined)
         self._assert_no_placeholders(safe_import.RESULT_MODAL)
+
+    def test_readback_replaces_the_values_from_before_the_import(self) -> None:
+        # An edit after the import sends whole groups of values, so it must not
+        # start from what the controller had before.
+        shell, applied = self._apply_shell()
+        kept = StickDeadzones(9, 9, 90, 90)  # What was read, not what was asked for.
+        shell.restore_point_service.read_current_state_with_provenance = MagicMock(
+            side_effect=lambda: (
+                dataclasses.replace(applied["snapshot"], deadzones=kept), {}, {}
+            )
+        )
+        with patch("zd_app.ui.app_shell.time.sleep"):
+            shell.safe_import_apply(apply_to_controller=True)
+        self.assertNotEqual(applied["snapshot"].deadzones, kept)
+        self.assertEqual(
+            shell.last_controller_snapshot,
+            dataclasses.replace(applied["snapshot"], deadzones=kept),
+        )
+
+    def test_values_from_before_the_import_are_dropped_without_a_readback(self) -> None:
+        shell, _applied = self._apply_shell()
+        shell.restore_point_service.read_current_state_with_provenance = MagicMock(
+            side_effect=TimeoutError("no answer")
+        )
+        with patch("zd_app.ui.app_shell.time.sleep"):
+            shell.safe_import_apply(apply_to_controller=True)
+        self.assertIsNone(shell.last_controller_snapshot)
+        self.assertFalse(shell._step_size_hydrated)
+
+    def test_import_that_sends_nothing_does_not_claim_a_write(self) -> None:
+        shell, _applied = self._apply_shell()
+        before = shell.last_controller_snapshot
+        shell._apply_snapshot_to_controller = MagicMock(return_value=ApplyResult())
+        readback = MagicMock()
+        shell.restore_point_service.read_current_state_with_provenance = readback
+        shell.safe_import_apply(apply_to_controller=True)
+        audit = shell._safe_import_result.audit
+        self.assertEqual(audit.controller_write, "not_performed")
+        self.assertFalse(audit.verified)
+        readback.assert_not_called()
+        self.assertEqual(shell.last_controller_snapshot, before)
+
+    def test_import_refused_before_the_first_write_keeps_everything(self) -> None:
+        # Skipped fields still count as attempted, but no setter was called.
+        shell, _applied = self._apply_shell()
+        before = shell.last_controller_snapshot
+        shell._supersede_slider_writes = MagicMock()
+        shell._apply_snapshot_to_controller = MagicMock(
+            return_value=ApplyResult(
+                total_attempted=1,
+                failed=[
+                    ApplyFailure(setting_label="deadzones", error="gone", is_transient=True)
+                ],
+            )
+        )
+        shell.safe_import_apply(apply_to_controller=True)
+        self.assertEqual(
+            shell._safe_import_result.audit.controller_write, "not_performed"
+        )
+        shell._supersede_slider_writes.assert_not_called()
+        self.assertEqual(shell.last_controller_snapshot, before)
 
     def test_failed_apply_keeps_legacy_sent_and_skips_readback(self) -> None:
         shell = make_shell(settings_service=MagicMock())

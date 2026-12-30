@@ -56,6 +56,7 @@ WRITE_ONLY_FIELDS: frozenset[str] = frozenset({"back_paddle_bindings"})
 # the ``skipped:`` prefix to distinguish unreadable from legitimately absent.
 BATCH_BUDGET_SKIP_ERROR = "skipped: batch read budget exhausted"
 CONTROLLER_IDENTITY_CHANGED_ERROR = "controller identity changed during read batch"
+CONTROLLER_NOT_RESPONDING_ERROR = "controller stopped responding"
 
 
 @dataclass(frozen=True)
@@ -162,6 +163,14 @@ def fresh_read(
     batch_admission = admit_batch(service) if guard_identity else None
     identity_lost = guard_identity and batch_admission is None
 
+    def _session_end_reason() -> str:
+        # A write timeout ends the session too, without any sign of a swap.
+        return (
+            CONTROLLER_NOT_RESPONDING_ERROR
+            if getattr(service, "write_timed_out", False) is True
+            else CONTROLLER_IDENTITY_CHANGED_ERROR
+        )
+
     def _identity_failure_result():
         field_names = (
             "polling_rate",
@@ -181,7 +190,8 @@ def fresh_read(
             "back_paddle_bindings",
             "lighting_zones",
         )
-        errors = {name: CONTROLLER_IDENTITY_CHANGED_ERROR for name in field_names}
+        reason = _session_end_reason()
+        errors = {name: reason for name in field_names}
         success: dict[str, object] = {
             name: (set() if name in COLLECTION_FIELD_NAMES else False)
             for name in field_names
@@ -340,8 +350,9 @@ def fresh_read(
         )
     ):
         active_log.warning(
-            "%s fresh read: controller identity changed; discarding all values",
+            "%s fresh read: %s; discarding all values",
             log_prefix,
+            _session_end_reason(),
         )
         return _identity_failure_result()
 

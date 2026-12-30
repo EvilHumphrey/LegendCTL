@@ -63,15 +63,20 @@ Enforcement lives in the test suite, not in promises:
 
 ## Package map (`zd_app/`)
 
-- `protocol/` — stable HID protocol layer: interface enumeration (`hid_transport`),
-  preflight visibility checks, trigger-interface coordination. Production code, shipped in dist.
 - `services/` — business logic, zero UI imports (enforced by structure + tests):
   - `settings_service.py` — raw HID transport + per-field read/write codecs on the
     `1055aaXX` feature-report family; single `WriteOutcome` enum; batch reads carry a
-    deadline budget and per-field provenance.
+    deadline budget and per-field provenance. The wait for each `WriteFile` is
+    bounded too: past its deadline a cancel is requested, followed by a short grace
+    period. A write that succeeds within it is reported as a success, and a
+    disconnect keeps its own error. Otherwise the outcome is reported as unknown, the
+    session ends, and later writes are refused until a new session can start (a fresh
+    read or a reconnect, once the old write has returned). Every setting write
+    first waits `WRITE_QUIET_S` after the previous one, because the controller can
+    ignore a setting sent too soon.
   - `settings_apply_coordinator.py` — write pipeline with per-field trailer writes
-    (the firmware silently rejects some fields inside multi-field bursts; trailers +
-    settles + retry-once mitigate the documented quirk family). Each write reports its
+    (the firmware can silently ignore some fields inside multi-field bursts; trailers,
+    the quiet time and retry-once reduce that). Each write reports its
     own outcome; step size and lighting zones additionally use field-specific
     verify/retry setters (best-effort — an unreadable setter read-back collapses to the
     plain write outcome). The AppShell profile Apply job composes this pipeline with a
@@ -90,8 +95,8 @@ Enforcement lives in the test suite, not in promises:
     lifecycle layer: guided measurement workflows, append-only maintenance log,
     per-side stick-module fingerprints, and operator-triggered, path-sanitized export
     bundles.
-  - `device_service.py`, `xinput_poll_service.py`, `preflight_service.py` — presence
-    polling, live XInput diagnostics, transport preflight.
+  - `device_service.py`, `xinput_poll_service.py` — presence polling and live XInput
+    diagnostics.
 - `storage/` — JSON/JSONL stores: wrapper profiles, app settings, restore points,
   last-applied record (`last_applied_store.py`), snapshot codec. Writes use temporary
   files plus atomic publication: updates replace the destination, while new wrapper
@@ -106,8 +111,8 @@ Enforcement lives in the test suite, not in promises:
     a job is in flight. Sync mode (no executor) preserves byte-for-byte legacy behavior
     for tests and headless paths.
   - **Deferred-UI / modal-swap seam** — DearPyGui never renders a modal created in the
-    same pass another modal was showing (empirically benched, thread-independent; see
-    `tools/diag_dpg_modal_thread_visibility.py`). Modal chains therefore route through
+    same pass another modal was showing (empirically benched, thread-independent).
+    Modal chains therefore route through
     `_defer_modal_swap` (teardown pass → rendered frame → create pass, with coalescing
     keys); two modals never show stacked — lower modals hide and re-show instead.
 - `i18n/` — locale loader + `en.json` / `zh-CN.json` / `ko.json` (full-file parity gate).

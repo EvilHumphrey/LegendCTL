@@ -24,7 +24,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -253,9 +253,23 @@ class ModulesScreenState:
     export_include_archived: bool = True
     export_health_limit: int = 5
     export_wear_window_days: int = 90
-    sample_provider_factory: Callable[[], object] = field(
-        default_factory=lambda: make_xinput_sample_provider
-    )
+    sample_provider_factory: Optional[Callable[[], object]] = None
+
+
+def _xinput_user_index_provider(shell) -> Callable[[], Optional[int]]:
+    """Return a callable yielding the shell's active XInput slot (or ``None``)."""
+
+    selector = getattr(shell, "selected_xinput_user_index", None)
+    if callable(selector):
+        return selector
+
+    def _from_poll_service() -> Optional[int]:
+        poll_service = getattr(shell, "_xinput_poll_service", None)
+        if poll_service is None:
+            return None
+        return getattr(poll_service, "active_slot", None)
+
+    return _from_poll_service
 
 
 def _ensure_state(shell) -> ModulesScreenState:
@@ -1193,6 +1207,85 @@ class _DeltaFlag:
     delta_display: str
 
 
+@dataclass(frozen=True)
+class _DeltaMetricSpec:
+    """Declarative specification for one cross-side divergence metric."""
+
+    metric_key: str
+    extract: Callable[[ModuleFingerprint], float | int]
+    threshold: float | int
+    value_fmt: str
+    delta_fmt: str
+
+
+_DELTA_METRIC_SPECS: tuple[_DeltaMetricSpec, ...] = (
+    # 1. Noise floor — straight percentage delta.
+    _DeltaMetricSpec(
+        metric_key="noise_floor",
+        extract=lambda fp: fp.noise_floor_percent,
+        threshold=DELTA_THRESHOLD_NOISE_FLOOR_PERCENT,
+        value_fmt=".2f",
+        delta_fmt="+.2f",
+    ),
+    # 2. Centering — Euclidean distance from center offset to origin.
+    _DeltaMetricSpec(
+        metric_key="centering",
+        extract=lambda fp: (fp.centering_offset_x ** 2 + fp.centering_offset_y ** 2) ** 0.5,
+        threshold=DELTA_THRESHOLD_CENTERING_EUCLIDEAN,
+        value_fmt=".2f",
+        delta_fmt="+.2f",
+    ),
+    # 3. Circularity — convert fraction -> percent for human-friendly delta.
+    _DeltaMetricSpec(
+        metric_key="circularity",
+        extract=lambda fp: fp.circularity_coverage_percent * 100.0,
+        threshold=DELTA_THRESHOLD_CIRCULARITY_PERCENT,
+        value_fmt=".1f",
+        delta_fmt="+.1f",
+    ),
+    # 4. Outer reach span — max minus min, then L-R.
+    _DeltaMetricSpec(
+        metric_key="outer_deadzone",
+        extract=lambda fp: fp.outer_deadzone_max_axis - fp.outer_deadzone_min_axis,
+        threshold=DELTA_THRESHOLD_OUTER_DEADZONE_SPAN,
+        value_fmt=".2f",
+        delta_fmt="+.2f",
+    ),
+    # 5. Asymmetry score — scalar.
+    _DeltaMetricSpec(
+        metric_key="asymmetry",
+        extract=lambda fp: fp.asymmetry_score,
+        threshold=DELTA_THRESHOLD_ASYMMETRY_SCORE,
+        value_fmt=".3f",
+        delta_fmt="+.3f",
+    ),
+    # 6. Bitness — integer step count.
+    _DeltaMetricSpec(
+        metric_key="bitness",
+        extract=lambda fp: fp.bitness_observed,
+        threshold=DELTA_THRESHOLD_BITNESS,
+        value_fmt="d",
+        delta_fmt="+d",
+    ),
+    # 7. Tremor metric — scalar.
+    _DeltaMetricSpec(
+        metric_key="tremor",
+        extract=lambda fp: fp.tremor_metric,
+        threshold=DELTA_THRESHOLD_TREMOR,
+        value_fmt=".2f",
+        delta_fmt="+.2f",
+    ),
+    # 8. Linearity score — scalar.
+    _DeltaMetricSpec(
+        metric_key="linearity",
+        extract=lambda fp: fp.linearity_score,
+        threshold=DELTA_THRESHOLD_LINEARITY,
+        value_fmt=".3f",
+        delta_fmt="+.3f",
+    ),
+)
+
+
 def _compute_delta_flags(
     left: ModuleFingerprint, right: ModuleFingerprint
 ) -> list[_DeltaFlag]:
@@ -1206,112 +1299,19 @@ def _compute_delta_flags(
     """
 
     flags: list[_DeltaFlag] = []
-
-    # 1. Noise floor — straight percentage delta.
-    nf_delta = left.noise_floor_percent - right.noise_floor_percent
-    if abs(nf_delta) >= DELTA_THRESHOLD_NOISE_FLOOR_PERCENT:
-        flags.append(
-            _DeltaFlag(
-                metric_key="noise_floor",
-                left_display=f"{left.noise_floor_percent:.2f}",
-                right_display=f"{right.noise_floor_percent:.2f}",
-                delta_display=f"{nf_delta:+.2f}",
+    for spec in _DELTA_METRIC_SPECS:
+        left_val = spec.extract(left)
+        right_val = spec.extract(right)
+        delta = left_val - right_val
+        if abs(delta) >= spec.threshold:
+            flags.append(
+                _DeltaFlag(
+                    metric_key=spec.metric_key,
+                    left_display=format(left_val, spec.value_fmt),
+                    right_display=format(right_val, spec.value_fmt),
+                    delta_display=format(delta, spec.delta_fmt),
+                )
             )
-        )
-
-    # 2. Centering — Euclidean distance from each side's center offset to
-    # origin, then the L-R difference of those distances.
-    left_center = (left.centering_offset_x ** 2 + left.centering_offset_y ** 2) ** 0.5
-    right_center = (
-        right.centering_offset_x ** 2 + right.centering_offset_y ** 2
-    ) ** 0.5
-    center_delta = left_center - right_center
-    if abs(center_delta) >= DELTA_THRESHOLD_CENTERING_EUCLIDEAN:
-        flags.append(
-            _DeltaFlag(
-                metric_key="centering",
-                left_display=f"{left_center:.2f}",
-                right_display=f"{right_center:.2f}",
-                delta_display=f"{center_delta:+.2f}",
-            )
-        )
-
-    # 3. Circularity — convert fraction → percent for human-friendly delta.
-    circ_left_pct = left.circularity_coverage_percent * 100.0
-    circ_right_pct = right.circularity_coverage_percent * 100.0
-    circ_delta = circ_left_pct - circ_right_pct
-    if abs(circ_delta) >= DELTA_THRESHOLD_CIRCULARITY_PERCENT:
-        flags.append(
-            _DeltaFlag(
-                metric_key="circularity",
-                left_display=f"{circ_left_pct:.1f}",
-                right_display=f"{circ_right_pct:.1f}",
-                delta_display=f"{circ_delta:+.1f}",
-            )
-        )
-
-    # 4. Outer reach span — max minus min, then L-R.
-    left_span = left.outer_deadzone_max_axis - left.outer_deadzone_min_axis
-    right_span = right.outer_deadzone_max_axis - right.outer_deadzone_min_axis
-    span_delta = left_span - right_span
-    if abs(span_delta) >= DELTA_THRESHOLD_OUTER_DEADZONE_SPAN:
-        flags.append(
-            _DeltaFlag(
-                metric_key="outer_deadzone",
-                left_display=f"{left_span:.2f}",
-                right_display=f"{right_span:.2f}",
-                delta_display=f"{span_delta:+.2f}",
-            )
-        )
-
-    # 5. Asymmetry score — scalar.
-    asym_delta = left.asymmetry_score - right.asymmetry_score
-    if abs(asym_delta) >= DELTA_THRESHOLD_ASYMMETRY_SCORE:
-        flags.append(
-            _DeltaFlag(
-                metric_key="asymmetry",
-                left_display=f"{left.asymmetry_score:.3f}",
-                right_display=f"{right.asymmetry_score:.3f}",
-                delta_display=f"{asym_delta:+.3f}",
-            )
-        )
-
-    # 6. Bitness — integer step count.
-    bit_delta = left.bitness_observed - right.bitness_observed
-    if abs(bit_delta) >= DELTA_THRESHOLD_BITNESS:
-        flags.append(
-            _DeltaFlag(
-                metric_key="bitness",
-                left_display=str(left.bitness_observed),
-                right_display=str(right.bitness_observed),
-                delta_display=f"{bit_delta:+d}",
-            )
-        )
-
-    # 7. Tremor metric — scalar.
-    tremor_delta = left.tremor_metric - right.tremor_metric
-    if abs(tremor_delta) >= DELTA_THRESHOLD_TREMOR:
-        flags.append(
-            _DeltaFlag(
-                metric_key="tremor",
-                left_display=f"{left.tremor_metric:.2f}",
-                right_display=f"{right.tremor_metric:.2f}",
-                delta_display=f"{tremor_delta:+.2f}",
-            )
-        )
-
-    # 8. Linearity score — scalar.
-    lin_delta = left.linearity_score - right.linearity_score
-    if abs(lin_delta) >= DELTA_THRESHOLD_LINEARITY:
-        flags.append(
-            _DeltaFlag(
-                metric_key="linearity",
-                left_display=f"{left.linearity_score:.3f}",
-                right_display=f"{right.linearity_score:.3f}",
-                delta_display=f"{lin_delta:+.3f}",
-            )
-        )
-
     return flags
 
 
@@ -1770,7 +1770,12 @@ def _on_start_wizard(shell, side: str) -> None:
         shell.rebuild_current_screen()
         return
     try:
-        provider = state.sample_provider_factory()
+        if state.sample_provider_factory is not None:
+            provider = state.sample_provider_factory()
+        else:
+            provider = make_xinput_sample_provider(
+                user_index_provider=_xinput_user_index_provider(shell),
+            )
     except Exception:  # noqa: BLE001
         logger.exception("ModulePassport: sample provider factory raised")
         state.status_text = t("modules.wizard.save_failed")

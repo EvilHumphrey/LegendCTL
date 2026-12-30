@@ -953,6 +953,9 @@ def _trust_matrix_signals(shell) -> TrustMatrixSignals:
         active_profile_protocol_verified_this_connection=active_profile_protocol_verified_this_connection,
         settings_read_current=settings_read_current,
         has_retained_settings=has_retained_settings,
+        settings_edited_since_read=(
+            getattr(shell, "settings_edited_since_read", False) is True
+        ),
         settings_skipped_fields=settings_skipped_fields,
         fingerprint_present=fingerprint_present,
         fingerprint_complete=fingerprint_complete,
@@ -1307,10 +1310,6 @@ def _save_share_card(shell) -> None:
 
 
 def _build_developer_tab(shell) -> None:
-    # Home for the developer panels (gated behind the Developer toggle). The
-    # card fits its content (auto_resize_y) so it never grows an inner scrollbar;
-    # the screen-root page bar is the only fallback scroll if it exceeds the
-    # window.
     _build_raw_hid_section(shell)
 
 

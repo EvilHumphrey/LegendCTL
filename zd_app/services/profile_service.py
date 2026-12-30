@@ -200,25 +200,14 @@ class ProfileService:
         return next((item for item in self._baseline_profile.button_mappings if item.physical_input_id == input_id), None)
 
     @staticmethod
-    def _stick_diff_lines(label: str, before: StickSettings, after: StickSettings) -> list[str]:
-        lines: list[str] = []
+    def _dict_diff_lines(label: str, before, after) -> list[str]:
         before_dict = before.to_dict()
         after_dict = after.to_dict()
-        for key, previous in before_dict.items():
-            current = after_dict.get(key)
-            if current != previous:
-                friendly = key.replace("_", " ").title()
-                lines.append(f"{label} {friendly}: {previous} -> {current}")
-        return lines
+        return [
+            f"{label} {key.replace('_', ' ').title()}: {previous} -> {after_dict.get(key)}"
+            for key, previous in before_dict.items()
+            if after_dict.get(key) != previous
+        ]
 
-    @staticmethod
-    def _trigger_diff_lines(label: str, before: TriggerSettings, after: TriggerSettings) -> list[str]:
-        lines: list[str] = []
-        before_dict = before.to_dict()
-        after_dict = after.to_dict()
-        for key, previous in before_dict.items():
-            current = after_dict.get(key)
-            if current != previous:
-                friendly = key.replace("_", " ").title()
-                lines.append(f"{label} {friendly}: {previous} -> {current}")
-        return lines
+    _stick_diff_lines = _dict_diff_lines
+    _trigger_diff_lines = _dict_diff_lines

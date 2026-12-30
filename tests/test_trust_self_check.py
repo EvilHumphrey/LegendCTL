@@ -40,7 +40,7 @@ class TrustSelfCheckEvidenceTests(unittest.TestCase):
         text = result.to_text()
 
         self.assertIn(
-            "No network: this build imports no networking modules.",
+            "Static scan found no networking imports.",
             text,
         )
         self.assertIn(
@@ -88,7 +88,7 @@ class TrustSelfCheckEvidenceTests(unittest.TestCase):
         rendered = result.to_text() + result.to_markdown()
         self.assertIn("the package tree could not be read", rendered)
         for clean_string in (
-            "No network: this build imports no networking modules.",
+            "Static scan found no networking imports.",
             "No drivers / virtual devices: this shipped app footprint contains no driver or virtual-device package artifacts.",
             "Static scan of zd_app + main_zd.py",
             "0 driver/virtual-device artifacts across",
@@ -401,7 +401,7 @@ Copyable evidence for this run. Observed for THIS process THIS session - not a s
 
 | Claim | Evidence | Boundary |
 | --- | --- | --- |
-| No network: this build imports no networking modules. | Static scan of zd_app + main_zd.py \(2 Python files\) found 0 imports of socket/http/urllib/requests/ssl. No webbrowser.open handoff was found in zd_app. | Observed for THIS process THIS session - not a system-wide audit. |
+| Static scan found no networking imports. | Static scan of zd_app + main_zd.py \(2 Python files\) found 0 imports of socket/http/urllib/requests/ssl. No webbrowser.open handoff was found in zd_app. | Observed for THIS process THIS session - not a system-wide audit. |
 | No drivers / virtual devices: this shipped app footprint contains no driver or virtual-device package artifacts. | Static scan of zd_app found 0 driver/virtual-device artifacts across 1 package file\(s\). | Observed for THIS process THIS session - not a system-wide audit. This is an app-footprint check, not a whole-PC or game-compatibility clearance. |
 | No background service / autostart: this app installs no service and registers nothing to start with Windows; closing the window stops this process. | Design property of this build - the app ships no service or autostart installer \(see the import/packaging gates\). This session: source run \(not frozen\); process id 4242; executable path \(scrubbed\): %USERPROFILE%\\LegendCTL\\python.exe. Windows services, scheduled tasks, and Run keys are not inspected. | Observed for THIS process THIS session - not a system-wide audit. |
 | Local data location + scrub posture: app data stays local and displayed paths are scrubbed to placeholders. | Default data directory \(scrubbed\): %APPDATA%\\ZDUltimateLegend. Copy/export text uses path scrubbing and Markdown escaping before it is shareable. | Observed for THIS process THIS session - not a system-wide audit. |
@@ -454,7 +454,7 @@ Build commit: abc123
 Build date: 2026-07-01
 Run mode: source run (not frozen)
 
-No network: this build imports no networking modules.
+Static scan found no networking imports.
   Static scan of zd_app + main_zd.py (2 Python files) found 0 imports of socket/http/urllib/requests/ssl. No webbrowser.open handoff was found in zd_app.
   Observed for THIS process THIS session - not a system-wide audit.
 
@@ -716,7 +716,7 @@ class FrozenTrustManifestWiringTests(unittest.TestCase):
         self.assertTrue(result.manifest_valid)
         self.assertIsNotNone(result.payload_verification)
         self.assertEqual(result.payload_verification.matched, 1)
-        self.assertEqual(network.claim, "No network: this build imports no networking modules.")
+        self.assertEqual(network.claim, "Static scan found no networking imports.")
         self.assertIn("Build-time scan", network.evidence)
         self.assertIn("webbrowser.open", network.evidence)
         self.assertEqual(network.boundary, i18n.t("trust_self_check.manifest.boundary"))
@@ -850,6 +850,149 @@ def _placeholders(value: str) -> list[str]:
             return parts
         parts.append(value[start + 1:end])
         cursor = end + 1
+
+
+class PlantedDefectAndAllowlistTests(unittest.TestCase):
+    """Prove planted network/injection calls fail both build-time and test checks,
+    and verify ALLOWED_NETWORK_IMPORT_PATHS is empty by default yet easy to extend."""
+
+    def _build_mini_repo(self, root: Path, clean_body: str) -> tuple[Path, Path]:
+        repo = root / "repo"
+        pkg = repo / "zd_app"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "clean.py").write_text(clean_body, encoding="utf-8")
+        (pkg / "version.py").write_text(
+            '__version__ = "9.9.9"\n__build_commit__ = "abcdef0"\n',
+            encoding="utf-8",
+        )
+        (repo / "main_zd.py").write_text("import zd_app.clean\n", encoding="utf-8")
+        dist = root / "dist"
+        (dist / "_internal").mkdir(parents=True)
+        (dist / "ZD Ultimate Legend.exe").write_bytes(b"exe")
+        (dist / "_internal" / "payload.dat").write_bytes(b"data")
+        return repo, dist
+
+    def _load_manifest_tool(self):
+        import importlib.util
+
+        tool_path = Path(__file__).resolve().parents[1] / "tools" / "generate_trust_manifest.py"
+        spec = importlib.util.spec_from_file_location("gtm_planted_check", tool_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_planted_socket_and_urllib_fail_both_build_and_test_scans(self) -> None:
+        tool = self._load_manifest_tool()
+        repo_root = Path(__file__).resolve().parents[1]
+        for label, code, expected_mod in (
+            ("socket", "import socket\n", "socket"),
+            ("urllib.request", "import urllib.request\n", "urllib.request"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                repo, dist = self._build_mini_repo(Path(tmp), code)
+                findings = trust_self_check.scan_network_imports(
+                    repo / "zd_app", entry_module_path=repo / "main_zd.py"
+                )
+                self.assertTrue(
+                    any(f.module == expected_mod for f in findings),
+                    f"scan_network_imports missed planted {label}: {findings}",
+                )
+                result = trust_self_check.build_trust_self_check(
+                    package_root=repo / "zd_app",
+                    entry_module_path=repo / "main_zd.py",
+                    frozen=False,
+                    now=_NOW,
+                )
+                self.assertTrue(result.network_import_findings)
+                with patch.object(tool, "_git", side_effect=["abcdef0" + "1" * 33, "abcdef0"]):
+                    with self.assertRaisesRegex(tool.ManifestBuildError, "network import"):
+                        tool.generate_manifest(
+                            repo_root=repo,
+                            dist_root=dist,
+                            generated_at=_NOW,
+                            scanner_repo_root=repo_root,
+                        )
+
+    def test_real_entry_point_has_no_input_injection_findings(self) -> None:
+        repo = Path(__file__).resolve().parents[1]
+        hits = self._load_manifest_tool()._scan_input_injection(
+            repo / "main_zd.py",
+            repo / "zd_app",
+            trust_self_check._imported_source_files,
+            trust_self_check._dynamic_import_names,
+        )
+        self.assertEqual(hits, [])
+
+    def test_planted_sendinput_fails_both_build_and_test_scan(self) -> None:
+        tool = self._load_manifest_tool()
+        repo_root = Path(__file__).resolve().parents[1]
+        code = "import ctypes\nctypes.windll.user32.SendInput(0, None, 0)\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, dist = self._build_mini_repo(Path(tmp).resolve(), code)
+            hits = tool._scan_input_injection(
+                repo / "main_zd.py",
+                repo / "zd_app",
+                trust_self_check._imported_source_files,
+                trust_self_check._dynamic_import_names,
+            )
+            self.assertTrue(any("SendInput" in h for h in hits), hits)
+            with patch.object(tool, "_git", side_effect=["abcdef0" + "1" * 33, "abcdef0"]):
+                with self.assertRaisesRegex(tool.ManifestBuildError, "input-injection surface"):
+                    tool.generate_manifest(
+                        repo_root=repo,
+                        dist_root=dist,
+                        generated_at=_NOW,
+                        scanner_repo_root=repo_root,
+                    )
+
+    def test_allowed_network_import_paths_empty_by_default_and_scoped_when_extended(self) -> None:
+        self.assertEqual(dict(trust_self_check.ALLOWED_NETWORK_IMPORT_PATHS), {})
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "zd_app"
+            (pkg / "services").mkdir(parents=True)
+            (pkg / "__init__.py").write_text("", encoding="utf-8")
+            (pkg / "services" / "update_check.py").write_text(
+                "import urllib.request\n", encoding="utf-8"
+            )
+            (pkg / "services" / "other.py").write_text(
+                "import urllib.request\n", encoding="utf-8"
+            )
+            # Default: both files fail (nothing allowed yet).
+            default_hits = trust_self_check.scan_network_imports(pkg)
+            self.assertEqual(
+                sorted(f.relative_path for f in default_hits),
+                ["services/other.py", "services/update_check.py"],
+            )
+            # Scoped extension: only the allowlisted path/root is permitted.
+            scoped_hits = trust_self_check.scan_network_imports(
+                pkg,
+                allowed_paths={"services/update_check.py": frozenset({"urllib"})},
+            )
+            self.assertEqual([f.relative_path for f in scoped_hits], ["services/other.py"])
+
+
+    def test_imported_sibling_module_scanned_and_xinput_covered(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        scan = trust_self_check._collect_static_scan(repo_root / "zd_app", repo_root / "main_zd.py")
+        scanned_rel = {src.relative_path for src, _ in scan.parsed_python_files}
+        # The XInput module lives in src/ or in zd_app/services/, by repository.
+        self.assertTrue({"src/xinput.py", "services/xinput.py"} & scanned_rel, scanned_rel)
+
+        tool = self._load_manifest_tool()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, dist = self._build_mini_repo(Path(tmp), "import src.helper\n")
+            (repo / "src").mkdir()
+            (repo / "src" / "__init__.py").write_text("", encoding="utf-8")
+            (repo / "src" / "helper.py").write_text("import socket\n", encoding="utf-8")
+            hits = trust_self_check.scan_network_imports(repo / "zd_app", entry_module_path=repo / "main_zd.py")
+            self.assertTrue(any(h.relative_path == "src/helper.py" and h.module == "socket" for h in hits), hits)
+            with patch.object(tool, "_git", side_effect=["abcdef0" + "1" * 33, "abcdef0"]):
+                with self.assertRaisesRegex(tool.ManifestBuildError, "network import"):
+                    tool.generate_manifest(
+                        repo_root=repo, dist_root=dist, generated_at=_NOW, scanner_repo_root=repo_root,
+                    )
 
 
 _MANIFEST_COPY_PINNED = {

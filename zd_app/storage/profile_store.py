@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,6 +15,8 @@ from zd_app.storage._import_guards import (
     MAX_IMPORT_JSON_DEPTH,
     read_guarded_json,
 )
+from zd_app.storage._output_guards import guarded_output_directory
+from zd_app.storage.atomic_write import atomic_write_bytes
 from zd_app.storage.settings_store import initialize_user_data_dir
 from zd_app.storage.wrapper_profile_store import slugify
 
@@ -34,21 +35,11 @@ class ProfileStore:
     def save(self, profile: Profile) -> Path:
         profile.last_modified = utc_now_iso()
         path = self._path_for_id(profile.profile_id)
-        # Atomic write (temp-then-replace + best-effort fsync), matching the
-        # sibling stores (wrapper_profile_store / restore_point_store /
-        # settings_store): a crash mid-write leaves either the previous file or
-        # an ignored ``.tmp`` straggler, never a half-written ``<slug>.json``
-        # (the ``*.json`` glob in list_profiles never sees the ``.tmp``).
-        payload = json.dumps(profile.to_dict(), indent=2)
-        temp_path = path.with_suffix(path.suffix + ".tmp")
-        with open(temp_path, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            try:
-                os.fsync(handle.fileno())
-            except OSError:
-                logger.debug("fsync unavailable for %s", temp_path, exc_info=True)
-        temp_path.replace(path)
+        payload = json.dumps(profile.to_dict(), indent=2).encode("utf-8")
+        atomic_write_bytes(
+            path, payload,
+            on_fsync_error=lambda temp: logger.debug("fsync unavailable for %s", temp, exc_info=True),
+        )
         return path
 
     def load(self, profile_id: str) -> Profile:
@@ -89,14 +80,14 @@ class ProfileStore:
             if export_dir is None
             else Path(export_dir)
         )
-        export_path.mkdir(parents=True, exist_ok=True)
         profile = self.load(profile_id)
         # display_name and profile_id are both user-controlled; slugify each
         # before composing the export filename so neither can escape export_path.
         filename = f"{slugify(profile.display_name) or 'profile'}-{slugify(profile.profile_id) or 'config'}.json"
-        destination = self._contained(export_path, filename)
-        destination.write_text(json.dumps(profile.to_dict(), indent=2), encoding="utf-8")
-        return destination
+        # Create an exclusive file under pinned, non-reparse directories.
+        # Collisions get fresh names; existing exports are never truncated.
+        with guarded_output_directory(export_path, export_path, allow_fallback=False) as output:
+            return output.write_text(filename, json.dumps(profile.to_dict(), indent=2))
 
     def import_profile(self, path: str) -> Profile:
         payload = read_guarded_json(path, local_only=True)

@@ -1,9 +1,8 @@
 """Settings protocol service for ZD Gaming Zone 1.2.7 feature reads/writes.
 
 This service targets the stock ``VID_413D&PID_2104`` MI_02 vendor-defined
-HID interface. It is independent of the opt-in standalone trigger service:
-polling-rate writes do not require ``VID_20BC`` enumeration and do not run a
-background keepalive loop.
+HID interface. Polling-rate writes do not require ``VID_20BC`` enumeration and
+do not run a background keepalive loop.
 
 Protocol source: the documented v1.2.7 vendor HID protocol.
 """
@@ -14,11 +13,12 @@ import ctypes as c
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from ctypes import wintypes as w
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import partial
-from typing import Callable, Optional, TypeVar
+from typing import Callable, Iterator, Optional, TypeVar
 
 from zd_app.system_dll import load_system_dll
 
@@ -60,16 +60,41 @@ READ_FILE_TIMEOUT_MS_DEFAULT = 1500
 # bounded grace period for CancelIoEx to let the worker return before treating
 # its handle as unsafe to reuse.
 READ_FILE_CANCEL_JOIN_TIMEOUT_MS = 250
+# Deadline for one synchronous WriteFile. A healthy interrupt-OUT report completes
+# in milliseconds; a controller that stops draining its settings endpoint leaves
+# WriteFile blocked until the device is unplugged (observed for up to 693 s).
+WRITE_FILE_TIMEOUT_MS = 2000
+WRITE_FILE_CANCEL_JOIN_TIMEOUT_MS = 250
 # stop() is allowed to wait only this long for the currently registered reader
 # before it nulls and closes cached handles as the final shutdown escape hatch.
 STOP_READER_REAP_TIMEOUT_S = 0.5
 READ_STALE_RESPONSE_MAX_DISCARDS = 64
 WRITE_RETRY_DELAY_S = 0.05
+# Leave this long between two settings. The controller can ignore a write that
+# follows another too closely: WriteFile returns OK but a later read shows the
+# old value. Bench runs on one unit (firmware 1.24, 2026-12-30) saw that with
+# gaps up to 0.12 s and not from 0.14 s up; the rest is margin for other units.
+# _write_payload_with_retry enforces it for every setting this service sends.
+WRITE_QUIET_S = 0.2
 ERROR_DEVICE_NOT_CONNECTED = 1167
-DISCONNECT_WIN32_ERRORS = {6, 433, ERROR_DEVICE_NOT_CONNECTED, 1168}
+# Reported by _default_write_file when a write outlives WRITE_FILE_TIMEOUT_MS.
+ERROR_WRITE_TIMEOUT = 1460
+# Errors that end the admitted controller session: no retry, and no later field of
+# the same burst may run. A timed-out write belongs here because its outcome is
+# unknown (the report may or may not have reached the device), so replaying it or
+# continuing the burst would build on state nobody has observed.
+DISCONNECT_WIN32_ERRORS = {
+    6,
+    433,
+    ERROR_DEVICE_NOT_CONNECTED,
+    1168,
+    ERROR_WRITE_TIMEOUT,
+}
 SHORT_WRITE_ERROR_CODE = 299
 CATEGORY_POLLING_RATE = 0x11
 POLLING_RATE_SUBCOMMAND = 0x00
+# The controller stores two more bytes after the USB rate, most likely its 2.4G and
+# Bluetooth rates. These are their usual values; see SettingsService.set_polling_rate.
 POLLING_RATE_SUFFIX = bytes.fromhex("0202")
 CATEGORY_STEP_SIZE = 0x0D
 STEP_SIZE_SUBCOMMAND = 0x00
@@ -85,7 +110,7 @@ STEP_SIZE_VALUE_DEFAULT = 73
 # surfacing VERIFY_FAILED. The settle rides the injected self._sleep seam, so
 # tests stub it to a no-op (no real sleep in the suite).
 STEP_SIZE_VERIFY_ATTEMPTS = 3
-STEP_SIZE_VERIFY_SETTLE_S = 0.1
+STEP_SIZE_VERIFY_SETTLE_S = WRITE_QUIET_S
 CATEGORY_BUTTON_BINDING = 0x02
 BUTTON_BINDING_SUBCOMMAND = 0x00
 # The 16 sequential per-slot button-binding reads intermittently drop or
@@ -141,7 +166,7 @@ LIGHTING_SUBCOMMAND = 0x00
 # set_step_size_verified uses. The settle rides the injected self._sleep seam, so
 # tests stub it to a no-op (no real sleep in the suite).
 LIGHTING_VERIFY_ATTEMPTS = 3
-LIGHTING_VERIFY_SETTLE_S = 0.1
+LIGHTING_VERIFY_SETTLE_S = WRITE_QUIET_S
 CATEGORY_BACK_PADDLE_PRIMARY = 0x03
 CATEGORY_BACK_PADDLE_BINDING = 0x05
 CATEGORY_BACK_PADDLE_BULK = 0x12
@@ -806,6 +831,15 @@ class StrandedReadTimeout(TimeoutError):
         self.reader = reader
 
 
+class ControllerNotAcceptingWritesError(TimeoutError):
+    """The controller stopped accepting reports on its settings interface.
+
+    A ``TimeoutError`` so existing read-timeout handlers keep working, but a
+    distinct type because an immediate retry cannot help: the session is latched
+    and stays closed until an explicit ``stop()`` re-admits the controller.
+    """
+
+
 def _cancel_io_ex_with_error(kernel32: object, handle: int) -> tuple[bool, int | None]:
     """Issue broad cancellation and retain the return evidence for callers."""
 
@@ -1048,23 +1082,99 @@ def _default_open_read_write_handle(path: str) -> tuple[Optional[int], int]:
     return int(handle), 0
 
 
-def _default_write_file(handle: int, payload: bytes) -> tuple[bool, int, int]:
+def _default_write_file(
+    handle: int,
+    payload: bytes,
+    *,
+    timeout_ms: int | None = None,
+    on_writer_started: Callable[[threading.Thread], bool] | None = None,
+    on_writer_finished: Callable[[threading.Thread], None] | None = None,
+) -> tuple[bool, int, int]:
+    """Write one report from a synchronous HID handle with a bounded wait.
+
+    ``WriteFile`` on a handle opened without FILE_FLAG_OVERLAPPED has no native
+    timeout. It runs on a worker thread, as ``_default_read_file`` does; past
+    the deadline ``CancelIoEx`` is issued and the worker gets a short grace join.
+
+    Returns ``(ok, win32_error, bytes_written)``. A write that completes during
+    the cancel race reports its real result, as does one that failed because the
+    device went away. Any other late failure, or a worker that never left the
+    kernel, reports ``ERROR_WRITE_TIMEOUT``: its outcome is unknown, so callers
+    must not replay it.
+
+    ``on_writer_started`` runs on the calling thread before the worker starts;
+    returning False refuses the write, and nothing is sent. Otherwise
+    ``on_writer_finished`` runs exactly once after the kernel call has returned
+    (or the worker failed to start).
+    """
+
     try:
         kernel32 = _Win32.kernel32()
     except (OSError, AttributeError):  # pragma: no cover - non-Windows fallback
         return False, 0, 0
+
+    if timeout_ms is None:
+        timeout_ms = WRITE_FILE_TIMEOUT_MS
+
+    # Captured by ``_writer`` for its whole lifetime: a stranded worker outlives
+    # this call and the kernel may still touch both buffers.
     buf = c.create_string_buffer(payload)
     bytes_written = w.DWORD(0)
-    ok = bool(
-        kernel32.WriteFile(
-            handle,
-            c.cast(buf, c.c_void_p),
-            len(payload),
-            c.byref(bytes_written),
-            None,
+    result: list[tuple[bool, int, int]] = []
+    error_box: list[BaseException] = []
+
+    def _writer() -> None:
+        try:
+            ok = bool(
+                kernel32.WriteFile(
+                    handle,
+                    c.cast(buf, c.c_void_p),
+                    len(payload),
+                    c.byref(bytes_written),
+                    None,
+                )
+            )
+            err = 0 if ok else kernel32.GetLastError()
+            result.append((ok, err, int(bytes_written.value)))
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the calling thread
+            error_box.append(exc)
+        finally:
+            if on_writer_finished is not None:
+                on_writer_finished(threading.current_thread())
+
+    writer = threading.Thread(target=_writer, daemon=True, name="hid-write-bounded")
+    if on_writer_started is not None and not on_writer_started(writer):
+        return False, ERROR_DEVICE_NOT_CONNECTED, 0
+    try:
+        writer.start()
+    except BaseException:
+        if on_writer_finished is not None:
+            on_writer_finished(writer)
+        raise
+    writer.join(timeout=timeout_ms / 1000.0)
+    timed_out = writer.is_alive()
+    if timed_out:
+        cancel_succeeded, cancel_error = _cancel_io_ex_with_error(kernel32, handle)
+        writer.join(timeout=WRITE_FILE_CANCEL_JOIN_TIMEOUT_MS / 1000.0)
+        stranded = writer.is_alive()
+        logger.warning(
+            "HID write timed out after %dms; CancelIoEx returned %s (Win32 err %s), "
+            "writer %s",
+            timeout_ms,
+            cancel_succeeded,
+            cancel_error,
+            "still blocked" if stranded else "returned",
         )
-    )
-    return ok, 0 if ok else kernel32.GetLastError(), int(bytes_written.value)
+        if stranded:
+            return False, ERROR_WRITE_TIMEOUT, 0
+
+    if error_box:
+        raise error_box[0]
+    ok, err, written = result[0]
+    if timed_out and not ok and not _is_disconnect_win32_error(err):
+        logger.debug("late HID write failure reported as a timeout (Win32 err %s)", err)
+        return False, ERROR_WRITE_TIMEOUT, written
+    return ok, err, written
 
 
 def _default_read_file(
@@ -1213,18 +1323,49 @@ def _default_close_handle(handle: int) -> bool:
 # Protocol helpers + service
 # ---------------------------------------------------------------------------
 
-def build_polling_rate_payload(rate: PollingRate) -> bytes:
+def _new_feature_frame(
+    prefix: bytes,
+    category: int,
+    sub_cmd: int = 0x00,
+    *data: int,
+) -> bytearray:
+    """Allocate a 65-byte HID feature report with report ID, magic, category, and data."""
+
+    payload = bytearray(HID_FEATURE_REPORT_SIZE)
+    payload[0] = HID_REPORT_ID
+    payload[1:5] = prefix
+    payload[5] = category
+    payload[6] = sub_cmd
+    for offset, byte in enumerate(data, start=7):
+        payload[offset] = byte
+    return payload
+
+
+def _validate_bounded_int(value: object, *, name: str, lo: int, hi: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int in [{lo}, {hi}], got {value!r}")
+    if value < lo or value > hi:
+        raise ValueError(f"{name} must be in [{lo}, {hi}], got {value!r}")
+    return value
+
+
+def build_polling_rate_payload(
+    rate: PollingRate,
+    suffix: bytes = POLLING_RATE_SUFFIX,
+) -> bytes:
     """Build the 65-byte feature-report frame for a confirmed polling rate."""
 
     if not isinstance(rate, PollingRate) or rate not in SUPPORTED_POLLING_RATES:
         raise ValueError(f"Unsupported polling rate: {rate!r}")
-    payload = bytearray(HID_FEATURE_REPORT_SIZE)
-    payload[0] = HID_REPORT_ID
-    payload[1:5] = MAGIC_WRITE_PREFIX
-    payload[5] = CATEGORY_POLLING_RATE
-    payload[6] = POLLING_RATE_SUBCOMMAND
-    payload[7] = rate.value
-    payload[8:10] = POLLING_RATE_SUFFIX
+    if len(suffix) != len(POLLING_RATE_SUFFIX):
+        raise ValueError(f"Unsupported polling rate suffix: {suffix!r}")
+    payload = _new_feature_frame(
+        MAGIC_WRITE_PREFIX,
+        CATEGORY_POLLING_RATE,
+        POLLING_RATE_SUBCOMMAND,
+        rate.value,
+    )
+    payload[8:10] = suffix
     return bytes(payload)
 
 
@@ -1243,12 +1384,12 @@ def build_step_size_payload(value: int) -> bytes:
         raise ValueError(
             f"step_size must be in [{STEP_SIZE_VALUE_MIN}, {STEP_SIZE_VALUE_MAX}]; got {value}"
         )
-    payload = bytearray(HID_FEATURE_REPORT_SIZE)
-    payload[0] = HID_REPORT_ID
-    payload[1:5] = MAGIC_WRITE_PREFIX
-    payload[5] = CATEGORY_STEP_SIZE
-    payload[6] = STEP_SIZE_SUBCOMMAND
-    payload[7] = value
+    payload = _new_feature_frame(
+        MAGIC_WRITE_PREFIX,
+        CATEGORY_STEP_SIZE,
+        STEP_SIZE_SUBCOMMAND,
+        value,
+    )
     payload[30:32] = value.to_bytes(2, "little")
     return bytes(payload)
 
@@ -1259,13 +1400,9 @@ def build_read_query_payload(category: int, sub_cmd: int = 0x00, selector: int =
     category = _validate_byte_int(category, name="category")
     sub_cmd = _validate_byte_int(sub_cmd, name="sub_cmd")
     selector = _validate_byte_int(selector, name="selector")
-    payload = bytearray(HID_FEATURE_REPORT_SIZE)
-    payload[0] = HID_REPORT_ID
-    payload[1:5] = MAGIC_READ_QUERY_PREFIX
-    payload[5] = category
-    payload[6] = sub_cmd
-    payload[7] = selector
-    return bytes(payload)
+    return bytes(
+        _new_feature_frame(MAGIC_READ_QUERY_PREFIX, category, sub_cmd, selector)
+    )
 
 
 def build_button_binding_payload(slot: ButtonSlot, mapping: ButtonMapping) -> bytes:
@@ -1282,17 +1419,18 @@ def build_button_binding_payload(slot: ButtonSlot, mapping: ButtonMapping) -> by
     if mapping.target_value not in {target.value for target in SUPPORTED_CONTROLLER_BUTTON_TARGETS}:
         raise NotImplementedError(f"Unsupported button mapping target value: {mapping!r}")
 
-    payload = bytearray(HID_FEATURE_REPORT_SIZE)
-    payload[0] = HID_REPORT_ID
-    payload[1:5] = MAGIC_WRITE_PREFIX
-    payload[5] = CATEGORY_BUTTON_BINDING
-    payload[6] = BUTTON_BINDING_SUBCOMMAND
-    payload[7] = slot.value
-    payload[8] = mapping.target_kind
-    payload[9] = mapping.target_low
-    payload[10] = mapping.target_value
-    payload[11] = 0x00
-    return bytes(payload)
+    return bytes(
+        _new_feature_frame(
+            MAGIC_WRITE_PREFIX,
+            CATEGORY_BUTTON_BINDING,
+            BUTTON_BINDING_SUBCOMMAND,
+            slot.value,
+            mapping.target_kind,
+            mapping.target_low,
+            mapping.target_value,
+            0x00,
+        )
+    )
 
 
 def _validate_back_paddle_target(
@@ -1310,11 +1448,11 @@ def _validate_back_paddle_target(
 def _new_back_paddle_payload(slot: MacroSlot) -> bytearray:
     if not isinstance(slot, MacroSlot) or slot not in SUPPORTED_MACRO_SLOTS:
         raise NotImplementedError(f"Unsupported back-paddle slot: {slot!r}")
-    payload = bytearray(HID_FEATURE_REPORT_SIZE)
-    payload[0] = HID_REPORT_ID
-    payload[1:5] = MAGIC_WRITE_PREFIX
-    payload[5] = CATEGORY_BACK_PADDLE_BINDING
-    payload[6] = BACK_PADDLE_SUBCOMMAND
+    payload = _new_feature_frame(
+        MAGIC_WRITE_PREFIX,
+        CATEGORY_BACK_PADDLE_BINDING,
+        BACK_PADDLE_SUBCOMMAND,
+    )
     payload[8] = slot.value
     payload[48] = slot.value
     return payload
@@ -1348,11 +1486,7 @@ def build_back_paddle_binding_payloads(
 
 
 def _validate_percent_int(value: object, *, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an int in [0, 100], got {value!r}")
-    if value < 0 or value > 100:
-        raise ValueError(f"{name} must be in [0, 100], got {value!r}")
-    return value
+    return _validate_bounded_int(value, name=name, lo=0, hi=100)
 
 
 def _validate_stick_deadzones(deadzones: object) -> StickDeadzones:
@@ -1369,15 +1503,33 @@ def build_all_deadzones_payload(deadzones: StickDeadzones) -> bytes:
     """Build the captured all-stick-deadzones feature-report frame."""
 
     validated = _validate_stick_deadzones(deadzones)
-    payload = bytearray(HID_FEATURE_REPORT_SIZE)
-    payload[0] = HID_REPORT_ID
-    payload[1:5] = MAGIC_WRITE_PREFIX
-    payload[5] = CATEGORY_STICK_DEADZONE
-    payload[6] = DEADZONE_SUBCOMMAND
-    payload[7] = validated.left_center
-    payload[8] = validated.right_center
-    payload[9] = validated.left_outer
-    payload[10] = validated.right_outer
+    return bytes(
+        _new_feature_frame(
+            MAGIC_WRITE_PREFIX,
+            CATEGORY_STICK_DEADZONE,
+            DEADZONE_SUBCOMMAND,
+            validated.left_center,
+            validated.right_center,
+            validated.left_outer,
+            validated.right_outer,
+        )
+    )
+
+
+def _build_sensitivity_frame(
+    category: int,
+    stick: int,
+    validated_anchors: tuple[SensitivityAnchor, ...],
+) -> bytes:
+    payload = _new_feature_frame(
+        MAGIC_WRITE_PREFIX,
+        category,
+        SENSITIVITY_SUBCOMMAND,
+        stick,
+    )
+    for i, anchor in enumerate(validated_anchors):
+        payload[8 + (i * 2)] = anchor.x
+        payload[9 + (i * 2)] = anchor.y
     return bytes(payload)
 
 
@@ -1408,16 +1560,7 @@ def build_sensitivity_curve_payload(
     if stick not in (SENSITIVITY_STICK_LEFT, SENSITIVITY_STICK_RIGHT):
         raise NotImplementedError(f"Unsupported sensitivity stick selector: {stick!r}")
     validated = _validate_sensitivity_anchors(anchors)
-    payload = bytearray(HID_FEATURE_REPORT_SIZE)
-    payload[0] = HID_REPORT_ID
-    payload[1:5] = MAGIC_WRITE_PREFIX
-    payload[5] = CATEGORY_STICK_SENSITIVITY
-    payload[6] = SENSITIVITY_SUBCOMMAND
-    payload[7] = stick
-    for i, anchor in enumerate(validated):
-        payload[8 + (i * 2)] = anchor.x
-        payload[9 + (i * 2)] = anchor.y
-    return bytes(payload)
+    return _build_sensitivity_frame(CATEGORY_STICK_SENSITIVITY, stick, validated)
 
 
 def build_left_stick_sensitivity_curve_payload(
@@ -1486,16 +1629,7 @@ def build_sensitivity_curve_payload_8point(
     if stick not in (SENSITIVITY_STICK_LEFT, SENSITIVITY_STICK_RIGHT):
         raise NotImplementedError(f"Unsupported sensitivity stick selector: {stick!r}")
     validated = _validate_sensitivity_anchors_8point(anchors)
-    payload = bytearray(HID_FEATURE_REPORT_SIZE)
-    payload[0] = HID_REPORT_ID
-    payload[1:5] = MAGIC_WRITE_PREFIX
-    payload[5] = CATEGORY_STICK_SENSITIVITY_8POINT
-    payload[6] = SENSITIVITY_SUBCOMMAND
-    payload[7] = stick
-    for i, anchor in enumerate(validated):
-        payload[8 + (i * 2)] = anchor.x
-        payload[9 + (i * 2)] = anchor.y
-    return bytes(payload)
+    return _build_sensitivity_frame(CATEGORY_STICK_SENSITIVITY_8POINT, stick, validated)
 
 
 def build_left_stick_sensitivity_curve_payload_8point(
@@ -1585,15 +1719,16 @@ def build_axis_inversion_payload(
     if stick_selector not in (INVERSION_STICK_LEFT, INVERSION_STICK_RIGHT):
         raise NotImplementedError(f"Unsupported inversion stick selector: {stick_selector!r}")
     validated = _validate_axis_inversion(inversion)
-    payload = bytearray(HID_FEATURE_REPORT_SIZE)
-    payload[0] = HID_REPORT_ID
-    payload[1:5] = MAGIC_WRITE_PREFIX
-    payload[5] = CATEGORY_STICK_INVERSION
-    payload[6] = INVERSION_SUBCOMMAND
-    payload[7] = stick_selector
-    payload[8] = 0x01 if validated.x_inverted else 0x00
-    payload[9] = 0x01 if validated.y_inverted else 0x00
-    return bytes(payload)
+    return bytes(
+        _new_feature_frame(
+            MAGIC_WRITE_PREFIX,
+            CATEGORY_STICK_INVERSION,
+            INVERSION_SUBCOMMAND,
+            stick_selector,
+            0x01 if validated.x_inverted else 0x00,
+            0x01 if validated.y_inverted else 0x00,
+        )
+    )
 
 
 def _validate_trigger_settings(settings: object) -> TriggerSettings:
@@ -1621,16 +1756,17 @@ def build_trigger_settings_payload(
     if trigger_selector not in (TRIGGER_SELECTOR_LEFT, TRIGGER_SELECTOR_RIGHT):
         raise NotImplementedError(f"Unsupported trigger selector: {trigger_selector!r}")
     validated = _validate_trigger_settings(settings)
-    payload = bytearray(HID_FEATURE_REPORT_SIZE)
-    payload[0] = HID_REPORT_ID
-    payload[1:5] = MAGIC_WRITE_PREFIX
-    payload[5] = CATEGORY_TRIGGER_SETTINGS
-    payload[6] = TRIGGER_SUBCOMMAND
-    payload[7] = trigger_selector
-    payload[8] = validated.range_min
-    payload[9] = validated.range_max
-    payload[10] = validated.mode.value
-    return bytes(payload)
+    return bytes(
+        _new_feature_frame(
+            MAGIC_WRITE_PREFIX,
+            CATEGORY_TRIGGER_SETTINGS,
+            TRIGGER_SUBCOMMAND,
+            trigger_selector,
+            validated.range_min,
+            validated.range_max,
+            validated.mode.value,
+        )
+    )
 
 
 def _validate_vibration_settings(settings: object) -> VibrationSettings:
@@ -1655,25 +1791,22 @@ def build_vibration_payload(settings: VibrationSettings) -> bytes:
     """Build the captured all-vibration-settings feature-report frame."""
 
     validated = _validate_vibration_settings(settings)
-    payload = bytearray(HID_FEATURE_REPORT_SIZE)
-    payload[0] = HID_REPORT_ID
-    payload[1:5] = MAGIC_WRITE_PREFIX
-    payload[5] = CATEGORY_VIBRATION
-    payload[6] = VIBRATION_SUBCOMMAND
-    payload[7] = validated.left_grip_strength
-    payload[8] = validated.right_grip_strength
-    payload[9] = validated.left_trigger_motor_strength
-    payload[10] = validated.right_trigger_motor_strength
-    payload[11] = validated.mode.value
-    return bytes(payload)
+    return bytes(
+        _new_feature_frame(
+            MAGIC_WRITE_PREFIX,
+            CATEGORY_VIBRATION,
+            VIBRATION_SUBCOMMAND,
+            validated.left_grip_strength,
+            validated.right_grip_strength,
+            validated.left_trigger_motor_strength,
+            validated.right_trigger_motor_strength,
+            validated.mode.value,
+        )
+    )
 
 
 def _validate_byte_int(value: object, *, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an int in [0, 255], got {value!r}")
-    if value < 0 or value > 255:
-        raise ValueError(f"{name} must be in [0, 255], got {value!r}")
-    return value
+    return _validate_bounded_int(value, name=name, lo=0, hi=255)
 
 
 def _validate_lighting_settings(settings: object) -> LightingSettings:
@@ -1703,19 +1836,20 @@ def build_lighting_payload(zone: LightingZone, settings: LightingSettings) -> by
     if not isinstance(zone, LightingZone):
         raise TypeError(f"zone must be a LightingZone value, got {zone!r}")
     validated = _validate_lighting_settings(settings)
-    payload = bytearray(HID_FEATURE_REPORT_SIZE)
-    payload[0] = HID_REPORT_ID
-    payload[1:5] = MAGIC_WRITE_PREFIX
-    payload[5] = CATEGORY_LIGHTING
-    payload[6] = LIGHTING_SUBCOMMAND
-    payload[7] = zone.value
-    payload[8] = 0x01 if validated.light_on else 0x00
-    payload[9] = validated.mode.value
-    payload[10] = validated.brightness_byte
-    payload[11] = validated.color.r
-    payload[12] = validated.color.g
-    payload[13] = validated.color.b
-    return bytes(payload)
+    return bytes(
+        _new_feature_frame(
+            MAGIC_WRITE_PREFIX,
+            CATEGORY_LIGHTING,
+            LIGHTING_SUBCOMMAND,
+            zone.value,
+            0x01 if validated.light_on else 0x00,
+            validated.mode.value,
+            validated.brightness_byte,
+            validated.color.r,
+            validated.color.g,
+            validated.color.b,
+        )
+    )
 
 
 class SettingsService:
@@ -1779,11 +1913,30 @@ class SettingsService:
         # the worker exits, but do not close it twice when the lease releases.
         self._forced_closed_io_handles: set[int] = set()
         self._active_reader: threading.Thread | None = None
+        # Workers currently inside WriteFile, with the handle each one uses. Each
+        # holds its own I/O lease, so its handle is closed only after the kernel
+        # call returns. See _has_orphaned_writer_locked for the admission rule.
+        self._active_writers: dict[threading.Thread, int] = {}
+        # The subset whose deadline passed; the rest are merely in progress.
+        self._stuck_writers: set[threading.Thread] = set()
+        # The session ended because a write timed out, not because the
+        # controller was seen to change. Cleared with the latch by stop().
+        self._write_timed_out = False
         self._read_write_generation = 0
         # Cached 8-point (cat 0x86) capability verdict for the current HID
         # connection. None = not yet probed; reset whenever handles are
         # dropped (stop / disconnect) so a different controller re-probes.
         self._supports_8point: Optional[bool] = None
+        # The two bytes read after the USB polling rate on the current HID
+        # connection, so a write can send them back. None = not read yet.
+        self._polling_rate_suffix: Optional[bytes] = None
+        # When the last setting finished sending. Kept across connections: a
+        # quick restart can reach the same controller.
+        self._last_setting_sent_at: Optional[float] = None
+        # Held for one whole setting, including its wait, its retry and every
+        # frame of a paddle pair, so two threads can't share one quiet interval.
+        # Taken before the lifecycle lock, never while holding it.
+        self._setting_send_lock = threading.RLock()
 
     @property
     def target_path(self) -> Optional[str]:
@@ -1998,6 +2151,102 @@ class SettingsService:
                     close_now.append(handle)
         self._close_handles(close_now, self._close_handle)
 
+    def _writer_started(
+        self, writer: threading.Thread, admission: _HandleAdmission
+    ) -> bool:
+        """Register a write, or refuse it if its session has already ended.
+
+        stop() can run after the caller took its lease. Checking and registering
+        under one lock leaves no gap: either the write is refused here, or the
+        admission rule below sees it and keeps a replacement handle from opening.
+        """
+
+        handle = admission.handle
+        with self._handle_lock:
+            if not self._admission_is_current_locked(admission):
+                return False
+            self._active_io_leases[handle] = self._active_io_leases.get(handle, 0) + 1
+            self._active_writers[writer] = handle
+            return True
+
+    def _writer_finished(
+        self, writer: threading.Thread, admission: _HandleAdmission
+    ) -> None:
+        handle = admission.handle
+        # First: a write can finish after its caller gave up or the session was
+        # stopped, and the next session must still keep its distance from it.
+        self._note_setting_sent(admission)
+        # Release (which may close the retired handle) before unregistering, so a
+        # replacement handle never overlaps the old one.
+        self._release_io_lease(handle)
+        with self._handle_lock:
+            self._active_writers.pop(writer, None)
+            self._stuck_writers.discard(writer)
+
+    @contextmanager
+    def try_hold_setting_send(self) -> Iterator[bool]:
+        """Reserve the next send without waiting; yields False if one is running.
+
+        For a thread that must not wait seconds for another thread's write.
+        """
+
+        held = self._setting_send_lock.acquire(blocking=False)
+        try:
+            yield held
+        finally:
+            if held:
+                self._setting_send_lock.release()
+
+    def _note_setting_sent(self, admission: _HandleAdmission) -> None:
+        """Start the quiet interval. Read queries use the read/write handle."""
+
+        if not admission.read_write:
+            self._last_setting_sent_at = self._clock()
+
+    def _has_orphaned_writer_locked(self) -> bool:
+        """Whether a write is still pending on a handle already retired.
+
+        Its report could still land, after newer traffic, so no replacement
+        handle may open until it returns.
+        """
+
+        cached = (self._write_handle, self._read_write_handle)
+        return any(handle not in cached for handle in self._active_writers.values())
+
+    @property
+    def write_timed_out(self) -> bool:
+        """Whether a write the controller never took ended or still blocks the session."""
+
+        with self._handle_lock:
+            return self._write_timed_out_locked()
+
+    def _write_timed_out_locked(self) -> bool:
+        return self._write_timed_out or bool(self._stuck_writers)
+
+    def _refused_admission_locked(self, outcome: WriteOutcome) -> _EnsureHandleResult:
+        """Refuse a handle, keeping a write timeout as the reported reason."""
+
+        return _EnsureHandleResult(
+            outcome=outcome,
+            error_code=ERROR_WRITE_TIMEOUT if self._write_timed_out_locked() else None,
+        )
+
+    def _dispatch_write(
+        self, admission: _HandleAdmission, payload: bytes
+    ) -> tuple[bool, int, int]:
+        handle = admission.handle
+        if self._write_file is not _default_write_file:
+            try:
+                return self._write_file(handle, payload)
+            finally:
+                self._note_setting_sent(admission)
+        return _default_write_file(
+            handle,
+            payload,
+            on_writer_started=lambda writer: self._writer_started(writer, admission),
+            on_writer_finished=lambda writer: self._writer_finished(writer, admission),
+        )
+
     def _register_active_reader(
         self,
         reader: threading.Thread,
@@ -2102,6 +2351,7 @@ class SettingsService:
         self._target_path = None
         self._last_open_error = None
         self._supports_8point = None
+        self._polling_rate_suffix = None
         # Also advance when no handle is cached: an opener that already released
         # the lock must see stop/invalidation and discard its candidate instead
         # of resurrecting a field after shutdown.
@@ -2124,6 +2374,7 @@ class SettingsService:
                 # an already registered one is exactly the snapshot reaped
                 # below. No reader can appear in a reap-then-clear gap.
                 self._identity_change_latched = False
+                self._write_timed_out = False
                 current_reader = self._current_reader_locked()
                 handles = self._clear_all_cached_handles_locked()
             force_close = self._reap_reader_before_close(current_reader)
@@ -2137,6 +2388,7 @@ class SettingsService:
         expected_target_path: Optional[str] = None,
         expected_handle: Optional[int] = None,
         require_write_handle_absent: bool = False,
+        write_timed_out: bool = False,
     ) -> bool:
         """Discard untrusted handles and stop binding after identity continuity is lost.
 
@@ -2170,6 +2422,7 @@ class SettingsService:
                 if not _preconditions_hold_locked():
                     return False
                 self._identity_change_latched = True
+                self._write_timed_out = write_timed_out
                 current_reader = self._current_reader_locked()
                 handles = self._clear_all_cached_handles_locked()
                 if replacement_handle is not None and replacement_handle not in handles:
@@ -2220,7 +2473,14 @@ class SettingsService:
             return False, ERROR_DEVICE_NOT_CONNECTED, 0
 
         try:
-            ok, err, bytes_written = self._write_file(admission.handle, payload)
+            ok, err, bytes_written = self._dispatch_write(admission, payload)
+            if err == ERROR_WRITE_TIMEOUT:
+                with self._handle_lock:
+                    self._stuck_writers.update(
+                        writer
+                        for writer, handle in self._active_writers.items()
+                        if handle == admission.handle
+                    )
             if not self._admission_is_current(admission):
                 # The leased handle could not be reused, so any bytes stayed on
                 # the originally admitted controller. Still abstain from an OK:
@@ -2246,11 +2506,13 @@ class SettingsService:
                     expected_generation=admission.generation,
                     expected_target_path=admission.target_path,
                     expected_handle=admission.handle,
+                    write_timed_out=err == ERROR_WRITE_TIMEOUT,
                 )
                 if latched:
                     logger.info(
-                        "latched SettingsService after WriteFile disconnect for %s "
+                        "latched SettingsService after WriteFile %s for %s "
                         "(Win32 err %s)",
+                        "timeout" if err == ERROR_WRITE_TIMEOUT else "disconnect",
                         context,
                         err,
                     )
@@ -2264,7 +2526,33 @@ class SettingsService:
         payload: bytes,
         *,
         context: str,
+        same_setting: bool = False,
     ) -> _WritePayloadResult:
+        """Send one setting frame, retrying once if ``WriteFile`` fails.
+
+        Waits out ``WRITE_QUIET_S`` since the previous setting first.
+        ``same_setting`` marks a later frame of a multi-frame setting, which
+        follows directly.
+        """
+
+        with self._setting_send_lock:
+            return self._write_payload_with_retry_locked(
+                admission, payload, context=context, same_setting=same_setting
+            )
+
+    def _write_payload_with_retry_locked(
+        self,
+        admission: _HandleAdmission,
+        payload: bytes,
+        *,
+        context: str,
+        same_setting: bool,
+    ) -> _WritePayloadResult:
+        if not same_setting and self._last_setting_sent_at is not None:
+            wait_s = WRITE_QUIET_S - (self._clock() - self._last_setting_sent_at)
+            if wait_s > 0:
+                self._sleep(wait_s)
+        # After the wait, so a controller swapped meanwhile is still refused.
         if admission.read_write or not self._admission_is_current(admission):
             return _WritePayloadResult(
                 ok=False,
@@ -2288,9 +2576,10 @@ class SettingsService:
 
         if _is_disconnect_win32_error(err):
             logger.warning(
-                "SettingsService refusing to retry %s after disconnect "
+                "SettingsService refusing to retry %s after %s "
                 "(Win32 err %s); a fresh controller-presence binding is required.",
                 context,
+                "timeout" if err == ERROR_WRITE_TIMEOUT else "disconnect",
                 err,
             )
             return _WritePayloadResult(
@@ -2418,20 +2707,77 @@ class SettingsService:
         return result
 
     def set_polling_rate(self, rate: PollingRate) -> SetPollingRateResult:
-        """Write the confirmed polling-rate feature report."""
+        """Write the USB polling rate and leave the two bytes stored after it alone.
 
-        return self._execute_write(
-            build_polling_rate_payload(rate),
+        One message sets all three, so the other two are sent back as this
+        connection last read them, reading them first if it hasn't yet. If they
+        can't be read, nothing is sent: guessing would silently change them.
+        """
+
+        build_polling_rate_payload(rate)  # Refuse a bad rate before any I/O.
+        start_ts = self._clock()
+        handle_result = self._ensure_handle()
+        outcome, error_code = handle_result.outcome, handle_result.error_code
+        admission, suffix = handle_result.admission, None
+        if admission is not None:
+            outcome = WriteOutcome.WRITE_FAILED
+            suffix, error_code = self._polling_rate_suffix_for(admission)
+        if suffix is None:
+            logger.warning("polling_rate:%s not sent: %s", rate.name, outcome.value)
+            return SetPollingRateResult(
+                outcome=outcome,
+                rate=rate,
+                error_code=error_code,
+                bytes_written=None,
+                payload_hex=None,
+                elapsed_ms=round((self._clock() - start_ts) * 1000),
+            )
+        # The same admission the bytes were checked against: if the controller is
+        # swapped from here on, the write is refused instead of reaching the new one.
+        result, _admission = self._execute_write_admitted(
+            build_polling_rate_payload(rate, suffix),
             context=f"polling_rate:{rate.name}",
             make_result=partial(SetPollingRateResult, rate=rate),
+            required_admission=admission,
         )
+        return replace(result, elapsed_ms=round((self._clock() - start_ts) * 1000))
+
+    def _polling_rate_suffix_for(
+        self, admission: _HandleAdmission
+    ) -> tuple[Optional[bytes], Optional[int]]:
+        """The bytes stored after the USB rate on this very connection, or an error code."""
+
+        for may_read in (True, False):
+            with self._handle_lock:
+                if not self._admission_is_current_locked(admission):
+                    return None, (
+                        ERROR_WRITE_TIMEOUT
+                        if self._write_timed_out_locked()
+                        else ERROR_DEVICE_NOT_CONNECTED
+                    )
+                if self._polling_rate_suffix is not None:
+                    return self._polling_rate_suffix, None
+            if may_read:
+                try:
+                    self.get_polling_rate()
+                except OSError as exc:  # Includes TimeoutError: no reply in time.
+                    logger.warning("could not read the polling rate first: %s", exc)
+        return None, None
 
     def get_polling_rate(self) -> Optional[PollingRate]:
         """Read the controller's current polling-rate selector."""
 
         try:
             query = build_read_query_payload(CATEGORY_POLLING_RATE, POLLING_RATE_SUBCOMMAND)
-            response = self._read_response(query, expected_cat=CATEGORY_POLLING_RATE)
+            with self._handle_lock:
+                session = self._session_generation
+            response = self._read_response(
+                query, expected_cat=CATEGORY_POLLING_RATE, min_length=10
+            )
+            with self._handle_lock:
+                # A reply from an ended connection must not reach the next one.
+                if session == self._session_generation:
+                    self._polling_rate_suffix = bytes(response[8:10])
             rate_byte = response[7]
             try:
                 return PollingRate(rate_byte)
@@ -2450,6 +2796,143 @@ class SettingsService:
             context=f"step_size:{value}",
             make_result=partial(SetStepSizeResult, value=value),
         )
+
+    def _write_and_verify(
+        self,
+        payload: bytes,
+        *,
+        context: str,
+        make_result: Callable[..., _R],
+        read_back: Callable[[], object],
+        expected: object,
+        log_target: str,
+        exhausted_label: str,
+        read_method_name: str,
+        attempts: int,
+        settle_s: float,
+    ) -> _R:
+        """Shared write -> settle -> read-back -> retry loop for verified setters.
+
+        Preserves controller-session admission continuity across every attempt,
+        treats read-back errors/``None`` as inconclusive (degrading to
+        ``verify_inconclusive=True`` rather than a false ``VERIFY_FAILED``), and
+        stamps ``WriteOutcome.VERIFY_FAILED`` only on a confirmed read-back
+        mismatch once ``attempts`` are exhausted.
+        """
+
+        attempts = max(1, int(attempts))
+        last_result: Optional[_R] = None
+        operation_admission: Optional[_HandleAdmission] = None
+        saw_confirmed_mismatch = False
+
+        for attempt in range(attempts):
+            if (
+                last_result is not None
+                and (
+                    operation_admission is None
+                    or not self._admission_is_current(operation_admission)
+                )
+            ):
+                logger.warning(
+                    "%s verify stopped before rewrite: controller target "
+                    "continuity was lost; returning the successful write as unverified",
+                    log_target,
+                )
+                return replace(last_result, verify_inconclusive=True)
+            result, write_admission = self._execute_write_admitted(
+                payload,
+                context=context,
+                make_result=make_result,
+                required_admission=operation_admission,
+            )
+            last_result = result
+            # A write-layer failure (DEVICE_NOT_FOUND / OPEN_FAILED /
+            # WRITE_FAILED) is terminal for this attempt's purpose: there is no
+            # committed-vs-rejected ambiguity to resolve, so surface it as-is.
+            if result.outcome not in (WriteOutcome.OK, WriteOutcome.OK_WITH_RETRY):
+                return result
+            if operation_admission is None:
+                operation_admission = write_admission
+            if (
+                operation_admission is None
+                or not self._admission_is_current(operation_admission)
+            ):
+                return replace(result, verify_inconclusive=True)
+
+            # Settle so the firmware leaves its post-write quiet window before we
+            # read back; rides the injected sleep seam (no real sleep in tests).
+            self._sleep(settle_s)
+            if not self._admission_is_current(operation_admission):
+                return replace(result, verify_inconclusive=True)
+
+            try:
+                readback = read_back()
+            except (SettingsServiceError, OSError) as exc:
+                logger.warning(
+                    "%s verify read-back failed (attempt %d/%d): %s; "
+                    "write succeeded -- will degrade to unverified if unresolved",
+                    log_target,
+                    attempt + 1,
+                    attempts,
+                    exc,
+                )
+                if not self._admission_is_current(operation_admission):
+                    return replace(result, verify_inconclusive=True)
+                continue
+
+            if not self._admission_is_current(operation_admission):
+                return replace(result, verify_inconclusive=True)
+            if readback == expected:
+                # Committed. Preserve the real write outcome (OK / OK_WITH_RETRY).
+                return result
+            if readback is None:
+                # No usable read-back (a graceful read failure that collapsed to
+                # ``None``, or an out-of-range/unknown byte). Inconclusive -- NOT
+                # a confirmed wrong value -- so degrade rather than paint a false
+                # VERIFY_FAILED.
+                logger.warning(
+                    "%s verify read-back inconclusive (attempt %d/%d): "
+                    "%s returned None; write succeeded",
+                    log_target,
+                    attempt + 1,
+                    attempts,
+                    read_method_name,
+                )
+                if not self._admission_is_current(operation_admission):
+                    return replace(result, verify_inconclusive=True)
+                continue
+
+            # CONFIRMED mismatch: the read SUCCEEDED and returned a different
+            # value -- the silent-reject signature. Retry, and if it persists,
+            # surface VERIFY_FAILED.
+            saw_confirmed_mismatch = True
+            logger.warning(
+                "%s verify mismatch (attempt %d/%d): wrote %r, device read %r",
+                log_target,
+                attempt + 1,
+                attempts,
+                expected,
+                readback,
+            )
+
+        # Budget exhausted. ``last_result`` is always set (attempts >= 1) and its
+        # outcome was a write success on the final pass.
+        if saw_confirmed_mismatch:
+            logger.error(
+                "%s never committed after %d verified write attempts",
+                exhausted_label,
+                attempts,
+            )
+            return replace(last_result, outcome=WriteOutcome.VERIFY_FAILED)
+
+        logger.warning(
+            "%s written but could not be read back to verify after %d "
+            "attempt(s); returning the unverified write result (%s)",
+            exhausted_label,
+            attempts,
+            getattr(last_result.outcome, "name", last_result.outcome),
+        )
+        return replace(last_result, verify_inconclusive=True)
 
     def set_step_size_verified(
         self,
@@ -2489,131 +2972,19 @@ class SettingsService:
         nothing to verify, and it carries its own actionable outcome.
         """
 
-        attempts = max(1, int(attempts))
-        last_result: Optional[SetStepSizeResult] = None
-        operation_admission: Optional[_HandleAdmission] = None
-        saw_confirmed_mismatch = False
-        for attempt in range(attempts):
-            if (
-                last_result is not None
-                and (
-                    operation_admission is None
-                    or not self._admission_is_current(operation_admission)
-                )
-            ):
-                logger.warning(
-                    "step_size verify stopped before rewrite: controller target "
-                    "continuity was lost; returning the successful write as unverified"
-                )
-                return replace(last_result, verify_inconclusive=True)
-            result, write_admission = self._execute_write_admitted(
-                build_step_size_payload(value),
-                context=f"step_size:{value}",
-                make_result=partial(SetStepSizeResult, value=value),
-                required_admission=operation_admission,
-            )
-            last_result = result
-            # A write-layer failure (DEVICE_NOT_FOUND / OPEN_FAILED /
-            # WRITE_FAILED) is terminal for this attempt's purpose: there is no
-            # committed-vs-rejected ambiguity to resolve, so surface it as-is.
-            if result.outcome not in (WriteOutcome.OK, WriteOutcome.OK_WITH_RETRY):
-                return result
-            if operation_admission is None:
-                operation_admission = write_admission
-            if (
-                operation_admission is None
-                or not self._admission_is_current(operation_admission)
-            ):
-                return replace(result, verify_inconclusive=True)
-
-            # Settle so the firmware leaves its post-write quiet window before we
-            # read back; rides the injected sleep seam (no real sleep in tests).
-            self._sleep(settle_s)
-            if not self._admission_is_current(operation_admission):
-                return replace(result, verify_inconclusive=True)
-
-            # The read-back can RAISE on real hardware -- a HID read timeout
-            # (``TimeoutError``, raised by the bounded reader at the ReadFile
-            # seam) or a raw ``ReadFile`` ``OSError`` -- and that exception used
-            # to escape this setter and crash the app from the live slider path.
-            # ``get_step_size`` already swallows ``SettingsServiceError`` into
-            # ``None`` internally; catch the remaining escapes here. A read-back
-            # that could not be read is NOT a committed-wrong-value mismatch: the
-            # write itself succeeded, we just could not confirm it. Treat it as
-            # "couldn't verify" and retry within budget. (``TimeoutError``
-            # subclasses ``OSError``, so the ``OSError`` arm covers it.)
-            try:
-                readback = self.get_step_size()
-            except (SettingsServiceError, OSError) as exc:
-                logger.warning(
-                    "step_size verify read-back failed (attempt %d/%d): %s; "
-                    "write succeeded -- will degrade to unverified if unresolved",
-                    attempt + 1,
-                    attempts,
-                    exc,
-                )
-                if not self._admission_is_current(operation_admission):
-                    return replace(result, verify_inconclusive=True)
-                continue
-
-            if not self._admission_is_current(operation_admission):
-                return replace(result, verify_inconclusive=True)
-            if readback == value:
-                # Committed. Preserve the real write outcome (OK / OK_WITH_RETRY).
-                return result
-            if readback is None:
-                # The read produced no usable value (a graceful read failure that
-                # collapsed to ``None``, or an out-of-range byte). Inconclusive --
-                # NOT a confirmed wrong value -- so treat it like a read-back
-                # failure and degrade rather than paint a false VERIFY_FAILED.
-                logger.warning(
-                    "step_size verify read-back inconclusive (attempt %d/%d): "
-                    "get_step_size returned None; write succeeded",
-                    attempt + 1,
-                    attempts,
-                )
-                if not self._admission_is_current(operation_admission):
-                    return replace(result, verify_inconclusive=True)
-                continue
-
-            # CONFIRMED mismatch: the read SUCCEEDED and returned a different,
-            # in-range value -- the silent-reject signature (device painted the
-            # floor). Real evidence the write did not commit; retry, and if it
-            # persists, surface VERIFY_FAILED.
-            saw_confirmed_mismatch = True
-            logger.warning(
-                "step_size verify mismatch (attempt %d/%d): wrote %d, device read %r",
-                attempt + 1,
-                attempts,
-                value,
-                readback,
-            )
-
-        # Budget exhausted. ``last_result`` is always set (attempts >= 1) and its
-        # outcome was a write success on the final pass.
-        if saw_confirmed_mismatch:
-            # The device read back a different value at least once: a real
-            # silent-reject. Re-stamp VERIFY_FAILED so the UI shows "not
-            # committed" instead of a false success.
-            logger.error(
-                "step_size %d never committed after %d verified write attempts",
-                value,
-                attempts,
-            )
-            return replace(last_result, outcome=WriteOutcome.VERIFY_FAILED)
-
-        # Only read-back failures (raises / None) -- never a confirmed wrong
-        # value. The write layer reported success on every attempt; we simply
-        # could not read it back. Degrade to that unverified write result so a
-        # verified write is never worse than a plain one.
-        logger.warning(
-            "step_size %d written but could not be read back to verify after %d "
-            "attempt(s); returning the unverified write result (%s)",
-            value,
-            attempts,
-            getattr(last_result.outcome, "name", last_result.outcome),
+        payload = build_step_size_payload(value)
+        return self._write_and_verify(
+            payload,
+            context=f"step_size:{value}",
+            make_result=partial(SetStepSizeResult, value=value),
+            read_back=self.get_step_size,
+            expected=value,
+            log_target="step_size",
+            exhausted_label=f"step_size {value}",
+            read_method_name="get_step_size",
+            attempts=attempts,
+            settle_s=settle_s,
         )
-        return replace(last_result, verify_inconclusive=True)
 
     def get_step_size(self) -> Optional[int]:
         """Read the controller's current joystick step-size byte (1-255)."""
@@ -2815,11 +3186,12 @@ class SettingsService:
 
             written = 0
             retried_any = False
-            for payload in payloads:
+            for index, payload in enumerate(payloads):
                 write_result = self._write_payload_with_retry(
                     handle_result.admission,
                     payload,
                     context=f"back_paddle:{slot.name}",
+                    same_setting=index > 0,
                 )
                 written += write_result.bytes_written or 0
                 retried_any = retried_any or write_result.retried
@@ -2828,25 +3200,25 @@ class SettingsService:
             return True, written, retried_any, None
 
         admitted_target_path = handle_result.target_path
-        ok, total_written, retried, last_err = _write_pair()
         # Back-paddle categories are write-only (no read-back channel), so a
-        # frame that fails AFTER an earlier frame in the pair committed would
-        # otherwise leave the firmware half-configured (binding written,
-        # terminator missing) with nothing able to detect it. Re-attempt the
-        # FULL pair as a UNIT once before giving up: a transient terminator
-        # rejection (the firmware in-burst quirk) recovers to a fully-written
-        # pair; a permanent failure still returns WRITE_FAILED — never a false
-        # OK. Single-frame (unbound) writes already self-retry per frame, so the
-        # unit re-attempt only applies to the multi-frame bound case.
-        if (
-            not ok
-            and len(payloads) > 1
-            and not _is_disconnect_win32_error(last_err)
-            and self.target_path == admitted_target_path
-        ):
-            retried = True
-            ok, retry_written, _, last_err = _write_pair()
-            total_written += retry_written
+        # frame whose write fails AFTER an earlier frame in the pair was sent
+        # would otherwise leave half a pair (binding sent, terminator missing)
+        # with nothing able to detect it. Re-attempt the FULL pair as a UNIT once
+        # before giving up; a second failure still returns WRITE_FAILED. OK only
+        # means both writes completed, not that the firmware kept them.
+        # Single-frame (unbound) writes already self-retry per frame, so the unit
+        # re-attempt only applies to the multi-frame bound case.
+        with self._setting_send_lock:
+            ok, total_written, retried, last_err = _write_pair()
+            if (
+                not ok
+                and len(payloads) > 1
+                and not _is_disconnect_win32_error(last_err)
+                and self.target_path == admitted_target_path
+            ):
+                retried = True
+                ok, retry_written, _, last_err = _write_pair()
+                total_written += retry_written
 
         if not ok:
             return SetBackPaddleBindingResult(
@@ -3354,135 +3726,22 @@ class SettingsService:
 
         payload = build_lighting_payload(zone, settings)
         validated = _validate_lighting_settings(settings)
-        attempts = max(1, int(attempts))
-        last_result: Optional[SetLightingResult] = None
-        operation_admission: Optional[_HandleAdmission] = None
-        saw_confirmed_mismatch = False
-        for attempt in range(attempts):
-            if (
-                last_result is not None
-                and (
-                    operation_admission is None
-                    or not self._admission_is_current(operation_admission)
-                )
-            ):
-                logger.warning(
-                    "lighting %s verify stopped before rewrite: controller target "
-                    "continuity was lost; returning the successful write as unverified",
-                    zone.name,
-                )
-                return replace(last_result, verify_inconclusive=True)
-            result, write_admission = self._execute_write_admitted(
-                payload,
-                context=f"lighting:{zone.name}",
-                make_result=partial(
-                    SetLightingResult,
-                    zone=zone.name.lower(),
-                    settings=validated,
-                ),
-                required_admission=operation_admission,
-            )
-            last_result = result
-            # A write-layer failure (DEVICE_NOT_FOUND / OPEN_FAILED /
-            # WRITE_FAILED) is terminal for this attempt's purpose: there is no
-            # committed-vs-rejected ambiguity to resolve, so surface it as-is.
-            if result.outcome not in (WriteOutcome.OK, WriteOutcome.OK_WITH_RETRY):
-                return result
-            if operation_admission is None:
-                operation_admission = write_admission
-            if (
-                operation_admission is None
-                or not self._admission_is_current(operation_admission)
-            ):
-                return replace(result, verify_inconclusive=True)
-
-            # Settle so the firmware leaves its post-write quiet window before we
-            # read back; rides the injected sleep seam (no real sleep in tests).
-            self._sleep(settle_s)
-            if not self._admission_is_current(operation_admission):
-                return replace(result, verify_inconclusive=True)
-
-            # ``get_zone_lighting`` already swallows ``SettingsServiceError`` into
-            # ``None`` internally, but a HID read timeout (``TimeoutError``, a
-            # subclass of ``OSError``) or a raw ``ReadFile`` ``OSError`` from the
-            # bounded reader can still escape it. Catch them here so a read that
-            # could not be read is treated as "couldn't verify" (retry within
-            # budget), never as a committed-wrong-value mismatch.
-            try:
-                readback = self.get_zone_lighting(zone)
-            except (SettingsServiceError, OSError) as exc:
-                logger.warning(
-                    "lighting %s verify read-back failed (attempt %d/%d): %s; "
-                    "write succeeded -- will degrade to unverified if unresolved",
-                    zone.name,
-                    attempt + 1,
-                    attempts,
-                    exc,
-                )
-                if not self._admission_is_current(operation_admission):
-                    return replace(result, verify_inconclusive=True)
-                continue
-
-            if not self._admission_is_current(operation_admission):
-                return replace(result, verify_inconclusive=True)
-            if readback == settings:
-                # Committed. Preserve the real write outcome (OK / OK_WITH_RETRY).
-                return result
-            if readback is None:
-                # No usable read-back (a graceful read failure that collapsed to
-                # ``None``, or an unknown mode byte). Inconclusive -- NOT a
-                # confirmed wrong value -- so degrade rather than paint a false
-                # VERIFY_FAILED.
-                logger.warning(
-                    "lighting %s verify read-back inconclusive (attempt %d/%d): "
-                    "get_zone_lighting returned None; write succeeded",
-                    zone.name,
-                    attempt + 1,
-                    attempts,
-                )
-                if not self._admission_is_current(operation_admission):
-                    return replace(result, verify_inconclusive=True)
-                continue
-
-            # CONFIRMED mismatch: the read SUCCEEDED and returned a different
-            # LightingSettings -- the silent-reject signature (the zone stayed at
-            # its prior state). Real evidence the write did not commit; retry, and
-            # if it persists, surface VERIFY_FAILED.
-            saw_confirmed_mismatch = True
-            logger.warning(
-                "lighting %s verify mismatch (attempt %d/%d): wrote %r, device read %r",
-                zone.name,
-                attempt + 1,
-                attempts,
-                settings,
-                readback,
-            )
-
-        # Budget exhausted. ``last_result`` is always set (attempts >= 1) and its
-        # outcome was a write success on the final pass.
-        if saw_confirmed_mismatch:
-            # The device read back a different value at least once: a real
-            # silent-reject. Re-stamp VERIFY_FAILED so the apply shows "not
-            # committed" instead of a false success.
-            logger.error(
-                "lighting %s never committed after %d verified write attempts",
-                zone.name,
-                attempts,
-            )
-            return replace(last_result, outcome=WriteOutcome.VERIFY_FAILED)
-
-        # Only read-back failures (raises / None) -- never a confirmed wrong
-        # value. The write layer reported success on every attempt; we simply
-        # could not read it back. Degrade to that unverified write result so a
-        # verified write is never worse than a plain one.
-        logger.warning(
-            "lighting %s written but could not be read back to verify after %d "
-            "attempt(s); returning the unverified write result (%s)",
-            zone.name,
-            attempts,
-            getattr(last_result.outcome, "name", last_result.outcome),
+        return self._write_and_verify(
+            payload,
+            context=f"lighting:{zone.name}",
+            make_result=partial(
+                SetLightingResult,
+                zone=zone.name.lower(),
+                settings=validated,
+            ),
+            read_back=lambda: self.get_zone_lighting(zone),
+            expected=settings,
+            log_target=f"lighting {zone.name}",
+            exhausted_label=f"lighting {zone.name}",
+            read_method_name="get_zone_lighting",
+            attempts=attempts,
+            settle_s=settle_s,
         )
-        return replace(last_result, verify_inconclusive=True)
 
     def get_zone_lighting(self, zone: LightingZone) -> Optional[LightingSettings]:
         """Read one lighting zone from the controller."""
@@ -3530,8 +3789,14 @@ class SettingsService:
         how many getter calls were issued vs planned.
         """
 
+        # Before admission: a refused batch must not inherit the last one's count.
+        self.last_read_skipped_fields = 0
         batch_admission = self.admit_read_batch()
         if batch_admission is None:
+            if self.write_timed_out:
+                raise ControllerNotAcceptingWritesError(
+                    "an earlier HID write timed out; the controller must be re-admitted"
+                )
             return empty_controller_snapshot()
 
         budget_s = self._batch_read_budget_s
@@ -3540,7 +3805,6 @@ class SettingsService:
         skipped = 0
         exhausted = False
         identity_lost = False
-        self.last_read_skipped_fields = 0
 
         def _within_budget() -> bool:
             # One guard per getter call (the 8-point capability probe
@@ -3625,8 +3889,9 @@ class SettingsService:
             or not self.session_admission_is_current(batch_admission)
         ):
             logger.warning(
-                "get_all_settings: controller identity changed during batch; "
-                "discarding all mixed or stale values"
+                "get_all_settings: controller %s during batch; "
+                "discarding all mixed or stale values",
+                "stopped responding" if self.write_timed_out else "identity changed",
             )
             self.last_read_skipped_fields = skipped
             return empty_controller_snapshot()
@@ -3668,23 +3933,32 @@ class SettingsService:
         with self._lifecycle_lock:
             return self._ensure_handle_under_lifecycle()
 
-    def _ensure_handle_under_lifecycle(self) -> _EnsureHandleResult:
+    def _ensure_channel_handle_under_lifecycle(
+        self,
+        *,
+        read_write: bool,
+    ) -> _EnsureHandleResult:
+        """Ensure either the write-only or read/write MI_02 handle under ``_lifecycle_lock``."""
+
+        def _cached_handle_locked() -> Optional[int]:
+            return self._read_write_handle if read_write else self._write_handle
+
         with self._handle_lock:
+            if self._has_orphaned_writer_locked():
+                return self._refused_admission_locked(SetPollingRateOutcome.OPEN_FAILED)
             if self._forced_closed_io_handles:
                 # A force-closed synchronous reader has not left user space yet.
                 # Refuse before enumeration/CreateFile so no replacement OS
                 # object can reuse a quarantined raw value under that reader.
-                return _EnsureHandleResult(
-                    outcome=SetPollingRateOutcome.OPEN_FAILED
-                )
+                return _EnsureHandleResult(outcome=SetPollingRateOutcome.OPEN_FAILED)
             if not self._bound_session_matches_locked():
                 return _EnsureHandleResult(outcome=SetPollingRateOutcome.DEVICE_NOT_FOUND)
             if self._identity_change_latched:
                 # A transaction already lost continuity with its admitted
-                # controller. Rebinding would let the rest of the burst land
-                # on a replacement, so fail closed until stop().
-                return _EnsureHandleResult(
-                    outcome=SetPollingRateOutcome.DEVICE_NOT_FOUND
+                # controller. Rebinding would let writes or verification reads
+                # land on a replacement unit, so fail closed until stop().
+                return self._refused_admission_locked(
+                    SetPollingRateOutcome.DEVICE_NOT_FOUND
                 )
             generation = self._read_write_generation
             session_generation = self._session_generation
@@ -3694,13 +3968,15 @@ class SettingsService:
         if enumerated_paths is None:
             return _EnsureHandleResult(outcome=SetPollingRateOutcome.DEVICE_NOT_FOUND)
         with self._handle_lock:
-            if self._write_handle is not None:
+            existing = _cached_handle_locked()
+            if existing is not None:
                 return _EnsureHandleResult(
                     outcome=SetPollingRateOutcome.OK,
-                    handle=self._write_handle,
+                    handle=existing,
                     target_path=self._target_path,
-                    admission=self._current_admission_locked(read_write=False),
+                    admission=self._current_admission_locked(read_write=read_write),
                 )
+
         # Keep the exact admitted collection even when enumeration order changes.
         target_path = cached_target_path or _choose_mi02_path(enumerated_paths)
         if target_path is None:
@@ -3710,13 +3986,13 @@ class SettingsService:
                 else SetPollingRateOutcome.DEVICE_NOT_FOUND
             )
             with self._handle_lock:
-                if self._write_handle is not None:
-                    admission = self._current_admission_locked(read_write=False)
+                existing = _cached_handle_locked()
+                if existing is not None:
                     return _EnsureHandleResult(
                         outcome=SetPollingRateOutcome.OK,
-                        handle=self._write_handle,
+                        handle=existing,
                         target_path=self._target_path,
-                        admission=admission,
+                        admission=self._current_admission_locked(read_write=read_write),
                     )
                 if (
                     self._read_write_generation == generation
@@ -3726,8 +4002,9 @@ class SettingsService:
                     self._last_open_error = None
             return _EnsureHandleResult(outcome=no_target_outcome)
 
-        handle, err = self._open_write_handle(target_path)
-        if cached_target_path is not None and handle is None:
+        open_fn = self._open_read_write_handle if read_write else self._open_write_handle
+        handle, err = open_fn(target_path)
+        if not read_write and cached_target_path is not None and handle is None:
             self._latch_identity_change(
                 None,
                 expected_generation=session_generation,
@@ -3739,20 +4016,21 @@ class SettingsService:
                 target_path=target_path,
                 error_code=err,
             )
+
         close_candidate: int | None = None
         with self._handle_lock:
+            existing = _cached_handle_locked()
             if self._session_generation != session_generation or not self._bound_session_matches_locked():
                 close_candidate = handle
                 result = _EnsureHandleResult(outcome=SetPollingRateOutcome.OPEN_FAILED)
-            elif self._write_handle is not None:
-                if handle is not None and handle != self._write_handle:
+            elif existing is not None:
+                if handle is not None and handle != existing:
                     close_candidate = handle
-                admission = self._current_admission_locked(read_write=False)
                 result = _EnsureHandleResult(
                     outcome=SetPollingRateOutcome.OK,
-                    handle=self._write_handle,
+                    handle=existing,
                     target_path=self._target_path,
-                    admission=admission,
+                    admission=self._current_admission_locked(read_write=read_write),
                 )
             elif handle is not None and (
                 self._active_io_leases.get(handle, 0) > 0
@@ -3789,18 +4067,24 @@ class SettingsService:
                         error_code=err,
                     )
                 else:
-                    self._write_handle = handle
+                    if read_write:
+                        self._read_write_handle = handle
+                        self._read_write_generation += 1
+                    else:
+                        self._write_handle = handle
                     self._last_open_error = None
-                    admission = self._current_admission_locked(read_write=False)
                     result = _EnsureHandleResult(
                         outcome=SetPollingRateOutcome.OK,
                         handle=handle,
                         target_path=self._target_path,
-                        admission=admission,
+                        admission=self._current_admission_locked(read_write=read_write),
                     )
         if close_candidate is not None:
             self._close_handles([close_candidate], self._close_handle)
         return result
+
+    def _ensure_handle_under_lifecycle(self) -> _EnsureHandleResult:
+        return self._ensure_channel_handle_under_lifecycle(read_write=False)
 
     def _ensure_read_write_admission(self) -> Optional[_HandleAdmission]:
         with self._lifecycle_lock:
@@ -3809,81 +4093,8 @@ class SettingsService:
     def _ensure_read_write_admission_under_lifecycle(
         self,
     ) -> Optional[_HandleAdmission]:
-        with self._handle_lock:
-            if self._forced_closed_io_handles:
-                return None
-            if self._identity_change_latched:
-                # This handle is GENERIC_READ|GENERIC_WRITE. Reopening it on a
-                # replacement could both write a query there and falsely
-                # verify the prior controller's write against another unit.
-                return None
-            if not self._bound_session_matches_locked():
-                return None
-            generation = self._read_write_generation
-            session_generation = self._session_generation
-            cached_target_path = self._target_path
-
-        enumerated_paths = self._enumerate_current_target(cached_target_path, session_generation)
-        if enumerated_paths is None:
-            return None
-        with self._handle_lock:
-            if self._read_write_handle is not None:
-                return self._current_admission_locked(read_write=True)
-        target_path = cached_target_path or _choose_mi02_path(enumerated_paths)
-        if target_path is None:
-            with self._handle_lock:
-                if self._read_write_handle is not None:
-                    return self._current_admission_locked(read_write=True)
-                if (
-                    self._read_write_generation == generation
-                    and _mi02_paths_match(self._target_path, cached_target_path)
-                ):
-                    self._target_path = None
-                    self._last_open_error = None
-            return None
-
-        handle, err = self._open_read_write_handle(target_path)
-        close_candidate: int | None = None
-        with self._handle_lock:
-            if self._session_generation != session_generation or not self._bound_session_matches_locked():
-                close_candidate = handle
-                result = None
-            elif self._read_write_handle is not None:
-                if handle is not None and handle != self._read_write_handle:
-                    close_candidate = handle
-                result = self._current_admission_locked(read_write=True)
-            elif handle is not None and (
-                self._active_io_leases.get(handle, 0) > 0
-                or handle in self._retired_io_handles
-            ):
-                if handle in self._forced_closed_io_handles:
-                    close_candidate = handle
-                result = None
-            elif (
-                self._read_write_generation != generation
-                or (
-                    self._target_path is not None
-                    and not _mi02_paths_match(self._target_path, target_path)
-                )
-            ):
-                # A lifecycle transition or the write-only direction committed
-                # another target first. Never install split A/B handles.
-                close_candidate = handle
-                result = None
-            else:
-                if self._target_path is None:
-                    self._target_path = target_path
-                if handle is None:
-                    self._last_open_error = err
-                    result = None
-                else:
-                    self._read_write_handle = handle
-                    self._last_open_error = None
-                    self._read_write_generation += 1
-                    result = self._current_admission_locked(read_write=True)
-        if close_candidate is not None:
-            self._close_handles([close_candidate], self._close_handle)
-        return result
+        result = self._ensure_channel_handle_under_lifecycle(read_write=True)
+        return result.admission if result.outcome == SetPollingRateOutcome.OK else None
 
     def _ensure_read_write_handle(self) -> Optional[int]:
         admission = self._ensure_read_write_admission()
@@ -3961,6 +4172,10 @@ class SettingsService:
             query_payload,
             context="read query",
         )
+        if not ok and err == ERROR_WRITE_TIMEOUT:
+            raise ControllerNotAcceptingWritesError(
+                "HID write timed out: the controller is not accepting commands"
+            )
         if not ok:
             raise SettingsServiceError(
                 f"read query WriteFile failed (Win32 err {err})",
@@ -4000,7 +4215,12 @@ class SettingsService:
                 raise
             except SettingsServiceError as exc:
                 error_code = _win32_error_from_exception(exc)
-                if _is_disconnect_win32_error(error_code):
+                # 1460 from ReadFile is an ordinary missed reply; only a timed-out
+                # write ends the session.
+                if (
+                    error_code != ERROR_WRITE_TIMEOUT
+                    and _is_disconnect_win32_error(error_code)
+                ):
                     latched = self._latch_identity_change(
                         None,
                         expected_generation=admission.generation,

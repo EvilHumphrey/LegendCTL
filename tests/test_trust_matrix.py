@@ -74,6 +74,22 @@ def _connected_fresh(**overrides) -> TrustMatrixSignals:
     return TrustMatrixSignals(**base)
 
 
+class EditedSettingsRowTests(unittest.TestCase):
+    def test_an_edit_since_the_read_is_not_verified(self) -> None:
+        def row(**overrides):
+            rows = build_trust_matrix(
+                _connected_fresh(settings_read_current=True, **overrides)
+            )
+            return next(row for row in rows if row.key == "settings")
+
+        self.assertEqual(row().provenance, VERIFIED)
+        edited = row(settings_edited_since_read=True, settings_skipped_fields=3)
+        self.assertEqual(edited.qualifier, row(settings_skipped_fields=3).qualifier)
+        self.assertIsNotNone(edited.qualifier)
+        self.assertEqual(edited.provenance, INFERRED)
+        self.assertEqual(edited.why, i18n.t("apply.result.write_unverified"))
+
+
 class TrustMatrixDerivationTests(unittest.TestCase):
     def setUp(self) -> None:
         i18n._loaded.clear()

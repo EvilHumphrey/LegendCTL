@@ -22,15 +22,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import re
-import tempfile
 from dataclasses import replace
 from pathlib import Path
 from typing import Iterable, Optional
 
 from zd_app.services.path_scrub import scrub_paths
 from zd_app.storage._import_guards import MAX_IMPORT_BYTES, read_guarded_json
+from zd_app.storage.atomic_write import atomic_write_bytes
 from zd_app.storage.restore_point_models import (
     KIND,
     RestorePoint,
@@ -54,7 +53,6 @@ DEFAULT_MAX_DISK_MB = 25
 FILENAME_PATTERN = re.compile(
     r"^(?P<ts>\d{8}-\d{6})_(?P<trigger>[a-z0-9_]+)_(?P<suffix>[0-9a-f]{6})\.json$"
 )
-TEMP_SUFFIX = ".tmp"
 _TRIGGER_SANITIZE_RE = re.compile(r"[^a-z0-9_]+")
 
 
@@ -108,15 +106,12 @@ class RestorePointStore:
     def save(self, rp: RestorePoint) -> Path:
         """Persist a restore point with an atomic temp-file-then-replace.
 
-        Per the "Atomic write and corruption behavior" rule — write to
-        ``<filename>.tmp``, flush+close, then ``Path.replace()`` so a crash
-        mid-write leaves either the previous file or a ``.tmp`` straggler
+        A crash mid-write leaves the previous file or a ``.tmp`` straggler
         (filtered out by :meth:`list`), never a half-written final file.
         """
 
         filename = filename_for(rp)
         final_path = self._contained(filename)
-        temp_path = final_path.with_suffix(final_path.suffix + TEMP_SUFFIX)
         payload = json.dumps(restore_point_to_dict(rp), indent=2).encode("utf-8")
         # A saved checkpoint must fit the same ceiling enforced by load/list.
         # Check the exact bytes before opening even a temporary output file.
@@ -125,20 +120,14 @@ class RestorePointStore:
                 f"restore point is too large (limit {MAX_IMPORT_BYTES} bytes)"
             )
 
-        # Open/write/flush/fsync the temp before the replace so the final
-        # path swap exposes only fully-written bytes.
-        # Binary output prevents Windows newline expansion after the size check.
-        with open(temp_path, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            try:
-                os.fsync(handle.fileno())
-            except OSError:
-                # Best-effort: fsync can be unavailable on some filesystems
-                # (e.g. Windows network shares). Replace below still happens.
-                logger.debug("fsync unavailable for %s", temp_path, exc_info=True)
-        temp_path.replace(final_path)
-        return final_path
+        # Best-effort fsync: it can be unavailable (e.g. Windows network shares).
+        return atomic_write_bytes(
+            final_path,
+            payload,
+            on_fsync_error=lambda temp_path: logger.debug(
+                "fsync unavailable for %s", temp_path, exc_info=True
+            ),
+        )
 
     def _attempt_path(self, rp_id: str) -> Path:
         if not isinstance(rp_id, str) or not re.fullmatch(
@@ -166,20 +155,7 @@ class RestorePointStore:
             "source_sha256": self._source_fingerprint(source),
             "attempt": _restore_attempt_to_dict(record),
         }, allow_nan=False)
-        temp_path = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.base_dir,
-                prefix=rp_id + ".attempt-", suffix=TEMP_SUFFIX, delete=False,
-            ) as handle:
-                temp_path = Path(handle.name)
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            temp_path.replace(final_path)
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
+        atomic_write_bytes(final_path, payload.encode("utf-8"))
 
     @staticmethod
     def _source_fingerprint(rp: RestorePoint) -> str:

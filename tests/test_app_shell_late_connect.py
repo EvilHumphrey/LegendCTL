@@ -66,7 +66,6 @@ def _make_shell(*, settings_service=None, restore_point_service=None) -> AppShel
         profile_service=profile_service,
         diagnostics_service=diagnostics_service,
         settings_store=settings_store,
-        preflight_service=MagicMock(),
         settings_service=settings_service,
         wrapper_profile_store=wrapper_store,
         restore_point_service=restore_point_service,

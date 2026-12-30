@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,6 +42,7 @@ from zd_app.services.wear_ledger.models import (
     MODULE_TREND_FLAGGED,
 )
 from zd_app.storage._import_guards import read_guarded_json
+from zd_app.storage.atomic_write import atomic_write_bytes
 from zd_app.storage.module_passport_models import (
     SCHEMA_VERSION,
     SIDES,
@@ -58,7 +58,6 @@ logger = logging.getLogger(__name__)
 
 
 ARCHIVE_DIRNAME = "archive"
-TEMP_SUFFIX = ".tmp"
 PASSPORT_SUFFIX = ".json"
 
 
@@ -121,6 +120,17 @@ def _parse_archived_at(stem: str) -> str:
     return (
         f"{stamp[0:4]}-{stamp[4:6]}-{stamp[6:8]}T"
         f"{stamp[9:11]}:{stamp[11:13]}:{stamp[13:15]}Z"
+    )
+
+
+def _write_record(path: Path, payload: str) -> None:
+    # Best-effort fsync: it can be unavailable (e.g. Windows network shares).
+    atomic_write_bytes(
+        path,
+        payload.encode("utf-8"),
+        on_fsync_error=lambda temp_path: logger.debug(
+            "ModulePassportService: fsync unavailable for %s", temp_path, exc_info=True
+        ),
     )
 
 
@@ -496,7 +506,6 @@ class ModulePassportService:
         """Atomic write of one passport. Returns True on success."""
 
         path = self.path_for(passport.side)
-        temp_path = path.with_suffix(path.suffix + TEMP_SUFFIX)
         try:
             self._base_dir.mkdir(parents=True, exist_ok=True)
             payload = json.dumps(
@@ -505,30 +514,13 @@ class ModulePassportService:
                 ensure_ascii=False,
                 sort_keys=True,
             )
-            with open(temp_path, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                try:
-                    os.fsync(handle.fileno())
-                except OSError:
-                    logger.debug(
-                        "ModulePassportService: fsync unavailable for %s",
-                        temp_path,
-                        exc_info=True,
-                    )
-            os.replace(temp_path, path)
+            _write_record(path, payload)
             return True
         except (OSError, ValueError, TypeError):
             logger.exception(
                 "ModulePassportService: failed to persist passport (side=%s)",
                 passport.side,
             )
-            # Clean up partial temp file when possible.
-            try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except OSError:
-                pass
             return False
 
     def _archive_existing(self, passport: ModulePassport) -> Optional[Path]:
@@ -568,7 +560,6 @@ class ModulePassportService:
                 str(target),
             )
             return None
-        temp_path = target.with_suffix(target.suffix + TEMP_SUFFIX)
         try:
             payload = json.dumps(
                 passport.to_dict(),
@@ -576,21 +567,9 @@ class ModulePassportService:
                 ensure_ascii=False,
                 sort_keys=True,
             )
-            # Write, flush, and fsync a same-directory temp file before the
-            # atomic replacement so a failed archive never exposes a partial
+            # Publish atomically so a failed archive never exposes a partial
             # history record or permits the active passport to be overwritten.
-            with open(temp_path, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                try:
-                    os.fsync(handle.fileno())
-                except OSError:
-                    logger.debug(
-                        "ModulePassportService: fsync unavailable for %s",
-                        temp_path,
-                        exc_info=True,
-                    )
-            os.replace(temp_path, target)
+            _write_record(target, payload)
             return target
         except (OSError, ValueError, TypeError):
             logger.exception(
@@ -598,11 +577,6 @@ class ModulePassportService:
                 passport.side,
                 str(target),
             )
-            try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except OSError:
-                pass
             return None
 
     def _emit_event(

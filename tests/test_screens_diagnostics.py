@@ -19,9 +19,6 @@ from zd_app.ui import typography
 from zd_app.ui.screens import diagnostics
 
 
-# Tag rendered only inside the Developer tab (the Raw-HID card); used to verify
-# the developer_panels_visible gate. The Developer tab only mounts when the
-# toggle is on.
 _DEV_ONLY_TAGS = (
     "diag_raw_hid_log",
 )
@@ -407,8 +404,7 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
 
     def _shell(self, **settings_kw):
         settings = AppSettings(**settings_kw)
-        shell = make_shell(settings_service=MagicMock(), settings=settings)
-        return shell
+        return make_shell(settings_service=MagicMock(), settings=settings)
 
     def test_tab_bar_and_shipping_tabs_mount(self) -> None:
         shell = self._shell(developer_panels_visible=False)
@@ -428,11 +424,7 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
         try:
             _build_in_fresh_context(shell)
             self.assertTrue(dpg.does_item_exist("diag_tab_developer"))
-            # The Developer tab holds the Raw-HID card (the transport/replay
-            # research panels are not part of this build).
-            self.assertTrue(
-                dpg.does_item_exist("diag_raw_hid_log"), "missing dev tag diag_raw_hid_log"
-            )
+            self.assertTrue(dpg.does_item_exist("diag_raw_hid_log"))
             self.assertFalse(dpg.does_item_exist("diag_raw_hid_enabled"))
         finally:
             dpg.destroy_context()
@@ -881,8 +873,6 @@ class DiagnosticsDeveloperCardFitTests(unittest.TestCase):
             "fixed heights (210/160/150/220).",
         )
         fit_cards = [kw for kw in rec.child_windows if kw.get("auto_resize_y") is True]
-        # What-To-Trust (Guidance tab) + Raw-HID (Developer tab) are content-fit
-        # cards with dev ON.
         self.assertGreaterEqual(
             len(fit_cards), 2,
             f"Expected >=2 content-fit cards with dev ON; got {len(fit_cards)}.",
@@ -904,8 +894,6 @@ class DiagnosticsTrustMatrixTests(unittest.TestCase):
     def _shell(self):
         settings = AppSettings(developer_panels_visible=False)
         shell = make_shell(settings_service=MagicMock(), settings=settings)
-        shell.draft_to_slot_write_transport = MagicMock()
-        shell.last_draft_to_slot_write_result = None
         # settings_service is a MagicMock; pin the skipped-fields signal to a
         # real int so the gatherer's isinstance guard reads a clean 0.
         shell.settings_service.last_read_skipped_fields = 0
@@ -1407,8 +1395,6 @@ class DiagnosticsRailSafeWrapTests(unittest.TestCase):
     def test_all_text_wraps_fit_the_rail_work_column(self) -> None:
         settings = AppSettings(developer_panels_visible=True)
         shell = make_shell(settings_service=MagicMock(), settings=settings)
-        shell.draft_to_slot_write_transport = MagicMock()
-        shell.last_draft_to_slot_write_result = None
         shell.settings_service.last_read_skipped_fields = 0
         # Mount the conditional stale banner too.
         shell.device_service.state.data_freshness = "stale"

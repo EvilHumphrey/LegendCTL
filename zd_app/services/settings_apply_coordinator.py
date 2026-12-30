@@ -18,8 +18,10 @@ from zd_app.services.settings_service import (
     BackPaddleBinding,
     ControllerSnapshot,
     DISCONNECT_WIN32_ERRORS,
+    ERROR_WRITE_TIMEOUT,
     MacroSlot,
     SettingsService,
+    WRITE_QUIET_S,
 )
 from zd_app.services.write_verification import ApplyReadbackVerification
 
@@ -61,6 +63,15 @@ def outcome_label(outcome) -> str:
     return str(getattr(outcome, "value", outcome))
 
 
+_OUTCOME_ERROR_KEYS: dict[str, str] = {
+    "write_failed": "apply.error.write_failed",
+    "verify_failed": "apply.error.verify_failed",
+    "device_not_found": "apply.error.device_not_found",
+    "ambiguous_device": "apply.error.ambiguous_device",
+    "open_failed": "apply.error.open_failed",
+}
+
+
 def result_error_text(result) -> str:
     outcome = getattr(result, "outcome", None)
     if outcome is None:
@@ -68,19 +79,11 @@ def result_error_text(result) -> str:
         # the failure path; name the wiring bug instead of labelling it "ok".
         return "write returned no outcome"
     label = outcome_label(outcome)
-    if label == "write_failed":
-        message = t("apply.error.write_failed")
-    elif label == "verify_failed":
-        message = t("apply.error.verify_failed")
-    elif label == "device_not_found":
-        message = t("apply.error.device_not_found")
-    elif label == "ambiguous_device":
-        message = t("apply.error.ambiguous_device")
-    elif label == "open_failed":
-        message = t("apply.error.open_failed")
-    else:
-        message = label
+    error_key = _OUTCOME_ERROR_KEYS.get(label)
+    message = t(error_key) if error_key is not None else label
     error_code = getattr(result, "error_code", None)
+    if error_code == ERROR_WRITE_TIMEOUT:
+        return t("apply.read.not_responding")
     if error_code is not None:
         message = t("apply.error.with_code", message=message, code=error_code)
     return message
@@ -118,10 +121,17 @@ class ApplyResult:
     readback_verification: ApplyReadbackVerification | None = None
     no_restore_point: bool = False
 
+    @property
+    def nothing_sent(self) -> bool:
+        """No setter was called. ``total_attempted`` also counts skipped fields."""
+
+        return not self.attempted_labels and len(self.failed) >= self.total_attempted
+
 
 @dataclass
 class _ApplyWriteState:
     abort_remaining: bool = False
+    abort_error_key: str = "apply.error.identity_changed_not_written"
     operation_is_current: Callable[[], bool] | None = None
     run_operation: Callable[[Callable[[], object]], object] | None = None
 
@@ -151,8 +161,8 @@ def snapshot_as_sent(
     return replace(snapshot, **updates) if updates else snapshot
 
 
-def _merge_sensitivity_downgrades(*groups: object) -> tuple[str, ...]:
-    """Union supported downgrade labels in deterministic first-seen order."""
+def _merge_unique_labels(*groups: object) -> tuple[str, ...]:
+    """Union string labels across tuple/list groups in first-seen order."""
 
     merged: list[str] = []
     for group in groups:
@@ -162,19 +172,106 @@ def _merge_sensitivity_downgrades(*groups: object) -> tuple[str, ...]:
             if isinstance(label, str) and label not in merged:
                 merged.append(label)
     return tuple(merged)
+
+
+def _merge_sensitivity_downgrades(*groups: object) -> tuple[str, ...]:
+    """Union supported downgrade labels in deterministic first-seen order."""
+
+    return _merge_unique_labels(*groups)
 
 
 def _merge_unverified_writes(*groups: object) -> tuple[str, ...]:
     """Union unverified-write labels in deterministic first-seen order."""
 
-    merged: list[str] = []
-    for group in groups:
-        if not isinstance(group, (tuple, list)):
-            continue
-        for label in group:
-            if isinstance(label, str) and label not in merged:
-                merged.append(label)
-    return tuple(merged)
+    return _merge_unique_labels(*groups)
+
+
+# Declarative trailer steps preserving hardware-validated write order.
+# Each tuple is (setting_label, snapshot_attr, settings_service_method_name).
+_PRE_SENSITIVITY_TRAILER_STEPS: tuple[tuple[str, str, str], ...] = (
+    ("vibration", "vibration", "set_vibration"),
+    ("deadzones", "deadzones", "set_all_deadzones"),
+    ("axis_inv_left", "axis_inversion_left", "set_left_stick_inversion"),
+    ("axis_inv_right", "axis_inversion_right", "set_right_stick_inversion"),
+)
+
+# Each tuple is (setting_label, attr_8point, setter_8point, attr_3point, setter_3point).
+_SENSITIVITY_TRAILER_STEPS: tuple[tuple[str, str, str, str, str], ...] = (
+    (
+        "sens_left",
+        "sensitivity_left_8point",
+        "set_left_stick_sensitivity_curve_8point",
+        "sensitivity_left",
+        "set_left_stick_sensitivity_curve",
+    ),
+    (
+        "sens_right",
+        "sensitivity_right_8point",
+        "set_right_stick_sensitivity_curve_8point",
+        "sensitivity_right",
+        "set_right_stick_sensitivity_curve",
+    ),
+)
+
+_POST_SENSITIVITY_TRAILER_STEPS: tuple[tuple[str, str, str], ...] = (
+    ("trigger_left", "trigger_left", "set_left_trigger_settings"),
+    ("trigger_right", "trigger_right", "set_right_trigger_settings"),
+)
+
+
+def _bind_operation_admission(
+    settings_service: SettingsService | None,
+) -> tuple[
+    Callable[[], bool] | None,
+    Callable[[Callable[[], object]], object] | None,
+]:
+    """Bind one logical operation to the service's current session admission."""
+
+    if settings_service is None:
+        return None, None
+    service_type = type(settings_service)
+    admit_operation = getattr(service_type, "admit_write_operation", None)
+    admission_is_current = getattr(service_type, "session_admission_is_current", None)
+    if not (callable(admit_operation) and callable(admission_is_current)):
+        return None, None
+    operation_admission = admit_operation(settings_service)
+    operation_is_current: Callable[[], bool] = lambda: (
+        operation_admission is not None
+        and admission_is_current(settings_service, operation_admission)
+    )
+    run_operation: Callable[[Callable[[], object]], object] | None = None
+    operation_runner = getattr(service_type, "run_write_operation", None)
+    if callable(operation_runner) and operation_admission is not None:
+        run_operation = lambda callback: operation_runner(
+            settings_service,
+            operation_admission,
+            callback,
+        )
+    return operation_is_current, run_operation
+
+
+def _session_timed_out(settings_service: object) -> bool:
+    """Whether the session ended on a write timeout rather than a lost device."""
+
+    return getattr(settings_service, "write_timed_out", False) is True
+
+
+def _failure_with_error(
+    failure: ApplyFailure,
+    error: str,
+    *,
+    is_transient: bool,
+) -> ApplyFailure:
+    """Copy retry metadata from an existing failure with an updated error."""
+
+    return ApplyFailure(
+        setting_label=failure.setting_label,
+        error=error,
+        is_transient=is_transient,
+        retry_fn=failure.retry_fn,
+        on_success=failure.on_success,
+        sensitivity_downgrades_on_success=failure.sensitivity_downgrades_on_success,
+    )
 
 
 class SettingsApplyCoordinator:
@@ -189,22 +286,17 @@ class SettingsApplyCoordinator:
         settings_service: SettingsService | None,
         on_apply_started: Callable[[], None] | None = None,
         on_apply_finished: Callable[[ApplyResult], None] | None = None,
-        step_size_trailer_delay_s: float = 0.1,
-        field_trailer_delay_s: float = 0.1,
+        step_size_trailer_delay_s: float = WRITE_QUIET_S,
+        field_trailer_delay_s: float = WRITE_QUIET_S,
     ) -> None:
         self._settings_service = settings_service
         self._on_apply_started = on_apply_started
         self._on_apply_finished = on_apply_finished
-        # Firmware quirk: 8 of 9 testable in-burst-eligible fields (vibration,
-        # deadzones, sensitivities, triggers, button bindings, lighting zones —
-        # and originally step_size) commit only intermittently (14-90%) inside
-        # a multi-field burst. The cascade is broad, not specific to one cat.
-        # The fix is a per-field trailer: each vulnerable write is preceded by
-        # ~100 ms of firmware-quiet time. Hardware-validated at 100% commit per
-        # field. A bulk-batch alternative was rejected after
-        # the same cascade re-triggered inside a back-to-back batch
-        # (sensitivity_right dropped to 14% at trailer position 4). Configurable
-        # so tests can drive trailers with zero delay.
+        # Settings sent back to back are not always kept by the controller, and
+        # this is not specific to one category. Each write is preceded by
+        # WRITE_QUIET_S of quiet time. SettingsService enforces the same gap for
+        # every caller, so the wait is not added twice. Configurable so tests can
+        # drive trailers with zero delay.
         self._step_size_trailer_delay_s = step_size_trailer_delay_s
         self._field_trailer_delay_s = field_trailer_delay_s
 
@@ -245,29 +337,10 @@ class SettingsApplyCoordinator:
         # capability probe below.  A probe can overlap a stop/start; admitting
         # only after it returns would accidentally bless the replacement
         # session and let it inherit the original snapshot.
-        admit_operation = getattr(type(settings_service), "admit_write_operation", None)
-        admission_is_current = getattr(
-            type(settings_service),
-            "session_admission_is_current",
-            None,
-        )
-        if callable(admit_operation) and callable(admission_is_current):
-            operation_admission = admit_operation(settings_service)
-            write_state.operation_is_current = lambda: (
-                operation_admission is not None
-                and admission_is_current(settings_service, operation_admission)
-            )
-            run_operation = getattr(
-                type(settings_service),
-                "run_write_operation",
-                None,
-            )
-            if callable(run_operation) and operation_admission is not None:
-                write_state.run_operation = lambda callback: run_operation(
-                    settings_service,
-                    operation_admission,
-                    callback,
-                )
+        (
+            write_state.operation_is_current,
+            write_state.run_operation,
+        ) = _bind_operation_admission(settings_service)
 
         # Probe the 8-point capability ONCE, up front, before any write in this
         # apply can disconnect + latch the controller binding (which nulls the
@@ -317,13 +390,11 @@ class SettingsApplyCoordinator:
                 ),
             )
 
-        # --- Main burst (back-to-back, no inter-write settle) ---
-        # Only polling_rate and back_paddle_bindings remain in the burst.
-        # polling_rate is empirically clean in-burst (100% commit rate — first
-        # write into a quiet firmware). back_paddle_bindings is write-only (no
-        # read-back channel; field characterization never pinned it down) so we
-        # can't observe whether it shares the burst-rejection quirk; left in
-        # its current position to minimize unverifiable changes.
+        # --- First write, then the paddles ---
+        # Only polling_rate remains in the burst: it is the first write into a
+        # quiet firmware. back_paddle_bindings keeps its position right after it,
+        # but each paddle now waits like every other field. Paddles are
+        # write-only, so we can't observe whether the controller kept one.
         if snapshot.polling_rate is not None:
             write(
                 "polling",
@@ -331,7 +402,7 @@ class SettingsApplyCoordinator:
             )
         for slot, binding in (snapshot.back_paddle_bindings or {}).items():
             slot_label = slot.name if hasattr(slot, "name") else str(slot)
-            write(
+            trailer_write(
                 f"back_paddle_{slot_label}",
                 lambda slot=slot, binding=binding: settings_service.set_back_paddle_binding(
                     slot,
@@ -345,43 +416,22 @@ class SettingsApplyCoordinator:
             )
 
         # --- Vulnerable-field trailers (each preceded by field_delay sleep) ---
-        # Hardware-validated safe pattern: one isolated write per ~100 ms
-        # firmware-quiet window. A bulk-batch alternative was rejected — the
-        # back-to-back cascade dropped sensitivity_right to 14% commit. Order
+        # Safe pattern: one isolated write per firmware-quiet window
+        # (WRITE_QUIET_S). Order
         # within the trailer is stable for predictable diagnostics; no field
         # is written in both the main burst and the trailer.
         #
-        # axis_inversion is included here as of the axis_inversion
-        # investigation: the prior "axis_inv is 0% always"
-        # framing was a get_axis_inversion read-offset bug, not a write
-        # failure. Post-fix re-validation showed axis_inv writes share the
-        # same in-burst-cascade band (20-27% commit) as the other vulnerable
-        # fields, so axis_inv joins the trailer at its original burst-order
-        # position (after deadzones, before sensitivities).
-        if snapshot.vibration is not None:
-            trailer_write(
-                "vibration",
-                lambda: settings_service.set_vibration(snapshot.vibration),
-            )
-        if snapshot.deadzones is not None:
-            trailer_write(
-                "deadzones",
-                lambda: settings_service.set_all_deadzones(snapshot.deadzones),
-            )
-        if snapshot.axis_inversion_left is not None:
-            trailer_write(
-                "axis_inv_left",
-                lambda: settings_service.set_left_stick_inversion(
-                    snapshot.axis_inversion_left
-                ),
-            )
-        if snapshot.axis_inversion_right is not None:
-            trailer_write(
-                "axis_inv_right",
-                lambda: settings_service.set_right_stick_inversion(
-                    snapshot.axis_inversion_right
-                ),
-            )
+        # axis_inversion needs the quiet time like the other fields and keeps
+        # its original position (after deadzones, before sensitivities).
+        for label, attr_name, setter_name in _PRE_SENSITIVITY_TRAILER_STEPS:
+            value = getattr(snapshot, attr_name)
+            if value is not None:
+                trailer_write(
+                    label,
+                    lambda setter_name=setter_name, value=value: getattr(
+                        settings_service, setter_name
+                    )(value),
+                )
         # Sensitivity writer dispatch (additive, capability-gated). On a capable
         # 1.2.9 / fw-1.24 device the snapshot carries the richer 8-point curve
         # alongside the legacy 3-point one; we write 0x86 then. The capability
@@ -391,65 +441,38 @@ class SettingsApplyCoordinator:
         # 3-point path stays byte-for-byte unchanged. Either path goes through
         # trailer_write, so the per-field burst-rejection settle is preserved.
         # Per-stick fallback to 3-point if a stick lacks an 8-point curve.
-        left_8point = snapshot.sensitivity_left_8point
-        right_8point = snapshot.sensitivity_right_8point
         # ``use_8point`` was fixed at the start of this apply (see the up-front
         # capability probe) so a mid-burst disconnect can't flip the verdict
         # under us here.
-
-        if use_8point and left_8point is not None:
-            trailer_write(
-                "sens_left",
-                lambda: settings_service.set_left_stick_sensitivity_curve_8point(
-                    left_8point
-                ),
-            )
-        elif snapshot.sensitivity_left is not None:
-            trailer_write(
-                "sens_left",
-                lambda: settings_service.set_left_stick_sensitivity_curve(
-                    snapshot.sensitivity_left
-                ),
-                sensitivity_downgrades_on_success=(
-                    ("sens_left",)
-                    if not use_8point and left_8point is not None
-                    else ()
-                ),
-            )
-
-        if use_8point and right_8point is not None:
-            trailer_write(
-                "sens_right",
-                lambda: settings_service.set_right_stick_sensitivity_curve_8point(
-                    right_8point
-                ),
-            )
-        elif snapshot.sensitivity_right is not None:
-            trailer_write(
-                "sens_right",
-                lambda: settings_service.set_right_stick_sensitivity_curve(
-                    snapshot.sensitivity_right
-                ),
-                sensitivity_downgrades_on_success=(
-                    ("sens_right",)
-                    if not use_8point and right_8point is not None
-                    else ()
-                ),
-            )
-        if snapshot.trigger_left is not None:
-            trailer_write(
-                "trigger_left",
-                lambda: settings_service.set_left_trigger_settings(
-                    snapshot.trigger_left
-                ),
-            )
-        if snapshot.trigger_right is not None:
-            trailer_write(
-                "trigger_right",
-                lambda: settings_service.set_right_trigger_settings(
-                    snapshot.trigger_right
-                ),
-            )
+        for label, attr_8pt, setter_8pt, attr_3pt, setter_3pt in _SENSITIVITY_TRAILER_STEPS:
+            curve_8pt = getattr(snapshot, attr_8pt)
+            curve_3pt = getattr(snapshot, attr_3pt)
+            if use_8point and curve_8pt is not None:
+                trailer_write(
+                    label,
+                    lambda setter_8pt=setter_8pt, curve_8pt=curve_8pt: getattr(
+                        settings_service, setter_8pt
+                    )(curve_8pt),
+                )
+            elif curve_3pt is not None:
+                trailer_write(
+                    label,
+                    lambda setter_3pt=setter_3pt, curve_3pt=curve_3pt: getattr(
+                        settings_service, setter_3pt
+                    )(curve_3pt),
+                    sensitivity_downgrades_on_success=(
+                        (label,) if not use_8point and curve_8pt is not None else ()
+                    ),
+                )
+        for label, attr_name, setter_name in _POST_SENSITIVITY_TRAILER_STEPS:
+            value = getattr(snapshot, attr_name)
+            if value is not None:
+                trailer_write(
+                    label,
+                    lambda setter_name=setter_name, value=value: getattr(
+                        settings_service, setter_name
+                    )(value),
+                )
         for slot, mapping in (snapshot.button_bindings or {}).items():
             slot_label = slot.name if hasattr(slot, "name") else str(slot)
             trailer_write(
@@ -482,10 +505,7 @@ class SettingsApplyCoordinator:
 
         # --- step_size trailer (unchanged from prior work) ---
         # step_size (cat 0x0d) was the first field characterized with this
-        # quirk; 100% commit rate at 100 ms settle, hardware-validated
-        # across N=60 trials. Kept as its own configurable delay
-        # so the step_size work's separate hardware envelope (100/200/500 ms)
-        # remains the source of truth for that field's settle.
+        # quirk. Kept as its own configurable delay.
         if snapshot.step_size is not None:
             if (
                 not write_state.abort_remaining
@@ -499,9 +519,7 @@ class SettingsApplyCoordinator:
             # burst, the noisiest moment for the in-burst-rejection quirk. A
             # single un-verified write here is exactly where the revert-to-1 bug
             # bites, so read back and re-write on mismatch; a real reject now
-            # surfaces as a failed apply row instead of a silent revert. The
-            # default verify settle (100 ms) matches the hardware-validated
-            # step_size envelope.
+            # surfaces as a failed apply row instead of a silent revert.
             write(
                 "step_size",
                 lambda: settings_service.set_step_size_verified(snapshot.step_size),
@@ -535,37 +553,9 @@ class SettingsApplyCoordinator:
         # A retry click is one logical operation, not a set of independent
         # writes.  Bind it once so a stop/start between retry callbacks cannot
         # split the failed fields across two physical controllers.
-        operation_is_current: Callable[[], bool] | None = None
-        run_operation: Callable[[Callable[[], object]], object] | None = None
-        settings_service = self._settings_service
-        if settings_service is not None:
-            admit_operation = getattr(
-                type(settings_service),
-                "admit_write_operation",
-                None,
-            )
-            admission_is_current = getattr(
-                type(settings_service),
-                "session_admission_is_current",
-                None,
-            )
-            if callable(admit_operation) and callable(admission_is_current):
-                operation_admission = admit_operation(settings_service)
-                operation_is_current = lambda: (
-                    operation_admission is not None
-                    and admission_is_current(settings_service, operation_admission)
-                )
-                operation_runner = getattr(
-                    type(settings_service),
-                    "run_write_operation",
-                    None,
-                )
-                if callable(operation_runner) and operation_admission is not None:
-                    run_operation = lambda callback: operation_runner(
-                        settings_service,
-                        operation_admission,
-                        callback,
-                    )
+        operation_is_current, run_operation = _bind_operation_admission(
+            self._settings_service
+        )
 
         for failure in retry_failures:
             if failure.retry_fn is None:
@@ -573,15 +563,14 @@ class SettingsApplyCoordinator:
                 continue
             if operation_is_current is not None and not operation_is_current():
                 retry_result.failed.append(
-                    ApplyFailure(
-                        setting_label=failure.setting_label,
-                        error=t("apply.error.device_not_found"),
-                        is_transient=True,
-                        retry_fn=failure.retry_fn,
-                        on_success=failure.on_success,
-                        sensitivity_downgrades_on_success=(
-                            failure.sensitivity_downgrades_on_success
+                    _failure_with_error(
+                        failure,
+                        t(
+                            "apply.error.not_responding_not_written"
+                            if _session_timed_out(self._settings_service)
+                            else "apply.error.device_not_found"
                         ),
+                        is_transient=True,
                     )
                 )
                 continue
@@ -597,16 +586,7 @@ class SettingsApplyCoordinator:
                 )
             except Exception as exc:
                 retry_result.failed.append(
-                    ApplyFailure(
-                        setting_label=failure.setting_label,
-                        error=str(exc),
-                        is_transient=False,
-                        retry_fn=failure.retry_fn,
-                        on_success=failure.on_success,
-                        sensitivity_downgrades_on_success=(
-                            failure.sensitivity_downgrades_on_success
-                        ),
-                    )
+                    _failure_with_error(failure, str(exc), is_transient=False)
                 )
                 continue
 
@@ -640,15 +620,10 @@ class SettingsApplyCoordinator:
                 continue
 
             retry_result.failed.append(
-                ApplyFailure(
-                    setting_label=failure.setting_label,
-                    error=result_error_text(result),
+                _failure_with_error(
+                    failure,
+                    result_error_text(result),
                     is_transient=result_is_transient(result),
-                    retry_fn=failure.retry_fn,
-                    on_success=failure.on_success,
-                    sensitivity_downgrades_on_success=(
-                        failure.sensitivity_downgrades_on_success
-                    ),
                 )
             )
 
@@ -666,17 +641,12 @@ class SettingsApplyCoordinator:
             on_success: Callable[[], None] | None = None,
             sensitivity_downgrades_on_success: tuple[str, ...] = (),
         ) -> bool:
-            if write_state.abort_remaining:
-                # This label was applicable to the requested snapshot, but no
-                # device write was attempted after the earlier disconnect.
-                # Keep it out of write-success / verification baselines and in
-                # the Retry set without invoking its setter on a stale session.
-                result.total_attempted += 1
+            def record_failure(error: str, *, is_transient: bool) -> bool:
                 result.failed.append(
                     ApplyFailure(
                         setting_label=label,
-                        error=t("apply.error.identity_changed_not_written"),
-                        is_transient=True,
+                        error=error,
+                        is_transient=is_transient,
                         retry_fn=write_fn,
                         on_success=on_success,
                         sensitivity_downgrades_on_success=(
@@ -685,25 +655,30 @@ class SettingsApplyCoordinator:
                     )
                 )
                 return False
+
+            if write_state.abort_remaining:
+                # This label was applicable to the requested snapshot, but no
+                # device write was attempted after the earlier disconnect or
+                # write timeout.
+                # Keep it out of write-success / verification baselines and in
+                # the Retry set without invoking its setter on a stale session.
+                result.total_attempted += 1
+                return record_failure(
+                    t(write_state.abort_error_key),
+                    is_transient=True,
+                )
             if (
                 write_state.operation_is_current is not None
                 and not write_state.operation_is_current()
             ):
                 write_state.abort_remaining = True
                 result.total_attempted += 1
-                result.failed.append(
-                    ApplyFailure(
-                        setting_label=label,
-                        error=t("apply.error.device_not_found"),
-                        is_transient=True,
-                        retry_fn=write_fn,
-                        on_success=on_success,
-                        sensitivity_downgrades_on_success=(
-                            sensitivity_downgrades_on_success
-                        ),
-                    )
-                )
-                return False
+                error_key = "apply.error.device_not_found"
+                if _session_timed_out(self._settings_service):
+                    # For example, a setter's own verification query timed out.
+                    error_key = "apply.error.not_responding_not_written"
+                    write_state.abort_error_key = error_key
+                return record_failure(t(error_key), is_transient=True)
             result.total_attempted += 1
 
             def attempt_write():
@@ -717,19 +692,7 @@ class SettingsApplyCoordinator:
                     else attempt_write()
                 )
             except Exception as exc:
-                result.failed.append(
-                    ApplyFailure(
-                        setting_label=label,
-                        error=str(exc),
-                        is_transient=False,
-                        retry_fn=write_fn,
-                        on_success=on_success,
-                        sensitivity_downgrades_on_success=(
-                            sensitivity_downgrades_on_success
-                        ),
-                    )
-                )
-                return False
+                return record_failure(str(exc), is_transient=False)
 
             outcome = getattr(outcome_result, "outcome", None)
             if outcome_is_success(outcome):
@@ -748,17 +711,9 @@ class SettingsApplyCoordinator:
                     result.retry_recoveries += 1
                 _safe_invoke(on_success, _name="on_success")
                 return True
-            result.failed.append(
-                ApplyFailure(
-                    setting_label=label,
-                    error=result_error_text(outcome_result),
-                    is_transient=result_is_transient(outcome_result),
-                    retry_fn=write_fn,
-                    on_success=on_success,
-                    sensitivity_downgrades_on_success=(
-                        sensitivity_downgrades_on_success
-                    ),
-                )
+            record_failure(
+                result_error_text(outcome_result),
+                is_transient=result_is_transient(outcome_result),
             )
             if getattr(outcome_result, "error_code", None) in DISCONNECT_WIN32_ERRORS:
                 # The service has lost proof that later setters still target
@@ -766,6 +721,11 @@ class SettingsApplyCoordinator:
                 # invoke them: a replacement device must never inherit the
                 # remainder of the burst.
                 write_state.abort_remaining = True
+                if outcome_result.error_code == ERROR_WRITE_TIMEOUT:
+                    # Nothing showed that the controller changed.
+                    write_state.abort_error_key = (
+                        "apply.error.not_responding_not_written"
+                    )
             return False
 
         return write

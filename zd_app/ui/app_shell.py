@@ -14,7 +14,7 @@ import traceback
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import dearpygui.dearpygui as dpg
 
@@ -37,7 +37,6 @@ from zd_app.services.health_report import (
     QuickCheckService,
     make_xinput_sample_provider,
 )
-from zd_app.services.preflight_service import PreflightService
 from zd_app.services.locale_router import LocaleRouter
 from zd_app.services.profile_service import ProfileService
 from zd_app.services.diagnostic_bundle import DiagnosticBundleService
@@ -79,6 +78,7 @@ from zd_app.services.settings_service import (
     ButtonMapping,
     ButtonSlot,
     ControllerButtonTarget,
+    ControllerNotAcceptingWritesError,
     ControllerSnapshot,
     LightingMode,
     LightingSettings,
@@ -95,6 +95,8 @@ from zd_app.services.settings_service import (
     TriggerSettings as ServiceTriggerSettings,
     TriggerVibrationMode,
     VibrationSettings,
+    WRITE_QUIET_S,
+    empty_controller_snapshot,
 )
 from zd_app.services.official_app_summary_service import OfficialAppSummary
 from zd_app.services.xinput_poll_service import XInputPollService
@@ -207,9 +209,9 @@ MANUAL_DEVICE_WRITE_RP_WINDOW_S = 7.0
 
 # Inner drag-storm throttle for slider live-writes (step_size, polling_rate).
 # Distinct from MANUAL_DEVICE_WRITE_RP_WINDOW_S: that one collapses the RP
-# capture (outer, 7 s); this one collapses the HID write itself to ~6-7 writes
-# per second of continuous drag, instead of 30-50.
-SLIDER_LIVE_WRITE_THROTTLE_S = 0.15
+# capture (outer, 7 s); this one collapses the HID write itself to at most 5
+# writes per second of continuous drag, instead of 30-50.
+SLIDER_LIVE_WRITE_THROTTLE_S = WRITE_QUIET_S
 
 # Transient first-read-after-burst HID timeout — mitigation constants.
 # Observed twice on real hardware 2026-06-10: (1) the first snapshot refresh
@@ -252,6 +254,19 @@ _HID_FLOW_BUTTON_TAGS = (
     "controller_apply_step_size",
     restore_points.TAG_CONFIRM_RESTORE_BUTTON,
 )
+
+
+class _NothingReadError(Exception):
+    """A settings read finished without producing a single value."""
+
+
+def _snapshot_read_nothing(snapshot: object) -> bool:
+    """True when a read produced no value (cached write-only paddles aside)."""
+
+    return (
+        isinstance(snapshot, ControllerSnapshot)
+        and replace(snapshot, back_paddle_bindings={}) == empty_controller_snapshot()
+    )
 
 
 def threaded_hid_executor(
@@ -349,6 +364,14 @@ class _ControllerOperationDiscard:
     writes_may_have_occurred: bool
 
 
+# Every field key the slider throttle is used with.
+_SLIDER_FIELDS = ("deadzones", "polling_rate", "step_size")
+
+
+def _slider_fields_in(snapshot: ControllerSnapshot) -> list[str]:
+    return [field for field in _SLIDER_FIELDS if getattr(snapshot, field) is not None]
+
+
 class _SliderWriteThrottle:
     """Throttle slider live-writes with leading-edge fire + trailing-edge flush.
 
@@ -395,8 +418,12 @@ class _SliderWriteThrottle:
         )
         return False
 
-    def flush_pending(self, *, now: float) -> list[tuple[str, _PendingSliderWrite]]:
-        """Return queued writes whose throttle window has elapsed.
+    def flush_pending(
+        self, *, now: float, limit: int | None = None
+    ) -> list[tuple[str, _PendingSliderWrite]]:
+        """Return queued writes whose throttle window has elapsed, oldest first.
+
+        ``limit`` leaves any further ones queued for the next call.
 
         Updates ``_last_write_ts`` for each flushed field so a subsequent
         write within the next window is throttled normally.
@@ -404,6 +431,8 @@ class _SliderWriteThrottle:
 
         flushed: list[tuple[str, _PendingSliderWrite]] = []
         for field_key, pending in list(self._pending.items()):
+            if limit is not None and len(flushed) >= limit:
+                break
             last = self._last_write_ts.get(field_key, 0.0)
             if now - last >= self._window_s:
                 self._last_write_ts[field_key] = now
@@ -434,6 +463,11 @@ class _SliderWriteThrottle:
 
         last = self._last_write_ts.get(field_key)
         return last is not None and now - last >= self._window_s
+
+    def discard_pending(self, field_key: str) -> bool:
+        """Drop a queued trailing write; True when there was one."""
+
+        return self._pending.pop(field_key, None) is not None
 
     def clear_all(self) -> None:
         """Forget every pending/timestamped drag at a controller boundary."""
@@ -899,36 +933,47 @@ def _build_default_health_report_service(
     *,
     settings_service: "SettingsService | None",
     device_service: DeviceService,
-    wrapper_profile_store: WrapperProfileStore,
+    wrapper_profile_store: WrapperProfileStore | None = None,
+    last_applied_store: LastAppliedStore | None = None,
     wear_ledger: WearLedgerService | None = None,
     hid_busy: Callable[[], bool] | None = None,
+    xinput_user_index_provider: Callable[[], int | None] | None = None,
 ) -> HealthReportService:
     """Create a HealthReportService wired against the live app services.
 
     The sample provider lazy-loads XInput via the shared loader (the same
     fallback chain XInputPollService uses); on systems without DirectX it
     returns a stub provider that yields no samples — the Health Report just
-    can't run, but the wrapper doesn't crash.
+    can't run, but the wrapper doesn't crash. When ``xinput_user_index_provider``
+    is supplied, sampling follows the shared XInput player selection (or sticky
+    Auto first-connected fallback when ``None``).
 
     The device-context provider reads the controller name, configured
-    polling rate, and active profile name at the moment the report begins,
-    so a profile / polling-rate change during the run doesn't disturb the
-    captured snapshot. The polling-rate lookup is one real HID read — when
-    ``hid_busy`` reports a threaded HID job in flight it is skipped
-    (``configured_polling_hz=None``, the same cosmetic degradation the
-    late-connect path already accepts) rather than interleaved with the
-    worker's frames.
+    polling rate, and last-applied profile name (from ``last_applied_store``,
+    scoped to the connected controller's identity) at the moment the report
+    begins, so a profile / polling-rate change during the run doesn't disturb
+    the captured snapshot. Unapplied local drafts in ``wrapper_profile_store``
+    are never reported as active on the controller. The polling-rate lookup is
+    one real HID read — when ``hid_busy`` reports a threaded HID job in flight
+    it is skipped (``configured_polling_hz=None``, the same cosmetic
+    degradation the late-connect path already accepts) rather than interleaved
+    with the worker's frames.
     """
 
-    sample_provider = make_xinput_sample_provider()
+    del wrapper_profile_store  # Retained in signature for callers; drafts are not on-device truth.
+    sample_provider = make_xinput_sample_provider(
+        user_index_provider=xinput_user_index_provider,
+    )
 
     def _device_context() -> DeviceContext:
         controller_name: str | None = None
+        stable_identifier: str | None = None
         configured_hz: int | None = None
         profile_name: str | None = None
         try:
             state = device_service.state
             controller_name = state.product_name or None
+            stable_identifier = getattr(state, "stable_identifier", None)
         except Exception:  # noqa: BLE001
             logger.debug("Health Report device-context lookup failed", exc_info=True)
         if settings_service is not None and hid_busy is not None and hid_busy():
@@ -944,17 +989,19 @@ def _build_default_health_report_service(
                 logger.debug(
                     "Health Report polling-rate lookup failed", exc_info=True
                 )
-        try:
-            for profile in wrapper_profile_store.list_profiles()[0]:
-                # Best-effort: name the most-recently-applied profile if the
-                # store tracks one; otherwise leave None.
-                profile_name = getattr(profile, "name", None)
-                if profile_name:
-                    break
-        except Exception:  # noqa: BLE001
-            logger.debug(
-                "Health Report wrapper-profile lookup failed", exc_info=True
-            )
+        if last_applied_store is not None:
+            try:
+                record = last_applied_store.load_for_controller(stable_identifier)
+                # A profile with failed writes is only partly on the controller,
+                # or not at all, so the report doesn't name it.
+                if record is not None and not record.failed_fields:
+                    candidate = getattr(record, "profile_name", None)
+                    if isinstance(candidate, str) and candidate.strip():
+                        profile_name = candidate
+            except Exception:  # noqa: BLE001
+                logger.debug(
+                    "Health Report last-applied profile lookup failed", exc_info=True
+                )
         return DeviceContext(
             controller_name=controller_name,
             configured_polling_hz=configured_hz,
@@ -976,18 +1023,21 @@ def _build_default_quick_check_service(
     device_service: DeviceService,
     wear_ledger: WearLedgerService | None = None,
     hid_busy: Callable[[], bool] | None = None,
+    xinput_user_index_provider: Callable[[], int | None] | None = None,
 ) -> QuickCheckService:
     """Create a QuickCheckService wired against the live app services.
 
-    Shares the same XInput sample provider as the full Health Report; only
-    ``configured_polling_hz`` from the device context is consumed by the
-    quick-mode cadence band, so this builder is lighter than the full-mode
-    one (no profile-name lookup). The polling-rate lookup is skipped while
-    ``hid_busy`` reports a threaded HID job in flight (see the Health
-    Report builder).
+    Shares the same XInput sample provider and player selection as the full
+    Health Report; only ``configured_polling_hz`` from the device context is
+    consumed by the quick-mode cadence band, so this builder is lighter than
+    the full-mode one (no profile-name lookup). The polling-rate lookup is
+    skipped while ``hid_busy`` reports a threaded HID job in flight (see the
+    Health Report builder).
     """
 
-    sample_provider = make_xinput_sample_provider()
+    sample_provider = make_xinput_sample_provider(
+        user_index_provider=xinput_user_index_provider,
+    )
 
     def _device_context() -> DeviceContext:
         controller_name: str | None = None
@@ -1074,6 +1124,7 @@ def _build_default_restore_point_service(
     settings_service: "SettingsService",
     settings_apply_coordinator: "SettingsApplyCoordinator",
     wear_ledger: WearLedgerService | None = None,
+    on_back_paddle_apply: Callable[[MacroSlot, BackPaddleBinding], None] | None = None,
 ) -> RestorePointService:
     """Wire a RestorePointService against the live SettingsService + the
     shell-owned SettingsApplyCoordinator.
@@ -1091,6 +1142,7 @@ def _build_default_restore_point_service(
         app_version=__version__,
         app_build_commit=__build_commit__ or None,
         wear_ledger=wear_ledger,
+        on_back_paddle_apply=on_back_paddle_apply,
     )
 
 
@@ -1156,7 +1208,6 @@ class AppShell:
         profile_service: ProfileService,
         diagnostics_service: DiagnosticsService,
         settings_store: SettingsStore,
-        preflight_service: PreflightService | None = None,
         settings_service: SettingsService | None = None,
         wrapper_profile_store: WrapperProfileStore | None = None,
         health_report_service: "HealthReportService | None" = None,
@@ -1174,7 +1225,6 @@ class AppShell:
         self.profile_service = profile_service
         self.diagnostics_service = diagnostics_service
         self.settings_store = settings_store
-        self.preflight_service = preflight_service or PreflightService()
         self.settings_service = settings_service
         self._apply_coordinator = SettingsApplyCoordinator(settings_service)
         # Phase 1 seam: no user-facing setting. Tests and future operational
@@ -1297,6 +1347,14 @@ class AppShell:
         self._device_setting_pending_verify: dict[str, _PendingDeviceSettingVerify] = {}
         self._device_setting_status: dict[str, LogEntry] = {}
         self._unconfirmed_manual_fields: set[str] = set()
+        # What the last read returned. ``last_controller_snapshot`` also takes in
+        # later edits, so it can't be used to go back to the values before them.
+        self.last_read_controller_snapshot: ControllerSnapshot | None = None
+        # The cached snapshot holds a direct edit that no read has confirmed.
+        self.settings_edited_since_read = False
+        # A finished job's results are still being published. DearPyGui runs
+        # callbacks on another thread, so Save Current has to wait for them.
+        self._hid_completion_running = False
         # The last leading-edge (verify=False) deadzone value that still needs a
         # read-back verify. A single-callback change does the leading
         # write but creates no trailing pending, so the trailing flush never
@@ -1364,10 +1422,12 @@ class AppShell:
                 settings_service=self.settings_service,
                 device_service=self.device_service,
                 wrapper_profile_store=self.wrapper_profile_store,
+                last_applied_store=self.last_applied_store,
                 wear_ledger=self.wear_ledger_service,
                 # getattr: the seam state is initialized later in __init__;
                 # the closure only fires at report-run time.
                 hid_busy=lambda: getattr(self, "_hid_job_in_flight", False),
+                xinput_user_index_provider=self.selected_xinput_user_index,
             )
         )
         # Quick-mode Readiness Check service. Independent of HealthReportService
@@ -1381,6 +1441,7 @@ class AppShell:
                 device_service=self.device_service,
                 wear_ledger=self.wear_ledger_service,
                 hid_busy=lambda: getattr(self, "_hid_job_in_flight", False),
+                xinput_user_index_provider=self.selected_xinput_user_index,
             )
         )
         # Restore Points service. Requires a settings_service for fresh-read
@@ -1394,6 +1455,7 @@ class AppShell:
                 settings_service=self.settings_service,
                 settings_apply_coordinator=self._apply_coordinator,
                 wear_ledger=self.wear_ledger_service,
+                on_back_paddle_apply=self._remember_back_paddle_binding,
             )
         else:
             self.restore_point_service = None
@@ -1488,8 +1550,7 @@ class AppShell:
         self._hid_job_stall_warned = False
         self._hid_job_stall_last_seconds = -1
         # Deferred-UI / modal-swap seam.
-        # DPG's empirically-benched modal law (thread-INDEPENDENT; matrix
-        # in tools/diag_dpg_modal_thread_visibility.py): a modal window
+        # DPG's empirically-benched modal law (thread-INDEPENDENT): a modal window
         # created in the same pass that another modal was showing —
         # deleted, hidden, or simply left up — exists (children and all)
         # but never becomes visible; no exception, no DPG error anywhere.
@@ -2258,6 +2319,7 @@ class AppShell:
                 settings_service=settings_service,
                 settings_apply_coordinator=self._apply_coordinator,
                 wear_ledger=self.wear_ledger_service,
+                on_back_paddle_apply=self._remember_back_paddle_binding,
             )
         self.request_settings_service_hydration()
 
@@ -2383,6 +2445,21 @@ class AppShell:
         """
 
         return self._hid_job_in_flight
+
+    def selected_xinput_user_index(self) -> int | None:
+        """Return the shared XInput user index (0-3), or ``None`` for Auto.
+
+        Reads ``_xinput_poll_service`` without triggering lazy creation so
+        guided checks honor any slot chosen in Live Verify while headless
+        sessions never load XInput eagerly.
+        """
+
+        poll_service = self._xinput_poll_service
+        if poll_service is None:
+            return None
+        if getattr(poll_service, "selection_mode", None) != "manual":
+            return None
+        return poll_service.active_slot
 
     @property
     def xinput_poll_service(self) -> "XInputPollService":
@@ -2662,6 +2739,7 @@ class AppShell:
                 on_done, result, completes_job = self._hid_job_completions.get_nowait()
             except queue.Empty:
                 return
+            self._hid_completion_running = True
             if completes_job:
                 # Clear before invoking so an on_done that chains a new flow
                 # isn't refused by its own predecessor.
@@ -2676,6 +2754,8 @@ class AppShell:
                 # it (parity with DPG's own callback-exception handling)
                 # rather than killing the render loop.
                 logger.exception("HID-job completion handler failed")
+            finally:
+                self._hid_completion_running = False
 
     def _defer_ui_call(self, fn: Callable[[], None]) -> None:
         """Run ``fn`` in a later ``_tick`` drain pass on the render thread.
@@ -3049,8 +3129,10 @@ class AppShell:
             self.settings_service is not None
             and getattr(self.settings_service, "connection_requires_readmission", False) is True
         ):
-            self._controller_presence_generation += 1
+            # Before the new generation, so an open restore preview can still
+            # tell a write timeout from a swap.
             self._invalidate_cached_controller_settings()
+            self._controller_presence_generation += 1
             self.settings_service.stop()
             self._needs_service_restart = False
             self._needs_hydration = False
@@ -3229,10 +3311,22 @@ class AppShell:
             if isinstance(outcome, _RefreshReadFailure):
                 outcome = outcome.error
 
+        if isinstance(outcome, _RefreshReadResult) and _snapshot_read_nothing(
+            outcome.snapshot
+        ):
+            # Refused, failed or skipped throughout. Storing the empty snapshot
+            # would timestamp it and let Diagnostics call the settings verified.
+            # The official app's summary is a separate source and still counts:
+            # its firmware version may explain why nothing could be read.
+            self._fold_official_summary(outcome.official_summary)
+            self._show_first_readable_connect_card(outcome.first_connect_identity)
+            outcome = _NothingReadError("no settings could be read from the controller")
+
         if isinstance(outcome, BaseException):
             if not isinstance(outcome, Exception):
                 raise outcome  # keep today's `except Exception` scope
             exc = outcome
+            self._forget_controller_values(include_device=include_device)
             # Broad catch is intentional. Includes TimeoutError raised by
             # _default_read_file's HID-read timeout (default
             # 1500ms) — without it, a wedged controller would block startup
@@ -3241,8 +3335,20 @@ class AppShell:
             # show a "read failed" status string and proceed to viewport
             # creation. SettingsServiceError, OSError, and any other
             # downstream failure flow through the same path.
-            self.last_snapshot_status = t("apply.read.failed", reason=exc)
-            self.last_snapshot_ts = None
+            if isinstance(exc, TimeoutError):
+                self.last_snapshot_status = t("apply.read.not_responding")
+            elif isinstance(exc, _NothingReadError):
+                self.last_snapshot_status = t("apply.read.nothing_read")
+            else:
+                self.last_snapshot_status = t("apply.read.failed", reason=exc)
+            if (
+                isinstance(exc, (TimeoutError, _NothingReadError))
+                and not isinstance(exc, ControllerNotAcceptingWritesError)
+                and getattr(self.settings_service, "write_timed_out", False) is not True
+            ):
+                # Firmware older than 1.18 most likely never answers over USB. On
+                # its own line, which only the Controller page's hint shows.
+                self.last_snapshot_status += "\n" + t("apply.read.check_firmware")
             self._render_settings_snapshot_status()
             self.device_service.log_i18n_event("log.snapshot.refresh_failed", reason=exc)
             self.refresh_shell()
@@ -3282,15 +3388,10 @@ class AppShell:
         if stored is None:  # snapshot is non-None here; keep the type checker happy
             stored = snapshot
         self.last_snapshot_ts = time.time()
+        self.last_read_controller_snapshot = stored
+        self.settings_edited_since_read = False
 
-        if official_summary is not None:
-            retained = self.device_service._apply_official_app_summary(official_summary)
-            if retained:
-                self.device_service.log_i18n_event(
-                    "log.read.official_summary_protocol_retained"
-                )
-            else:
-                self.device_service.log_i18n_event("log.read.official_summary")
+        self._fold_official_summary(official_summary)
 
         self._show_first_readable_connect_card(first_connect_identity)
 
@@ -3305,6 +3406,8 @@ class AppShell:
             if getattr(stored, field) is not None:
                 self._unconfirmed_manual_fields.discard(field)
         self._hydrate_controller_snapshot(stored, missing, include_device=include_device)
+        # Only after a real read: the cached snapshot can predate a slider write.
+        live_verify.sync_deadzone_card(self, stored.deadzones)
         if skipped_fields:
             self.last_snapshot_status = t(
                 "apply.read.partial_budget",
@@ -3341,12 +3444,40 @@ class AppShell:
         self._render_settings_snapshot_status()
         self.refresh_shell()
 
+    def _forget_controller_values(self, *, include_device: bool = True) -> None:
+        """Stop offering values that are no longer known to be current.
+
+        They must not stay editable or saveable until a later read succeeds.
+        Same-controller paddle evidence is kept.
+        """
+
+        self._set_last_controller_snapshot(None)
+        self.last_snapshot_ts = None
+        if include_device:
+            self._hydrate_step_size(None, [])
+            self._hydrate_polling_rate(None, [])
+        live_verify.sync_deadzone_card(self, None)
+
+    def _fold_official_summary(self, summary: OfficialAppSummary | None) -> None:
+        """Fold a token-checked official-app summary into the device state."""
+
+        if summary is None:
+            return
+        retained = self.device_service._apply_official_app_summary(summary)
+        self.device_service.log_i18n_event(
+            "log.read.official_summary_protocol_retained"
+            if retained
+            else "log.read.official_summary"
+        )
+
     def _read_all_settings_with_timeout_retry(self) -> ControllerSnapshot:
         """One full settings read, with a single settle+retry on TimeoutError.
 
         Mitigation for the transient first-read-after-burst timeout observed
         twice on hardware 2026-06-10 (see READ_TIMEOUT_RETRY_SETTLE_S). Only
-        a TimeoutError on the first attempt triggers the retry; any other
+        a reply TimeoutError on the first attempt triggers the retry. A
+        controller that stopped accepting writes has latched its session, so a
+        retry could only read nothing; that and any other
         exception — and anything the retry itself raises — propagates to the
         caller's existing failure handling unchanged.
         """
@@ -3355,6 +3486,8 @@ class AppShell:
             return self._with_last_back_paddle_bindings(
                 self.settings_service.get_all_settings()
             )
+        except ControllerNotAcceptingWritesError:
+            raise
         except TimeoutError:
             logger.info(
                 "first read timed out; settling %.1fs and retrying once",
@@ -3370,16 +3503,20 @@ class AppShell:
             self._hydrate_controller_snapshot(self.last_controller_snapshot, [])
         self._render_settings_snapshot_status()
 
-    def _prepare_controller_snapshot_for_restore(self) -> None:
+    def _prepare_controller_snapshot_for_restore(
+        self, restored_fields: Iterable[str] = _SLIDER_FIELDS
+    ) -> None:
         """Retire the pre-restore read on the render thread before writes start.
 
-        Save Current remains available during HID jobs, so waiting until the
-        completion would let it save old settings while Restore is writing.
+        Nothing may show or reuse the old settings while Restore is writing.
         Preserve same-controller write-only paddle evidence: the coordinator
         updates those bindings as individual writes succeed. A presence change
         still clears them through the separate controller-boundary path.
         """
 
+        self._supersede_slider_writes(
+            [field for field in _SLIDER_FIELDS if field in restored_fields]
+        )
         self._set_last_controller_snapshot(None)
         self.last_snapshot_ts = None
         self.last_snapshot_status = ""
@@ -3832,11 +3969,11 @@ class AppShell:
                 self._set_if_exists("settings_v2_status_text", self._apply_status_text)
                 self._set_if_exists("footer_status_text", self._apply_status_text)
             return
+        # Only the first line; the Controller page's hint shows any more.
+        text = self.last_snapshot_status.partition("\n")[0]
         if self.last_snapshot_ts is not None:
             ts_str = time.strftime("%H:%M:%S", time.localtime(self.last_snapshot_ts))
-            text = t("apply.read.status_with_time", status=self.last_snapshot_status, time=ts_str)
-        else:
-            text = self.last_snapshot_status
+            text = t("apply.read.status_with_time", status=text, time=ts_str)
         self._set_if_exists("settings_v2_status_text", text)
         self._set_if_exists("footer_status_text", text)
 
@@ -3949,6 +4086,10 @@ class AppShell:
     def save_current_as_named_wrapper_profile(
         self, name: str, *, include_device: bool = False
     ) -> None:
+        if self._hid_completion_running or self._hid_job_in_flight:
+            # An Apply or Safe Import may be replacing the values read earlier.
+            self._refuse_hid_job()
+            return
         if self._manual_profile_save_pending():
             self._record_settings_apply_result(False, t("apply.profile.save.awaiting_readback"))
             self.refresh_shell()
@@ -4235,11 +4376,9 @@ class AppShell:
         if store is None:
             return
         try:
-            if not getattr(apply_result, "total_attempted", 0) and apply_result.failed:
-                # The coordinator's no-service sentinel: nothing was attempted,
-                # so there is no apply to record — a record here would
-                # overclaim. (An empty snapshot with zero attempts and zero
-                # failures is a real, if vacuous, apply and still records.)
+            if not getattr(apply_result, "total_attempted", 0):
+                # No service, or nothing selected: nothing was sent, so the
+                # controller still holds whatever was applied before.
                 logger.debug(
                     "Skipping last-applied record — apply attempted nothing"
                 )
@@ -4461,11 +4600,13 @@ class AppShell:
         if rp_state is not None and rp_state.view == restore_points.VIEW_CONFIRM:
             restore_points._invalidate_prepared_restore(rp_state)
             rp_state.view = restore_points.VIEW_DETAIL
-            rp_state.status_text = t("restore_points.confirm.connection_expired")
+            rp_state.status_text = restore_points.session_ended_text(self, rp_state)
             rp_state.status_kind = "warn"
         with self._last_back_paddle_bindings_lock:
             self._last_back_paddle_bindings.clear()
             self.last_controller_snapshot = None
+            self.last_read_controller_snapshot = None
+            self.settings_edited_since_read = False
         self.last_snapshot_identity = None
         self.last_snapshot_ts = None
         self.last_snapshot_status = status
@@ -4548,6 +4689,10 @@ class AppShell:
         """Refuse a multi-phase write when the confirmed controller changed."""
 
         _previous, _current, newly_observed = self._observe_controller_presence()
+        # Before a restart below can clear the service's timeout flag.
+        message = self.write_timeout_message(
+            presence_key, presence_generation, writes_may_have_occurred=False
+        ) or t("apply.device_changed")
         self._invalidate_cached_controller_settings()
         if newly_observed:
             self._restart_settings_service_for_current_presence()
@@ -4559,7 +4704,33 @@ class AppShell:
             self._controller_presence_key(),
             self._controller_presence_generation,
         )
-        self._record_settings_apply_result(False, t("apply.device_changed"))
+        self._record_settings_apply_result(False, message)
+
+    def write_timeout_message(
+        self,
+        presence_key: tuple[str, str, str],
+        presence_generation: int,
+        *,
+        writes_may_have_occurred: bool,
+    ) -> str | None:
+        """The message for an operation ended by a write timeout, else None.
+
+        A timeout ends the session exactly as a controller swap does, but shows
+        no swap. If one was also observed it takes precedence, because settings
+        may then have reached the previous controller.
+        """
+
+        if getattr(
+            self.settings_service, "write_timed_out", False
+        ) is not True or not self._controller_presence_token_is_current(
+            presence_key, presence_generation
+        ):
+            return None
+        return t(
+            "apply.not_responding_after_write"
+            if writes_may_have_occurred
+            else "apply.not_responding_nothing_applied"
+        )
 
     def _discard_stale_controller_operation_after_write(
         self,
@@ -4571,12 +4742,19 @@ class AppShell:
         """Clear A-owned state after a write job finishes stale against B."""
 
         _previous, _current, newly_observed = self._observe_controller_presence()
+        # Before a restart below can clear the service's timeout flag.
+        timeout_message = self.write_timeout_message(
+            presence_key, presence_generation, writes_may_have_occurred=True
+        )
+        read_status = t(
+            "apply.read.not_responding"
+            if timeout_message
+            else "apply.read.discarded_device_changed"
+        )
         # Re-clear only after the outer worker fully completes. Coordinator
         # callbacks can repopulate the write-only paddle cache after the normal
         # presence-transition clear while A's write is still returning.
-        self._invalidate_cached_controller_settings(
-            status=t("apply.read.discarded_device_changed")
-        )
+        self._invalidate_cached_controller_settings(status=read_status)
         if newly_observed:
             self._restart_settings_service_for_current_presence()
             self._request_presence_rebuild()
@@ -4592,7 +4770,7 @@ class AppShell:
         self.refresh_shell()
         self._record_settings_apply_result(
             False,
-            t("apply.device_changed_after_write"),
+            timeout_message or t("apply.device_changed_after_write"),
             no_restore_point=no_restore_point,
         )
 
@@ -5090,7 +5268,13 @@ class AppShell:
                 )
                 self._open_profile_apply_readback_details_modal(apply_result)
 
-        self._run_hid_job(job, on_done)
+        self._run_hid_job(
+            job,
+            on_done,
+            before_start=lambda: self._supersede_slider_writes(
+                _slider_fields_in(snapshot)
+            ),
+        )
 
     def _apply_device_confirm_body(self, profile: WrapperProfile) -> str:
         """Build the Device-confirm modal body listing the ACTUAL device values
@@ -6055,7 +6239,14 @@ class AppShell:
                 _presence_generation=retry_presence_generation,
             )
 
-        self._run_hid_job(job, on_done)
+        self._run_hid_job(
+            job,
+            on_done,
+            before_start=lambda: self._supersede_slider_writes(
+                "polling_rate" if f.setting_label == "polling" else f.setting_label
+                for f in retry_failures
+            ),
+        )
         return completed[0] if completed else None
 
     def confirm_delete_wrapper_profile(self) -> None:
@@ -6355,6 +6546,7 @@ class AppShell:
             self._last_back_paddle_bindings[slot] = binding
             snapshot = self.last_controller_snapshot
             if snapshot is not None:
+                self.settings_edited_since_read = True
                 merged = dict(snapshot.back_paddle_bindings or {})
                 merged[slot] = binding
                 self.last_controller_snapshot = replace(
@@ -6384,12 +6576,43 @@ class AppShell:
             snapshot = self.last_controller_snapshot
             if snapshot is None:
                 return
+            self.settings_edited_since_read = True
             merged = dict(snapshot.button_bindings or {})
             merged[slot] = mapping
             self.last_controller_snapshot = replace(
                 snapshot,
                 button_bindings=merged,
             )
+
+    def _remember_manual_write(
+        self, update: Callable[[ControllerSnapshot], ControllerSnapshot]
+    ) -> None:
+        """Fold a just-sent setting into the cached snapshot.
+
+        Like :meth:`_remember_button_binding`: without this, rebuilding the page
+        or Save Current brings back the value from before the write.
+        """
+
+        with self._last_back_paddle_bindings_lock:
+            if self.last_controller_snapshot is not None:
+                self.settings_edited_since_read = True
+                self.last_controller_snapshot = update(self.last_controller_snapshot)
+
+    def _group_read_or_refuse(
+        self, was_read: Callable[[ControllerSnapshot], bool]
+    ) -> bool:
+        """Refuse a group write when there is no current read of that group.
+
+        Its widgets then hold defaults or an earlier read, and changing one
+        would send the rest along with it.
+        """
+
+        snapshot = self.last_controller_snapshot
+        if snapshot is not None and was_read(snapshot):
+            return True
+        self._record_settings_apply_result(False, t("controller.read_required"))
+        self.refresh_shell()
+        return False
 
     def _set_last_controller_snapshot(
         self,
@@ -6439,6 +6662,9 @@ class AppShell:
                 if merged != (snapshot.back_paddle_bindings or {}):
                     snapshot = replace(snapshot, back_paddle_bindings=merged)
             self.last_controller_snapshot = snapshot
+            if snapshot is None:
+                self.last_read_controller_snapshot = None
+                self.settings_edited_since_read = False
         # Stamp the unit this snapshot was read from so the setup drawer can tell
         # a same-session read of THIS controller from a stale read of a swapped
         # one. Clearing the snapshot clears the stamp.
@@ -6521,15 +6747,6 @@ class AppShell:
             if dpg.does_item_exist("diag_health_summary"):
                 health_summary = diagnostics.health_summary_text(state, snapshot.last_packet_timestamp)
                 dpg.set_value("diag_health_summary", health_summary)
-            if dpg.does_item_exist("diag_write_summary"):
-                last_apply_result = _last_apply_result_text(self.device_service)
-                dpg.set_value(
-                    "diag_write_summary",
-                    f"Sync: {state.sync_status}\n"
-                    f"Freshness: {diagnostics.freshness_status_text(state)}\n"
-                    f"Last Apply: {state.last_apply_time or t('common.never')}\n"
-                    f"Result: {last_apply_result}",
-                )
             if dpg.does_item_exist("diag_connection_details"):
                 dpg.set_value(
                     "diag_connection_details",
@@ -6539,10 +6756,6 @@ class AppShell:
                         self.device_service.summary_source_summary(),
                     ),
                 )
-            # diag_event_log lives in its own child_window and can be missing
-            # during screen-build transitions, so guard it independently —
-            # without this, dpg raises "Item not found: 0" mid-tick and
-            # crashes the UI loop.
             if dpg.does_item_exist("diag_event_log"):
                 combined_log = self.device_service.recent_events(12)
                 if snapshot.event_log:
@@ -7170,6 +7383,8 @@ class AppShell:
         if self.hid_busy:
             return
         for field, pending in list(self._device_setting_pending_verify.items()):
+            if field in self._slider_throttle.peek_pending():
+                continue
             if not self._slider_throttle.quiet_window_elapsed(field, now=now):
                 continue
             del self._device_setting_pending_verify[field]
@@ -7368,6 +7583,33 @@ class AppShell:
         self._clear_step_size_save_nudge()
         self.refresh_shell()
 
+    @staticmethod
+    def _sent_nothing(apply_result) -> bool:
+        return getattr(apply_result, "nothing_sent", False) is True
+
+    def _supersede_slider_writes(self, fields: Iterable[str]) -> None:
+        """Drop queued slider writes a newer write is about to replace.
+
+        The flush waits while a HID job runs, so an edit queued just before a
+        profile Apply, Restore or Safe Import would otherwise land after it and
+        undo it. Fields the newer write leaves alone keep their queued edit.
+        """
+
+        for field in fields:
+            dropped = self._slider_throttle.discard_pending(field)
+            if self._device_setting_pending_verify.pop(field, None) is not None:
+                # Its value is being replaced, so comparing it would mislead.
+                self._device_setting_status.pop(field, None)
+            if field == "deadzones" and (
+                dropped or self._deadzone_pending_verify is not None
+            ):
+                self._deadzone_pending_verify = None
+                # A dropped edit never reached the controller, so only an
+                # unconfirmed earlier write may still read as sent.
+                self._diag_deadzone_status_key = (
+                    "idle" if dropped else "sent_unverified"
+                )
+
     def _flush_slider_throttle(self) -> None:
         """Fire any drag-storm-throttled writes whose quiet window has elapsed.
 
@@ -7402,9 +7644,22 @@ class AppShell:
                     len(pending),
                 )
             return
+        # Never wait here for another thread's write: a stuck one would freeze the
+        # window until its deadline. The edit stays queued for a later frame. The
+        # queue can fill from another thread at any moment, so reserve regardless.
+        reserve = getattr(self.settings_service, "try_hold_setting_send", None)
+        if not callable(reserve):
+            self._flush_slider_writes(throttle)
+            return
+        with reserve() as held:
+            if held is not False:
+                self._flush_slider_writes(throttle)
+
+    def _flush_slider_writes(self, throttle: _SliderWriteThrottle) -> None:
         now = time.monotonic()
         current_identifier = self._manual_write_stable_identifier()
-        for field_key, pending in throttle.flush_pending(now=now):
+        # One setting per frame: each may wait out the quiet time on this thread.
+        for field_key, pending in throttle.flush_pending(now=now, limit=1):
             if pending.stable_identifier != current_identifier:
                 logger.debug(
                     "Dropping slider trailing write for %s because the drag belonged "
@@ -7468,8 +7723,10 @@ class AppShell:
         # double-verifies), and the in-flight-gate early return above means this
         # can't start while another HID job holds the gate.
         pending_verify = self._deadzone_pending_verify
-        if pending_verify is not None and throttle.quiet_window_elapsed(
-            "deadzones", now=now
+        if (
+            pending_verify is not None
+            and "deadzones" not in throttle.peek_pending()
+            and throttle.quiet_window_elapsed("deadzones", now=now)
         ):
             self._deadzone_pending_verify = None
             if not self._controller_presence_token_is_current(
@@ -7550,6 +7807,8 @@ class AppShell:
             self._record_settings_apply_result(False, message)
             self.refresh_shell()
             return None
+        if not self._group_read_or_refuse(lambda snapshot: snapshot.vibration is not None):
+            return None
 
         mode_label = to_canonical("vibration_mode", dpg.get_value("vibration_mode_combo"))
         mode = VIBRATION_MODE_BY_LABEL.get(mode_label)
@@ -7570,6 +7829,9 @@ class AppShell:
         result = self.settings_service.set_vibration(vibration_settings)
         success = _settings_outcome_is_success(result.outcome)
         if success:
+            self._remember_manual_write(
+                lambda snapshot: replace(snapshot, vibration=vibration_settings)
+            )
             message = _make_log_entry("apply.vibration.success")
         else:
             message = _make_result_log_entry("apply.vibration.failed", result)
@@ -7601,6 +7863,11 @@ class AppShell:
             message = t("apply.trigger.unavailable", side=_side_label(side))
             self._record_settings_apply_result(False, message)
             self.refresh_shell()
+            return None
+        field = f"trigger_{side}"
+        if not self._group_read_or_refuse(
+            lambda snapshot: getattr(snapshot, field) is not None
+        ):
             return None
 
         mode_label = to_canonical("trigger_mode", dpg.get_value(mode_tag))
@@ -7639,6 +7906,9 @@ class AppShell:
         success = _settings_outcome_is_success(result.outcome)
         side_label = _side_label(side)
         if success:
+            self._remember_manual_write(
+                lambda snapshot: replace(snapshot, **{field: settings_obj})
+            )
             message = _make_log_entry("apply.trigger.success", side=side_label)
         else:
             message = _make_result_log_entry("apply.trigger.failed", result, side=side_label)
@@ -7691,6 +7961,7 @@ class AppShell:
         if not self._controller_presence_token_is_current(presence_key, presence_generation):
             self._discard_stale_refresh_result(presence_key, presence_generation)
             return None
+        self._supersede_slider_writes(("deadzones",))
         result = self.settings_service.set_all_deadzones(deadzones)
         if not self._controller_presence_token_is_current(presence_key, presence_generation):
             self._discard_stale_controller_operation_after_write(presence_key, presence_generation)
@@ -7995,6 +8266,10 @@ class AppShell:
             self._store_controller_deadzone_readback(
                 written, observed, "unverified" if status == "sent_unverified" else status,
             )
+            if status == "mismatch" and self._dpg_context_ready:
+                # The next edit sends all four values, so show the ones found.
+                live_verify.sync_deadzone_card(self, observed)
+                self._diag_deadzone_status_key = status
             self.refresh_shell()
 
         if not self._run_hid_job(job, on_done):
@@ -8034,6 +8309,10 @@ class AppShell:
             self._record_settings_apply_result(False, message)
             self.refresh_shell()
             return None
+        if not self._group_read_or_refuse(
+            lambda snapshot: getattr(snapshot, f"sensitivity_{side}", None) is not None
+        ):
+            return None
 
         tag_prefix = f"sensitivity_{side}_"
         for index, anchor in enumerate(anchors, start=1):
@@ -8059,6 +8338,10 @@ class AppShell:
             self._record_settings_apply_result(False, message)
             self.refresh_shell()
             return None
+        if not self._group_read_or_refuse(
+            lambda snapshot: getattr(snapshot, f"sensitivity_{side}", None) is not None
+        ):
+            return None
 
         anchors = (
             SensitivityAnchor(
@@ -8083,6 +8366,9 @@ class AppShell:
         success = _settings_outcome_is_success(result.outcome)
         side_label = _side_label(side)
         if success:
+            self._remember_manual_write(
+                lambda snapshot: replace(snapshot, **{f"sensitivity_{side}": anchors})
+            )
             message = _make_log_entry("apply.sensitivity.success", side=side_label)
         else:
             message = _make_result_log_entry("apply.sensitivity.failed", result, side=side_label)
@@ -8116,6 +8402,10 @@ class AppShell:
             self._record_settings_apply_result(False, message)
             self.refresh_shell()
             return None
+        if not self._group_read_or_refuse(
+            lambda snapshot: getattr(snapshot, f"sensitivity_{side}_8point", None) is not None
+        ):
+            return None
 
         anchors = tuple(
             SensitivityAnchor(
@@ -8133,6 +8423,11 @@ class AppShell:
         success = _settings_outcome_is_success(result.outcome)
         side_label = _side_label(side)
         if success:
+            self._remember_manual_write(
+                lambda snapshot: replace(
+                    snapshot, **{f"sensitivity_{side}_8point": anchors}
+                )
+            )
             message = _make_log_entry("apply.sensitivity_8point.success", side=side_label)
         else:
             message = _make_result_log_entry("apply.sensitivity_8point.failed", result, side=side_label)
@@ -8162,6 +8457,10 @@ class AppShell:
             logger.warning(message)
             self._record_settings_apply_result(False, message)
             self.refresh_shell()
+            return None
+        if not self._group_read_or_refuse(
+            lambda snapshot: getattr(snapshot, f"sensitivity_{side}_8point", None) is not None
+        ):
             return None
 
         # Set both widget twins (slider + exact-entry input) from the named curve
@@ -8201,6 +8500,11 @@ class AppShell:
             self._record_settings_apply_result(False, message)
             self.refresh_shell()
             return None
+        field = f"axis_inversion_{side}"
+        if not self._group_read_or_refuse(
+            lambda snapshot: getattr(snapshot, field) is not None
+        ):
+            return None
 
         inversion = AxisInversion(
             x_inverted=bool(dpg.get_value(x_tag)),
@@ -8215,6 +8519,9 @@ class AppShell:
         success = _settings_outcome_is_success(result.outcome)
         side_label = _side_label(side)
         if success:
+            self._remember_manual_write(
+                lambda snapshot: replace(snapshot, **{field: inversion})
+            )
             message = _make_log_entry("apply.axis_inversion.success", side=side_label)
         else:
             message = _make_result_log_entry("apply.axis_inversion.failed", result, side=side_label)
@@ -8298,6 +8605,10 @@ class AppShell:
             self._record_settings_apply_result(False, message)
             self.refresh_shell()
             return None
+        if not self._group_read_or_refuse(
+            lambda snapshot: zone in (snapshot.lighting_zones or {})
+        ):
+            return None
 
         mode_label = to_canonical("lighting_mode", dpg.get_value("lighting_mode_combo"))
         mode = LIGHTING_MODE_BY_LABEL.get(mode_label)
@@ -8321,6 +8632,12 @@ class AppShell:
         result = self.settings_service.set_zone_lighting(zone, settings_obj)
         success = _settings_outcome_is_success(result.outcome)
         if success:
+            self._remember_manual_write(
+                lambda snapshot: replace(
+                    snapshot,
+                    lighting_zones={**(snapshot.lighting_zones or {}), zone: settings_obj},
+                )
+            )
             message = _make_log_entry("apply.lighting.success", zone=zone_label)
         else:
             message = _make_result_log_entry("apply.lighting.failed", result, zone=zone_label)
@@ -8328,14 +8645,6 @@ class AppShell:
         self._record_settings_apply_result(success, message)
         self.refresh_shell()
         return result
-
-    def run_session_preflight(self) -> None:
-        snapshot = self.preflight_service.run_session_preflight()
-        self.device_service.log_event(
-            f"Session preflight: {snapshot.state_label}. {snapshot.action_hint}"
-        )
-        self.refresh_shell()
-        self.rebuild_current_screen()
 
     def select_local_profile(self, profile_id: str) -> None:
         self.selected_local_profile_id = profile_id
@@ -8800,6 +9109,7 @@ class AppShell:
             )
 
         saved_identity: dict[str, str] = {}
+        readbacks: list[ControllerSnapshot] = []
 
         def job() -> tuple[str, WrapperProfileError | None, ApplyResult | None]:
             # Safe Import's checkpoint is a hard precondition. The same worker
@@ -8843,8 +9153,12 @@ class AppShell:
             audit.unverified_writes = tuple(
                 getattr(apply_result, "unverified_writes", ())
             )
-            if apply_result.failed:
+            if apply_result.failed and not self._sent_nothing(apply_result):
                 audit.controller_write = "sent"
+                audit.verified = False
+            elif self._sent_nothing(apply_result):
+                # The chosen categories hold no settings.
+                audit.controller_write = "not_performed"
                 audit.verified = False
             else:
                 if not self._verify_safe_import_write(
@@ -8852,6 +9166,7 @@ class AppShell:
                     audit,
                     apply_result,
                     presence_guard=presence_guard,
+                    on_readback=readbacks.append,
                 ):
                     return "device_changed_after_write", None, None
 
@@ -8860,6 +9175,13 @@ class AppShell:
             return "applied", None, apply_result
 
         def on_done(outcome) -> None:
+            # Decided here, before the next slider flush: several exits above
+            # stop before any device write, and those keep the queued edit.
+            if isinstance(outcome, BaseException) or (
+                outcome[0] in ("applied", "device_changed_after_write")
+                and not self._sent_nothing(outcome[2])
+            ):
+                self._supersede_slider_writes(_slider_fields_in(snapshot))
             if isinstance(outcome, BaseException):
                 raise outcome  # today's path has no catch at this level
             state, save_error, apply_result = outcome
@@ -8920,6 +9242,16 @@ class AppShell:
                 import_presence_key,
                 import_presence_generation,
             )
+            if audit.controller_write != "not_performed":
+                # The page is rebuilt from the cached settings. Values from
+                # before the import must not be sent back by the next edit.
+                if not readbacks:
+                    self._forget_controller_values()
+                self._publish_restore_readback(
+                    readbacks[0] if readbacks else None,
+                    import_presence_key,
+                    import_presence_generation,
+                )
             self._finish_safe_import_apply(name, apply_to_controller=True)
 
         self._run_hid_job(job, on_done)
@@ -9118,6 +9450,7 @@ class AppShell:
         apply_result: ApplyResult,
         *,
         presence_guard: Callable[[], bool] | None = None,
+        on_readback: Callable[[ControllerSnapshot], None] | None = None,
     ) -> bool:
         """Earn ``audit.controller_write = "verified"`` by read-back, never by
         a write outcome alone.
@@ -9165,6 +9498,8 @@ class AppShell:
         if presence_guard is not None and not presence_guard():
             return False
 
+        if on_readback is not None:
+            on_readback(readback)
         mismatched, unverifiable = verify_applied_snapshot(
             snapshot_as_sent(snapshot, apply_result), readback
         )
