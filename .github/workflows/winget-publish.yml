@@ -56,8 +56,10 @@ jobs:
             throw "GitHub CLI 2.102.0 or newer is required for strict attestation verification."
           }
 
-          $latest = (gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq '.tag_name').Trim()
-          if ($LASTEXITCODE -ne 0 -or $latest -cne $tag) {
+          $latest = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq '.tag_name'
+          if ($LASTEXITCODE -ne 0) { throw "Could not read the latest release." }
+          $latest = "$latest".Trim()
+          if ($latest -cne $tag) {
             throw "Refusing winget submission: $tag is not the latest published release ($latest)."
           }
 
@@ -172,17 +174,18 @@ jobs:
 
           # Compare generated manifest URL and SHA-256 directly against the attested installer.
           $instLines = @(Get-Content -LiteralPath $installer[0].FullName)
-          $archLines = @($instLines | Where-Object { $_ -cmatch '^\s*-\s+Architecture:\s*(\S+)\s*\z' })
-          $urlLines  = @($instLines | Where-Object { $_ -cmatch '^\s+InstallerUrl:\s*(\S+)\s*\z' })
-          $shaLines  = @($instLines | Where-Object { $_ -cmatch '^\s+InstallerSha256:\s*([0-9a-fA-F]{64})\s*\z' })
+          $archLines = @($instLines | Where-Object { $_ -imatch 'Architecture\s*:' })
+          $urlLines  = @($instLines | Where-Object { $_ -imatch 'InstallerUrl\s*:' })
+          $shaLines  = @($instLines | Where-Object { $_ -imatch 'InstallerSha256\s*:' })
           if ($archLines.Count -ne 1 -or $urlLines.Count -ne 1 -or $shaLines.Count -ne 1) {
-            throw "Expected exactly one x64 Architecture, InstallerUrl, and InstallerSha256 entry."
+            throw "Expected exactly one Architecture, InstallerUrl, and InstallerSha256 entry."
           }
-          if ($archLines[0] -cnotmatch 'Architecture:\s*x64\s*\z') { throw "Unexpected Architecture entry." }
-          if ($urlLines[0] -cnotmatch ('InstallerUrl:\s*' + [regex]::Escape($env:INSTALLER_URL) + '\s*\z')) {
+          if ($archLines[0] -cnotmatch '^\s*(?:-\s+)?Architecture:\s*x64\s*\z') { throw "Unexpected Architecture entry." }
+          if ($urlLines[0] -cnotmatch ('^\s*(?:-\s+)?InstallerUrl:\s*' + [regex]::Escape($env:INSTALLER_URL) + '\s*\z')) {
             throw "Generated InstallerUrl differs from attested release URL."
           }
-          if ($shaLines[0] -inotmatch ('InstallerSha256:\s*' + [regex]::Escape($env:INSTALLER_SHA256) + '\s*\z')) {
+          if ($shaLines[0] -cnotmatch '^\s*(?:-\s+)?InstallerSha256:\s*[0-9a-fA-F]{64}\s*\z' -or
+              $shaLines[0] -inotmatch ('InstallerSha256:\s*' + [regex]::Escape($env:INSTALLER_SHA256) + '\s*\z')) {
             throw "Generated InstallerSha256 differs from attested installer SHA-256."
           }
 
@@ -209,12 +212,17 @@ jobs:
           # Re-verify generated manifest InstallerUrl and InstallerSha256 immediately before submit.
           $instPath = Join-Path $env:MANIFEST_DIR 'EvilHumphrey.LegendCTL.installer.yaml'
           $instLines = @(Get-Content -LiteralPath $instPath)
-          $urlLines = @($instLines | Where-Object { $_ -cmatch '^\s+InstallerUrl:\s*(\S+)\s*\z' })
-          $shaLines = @($instLines | Where-Object { $_ -cmatch '^\s+InstallerSha256:\s*([0-9a-fA-F]{64})\s*\z' })
-          if ($urlLines.Count -ne 1 -or $urlLines[0] -cnotmatch ('InstallerUrl:\s*' + [regex]::Escape($env:INSTALLER_URL) + '\s*\z')) {
+          $archLines = @($instLines | Where-Object { $_ -imatch 'Architecture\s*:' })
+          $urlLines  = @($instLines | Where-Object { $_ -imatch 'InstallerUrl\s*:' })
+          $shaLines  = @($instLines | Where-Object { $_ -imatch 'InstallerSha256\s*:' })
+          if ($archLines.Count -ne 1 -or $archLines[0] -cnotmatch '^\s*(?:-\s+)?Architecture:\s*x64\s*\z') {
+            throw "Pre-submit Architecture check failed."
+          }
+          if ($urlLines.Count -ne 1 -or $urlLines[0] -cnotmatch ('^\s*(?:-\s+)?InstallerUrl:\s*' + [regex]::Escape($env:INSTALLER_URL) + '\s*\z')) {
             throw "Pre-submit InstallerUrl check failed."
           }
-          if ($shaLines.Count -ne 1 -or $shaLines[0] -inotmatch ('InstallerSha256:\s*' + [regex]::Escape($env:INSTALLER_SHA256) + '\s*\z')) {
+          if ($shaLines.Count -ne 1 -or $shaLines[0] -cnotmatch '^\s*(?:-\s+)?InstallerSha256:\s*[0-9a-fA-F]{64}\s*\z' -or
+              $shaLines[0] -inotmatch ('InstallerSha256:\s*' + [regex]::Escape($env:INSTALLER_SHA256) + '\s*\z')) {
             throw "Pre-submit InstallerSha256 check failed."
           }
 
