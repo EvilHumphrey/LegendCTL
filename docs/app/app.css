@@ -28,6 +28,7 @@ main { display: flex; flex-direction: column; min-width: 0; height: 100vh }
 #head { position: absolute; left: var(--gut); right: var(--gut); bottom: 18px; display: flex; align-items: center; gap: 18px }
 #title { font-size: 30px; line-height: 36px; font-weight: 600; letter-spacing: -.025em }
 #side { width: 150px; background: #dcdde1 }
+#which { margin-left: auto; background: #dcdde1 }
 .seg { display: flex; border-radius: 8px; padding: 2px }
 .seg button { flex: 1; text-align: center; white-space: nowrap; padding: 4px 8px; border-radius: 6px }
 .seg [aria-pressed=true] { background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .18) }
@@ -62,10 +63,24 @@ input[type=color]::-webkit-color-swatch { border: 0; border-radius: 50%; box-sha
 h2 { font-size: 15px; font-weight: 600; margin: 16px 0 4px }
 .keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); column-gap: 32px }
 .keys + p { margin-top: 12px }
-.keys.wide { grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)) }
 .keys select { width: 96px; flex: none }
-.keys.wide select { width: 200px }
 .keys > div { align-items: center; display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--line) }
+
+.extra { display: grid; grid-template-columns: minmax(0, 1fr) auto 168px; gap: 2px 20px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line) }
+.extra > select { width: 100% }
+.says { display: block; grid-column: 1 / -1 }
+.says:empty { display: none }
+.times { display: flex; gap: 14px }
+.times label { display: flex; gap: 6px; align-items: center; color: var(--dim) }
+input[type=number] { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid #c9cbd1; border-radius: 7px; padding: 4px 6px; width: 64px }
+.cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 8px }
+.card { display: grid; gap: 2px; align-content: start; padding: 10px 12px 12px; border-radius: 10px; background: var(--side) }
+.card:hover { background: #ebebee }
+.card b { font-weight: 600 }
+.card[aria-pressed=true] { box-shadow: inset 0 0 0 2px var(--acc) }
+.tag { height: 18px; display: flex; align-items: center; gap: 6px }
+.tag.on::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #1e9e50 }
+.using { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 32px; margin: 12px 0 8px }
 
 .btn { background: var(--ctl); border-radius: 7px; padding: 6px 14px; white-space: nowrap; overflow-wrap: normal; flex: none }
 .btn:hover { background: #e2e2e6 }
@@ -92,6 +107,11 @@ footer .btn:disabled { opacity: .55 }
   #head { bottom: 11px; justify-content: space-between }
   #title { font-size: 24px; line-height: 30px }
   .row.tall { grid-template-columns: minmax(0, 1fr) !important }
+  .cards { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  .extra { grid-template-columns: minmax(0, 1fr) 150px }
+  .times { grid-row: 2; grid-column: 1 / -1 }
+  #head { gap: 8px }
+  #side { width: 116px }
   .seg button { padding: 4px 6px }
   .row { gap: 12px; grid-template-columns: minmax(0, 1fr) minmax(0, 48%) }
 }

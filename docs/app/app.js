@@ -1,4 +1,4 @@
-import { Controller, DEVICE_FILTER, FIELDS, LIGHT_MODES, NOTHING, PADDLES, RATES, RUMBLE_MODES, SLOTS, TARGETS, TRAVEL, ZONES, changes, pickInterface, putBack, same } from './controller.js';
+import { Controller, DEVICE_FILTER, FIELDS, FRONT, LIGHT_MODES, MAX_PRESS, NOTHING, PADDLES, PROFILES, RATES, RUMBLE_MODES, SLOTS, TARGETS, TRAVEL, ZONES, bind, changes, describe, pickInterface, plain, putBackField, same } from './controller.js';
 import { asFile, backup, fit, importFile, points, profiles } from './profiles.js';
 import { createScene } from './scene.js';
 
@@ -13,7 +13,7 @@ const ICONS = {
   prof: '<path d="M4 2.5h10v13l-5-3.5-5 3.5z"/>',
   conn: '<path d="M9 16V9M6 9V5h6v4a3 3 0 0 1-6 0zM7.5 5V2M10.5 5V2"/>',
 };
-const PAGES = { sticks: 'Sticks', trig: 'Triggers', btn: 'Buttons', rum: 'Rumble', light: 'Lights', prof: 'Profiles', conn: 'Connection' };
+const PAGES = { prof: 'Profiles', sticks: 'Sticks', trig: 'Triggers', btn: 'Buttons', rum: 'Rumble', light: 'Lights', conn: 'Connection' };
 const curveOf = (xs, ys) => xs.map((x, i) => ({ x, y: ys[i] }));
 const X8 = [0, 14, 28, 42, 57, 71, 85, 100];
 const PRESETS = {
@@ -22,24 +22,14 @@ const PRESETS = {
 };
 const EXTRA = { M1: 'Back, lower', M2: 'Back, lower', M3: 'Front, beside the sticks', M4: 'Front, beside the sticks', LM: 'Back, upper left', RM: 'Back, upper right', LK: 'Top edge, left', RK: 'Top edge, right' };
 
-let pad = null, device = null, state = 'start', problem = '', page = 'sticks', side = 'right';
+let pad = null, device = null, state = 'start', problem = '', page = 'prof', side = 'right';
+let editing = null, inUse = null, cards = []; // Profiles on the controller, counted from 0.
 let settings = null; // What the controller last told us.
 let draft = null; // The same, plus the edits on screen.
-let busy = '', progress = '', notes = [], previous = null, checked = '', installer = null;
+let busy = '', progress = '', notes = [], switched = null, previous = null, checked = '', installer = null;
 let renaming = null, undoable = null, allPoints = false; // On the Profiles page.
 
-// The extra buttons can't be read back, so the page can only show what this
-// browser last sent. That is a note for the person, never a value to restore.
-const memory = {
-  get() { try { return JSON.parse(localStorage.getItem('legendctl-extra-buttons')) ?? {}; } catch { return {}; } },
-  // Leave a value empty to forget it. Forgetting takes no room, so it can't fail.
-  set(v) {
-    const all = Object.fromEntries(Object.entries({ ...memory.get(), ...v }).filter(([, t]) => t));
-    try { localStorage.setItem('legendctl-extra-buttons', JSON.stringify(all)); return true; } catch { return false; }
-  },
-};
-const withExtras = s => ({ ...structuredClone(s), ...Object.fromEntries(PADDLES.map(p => [`paddle.${p}`, null])) });
-const lastSent = p => { const v = memory.get()[p]; return [...TARGETS, NOTHING].includes(v) ? `Last sent: ${v}` : 'Not set in LegendCTL'; };
+const nth = p => `Profile ${p + 1}`;
 const edited = () => draft ? changes(settings, draft) : [];
 
 function label(key) {
@@ -79,11 +69,16 @@ const VIEWS = {
   trig: () => row('Travel', 'Short activates sooner. Long uses the full pull', draft[`trigger.${side}`] ? seg('Travel', `trigger.${side}`, 'travel', TRAVEL.toReversed()) : unread) +
     slider('Starts at', 'How far you pull before anything happens', `trigger.${side}`, 'min') + slider('Full at', 'How far you pull to reach the maximum', `trigger.${side}`, 'max'),
   btn: () => '<h2>Buttons</h2><div class="keys">' + SLOTS.map(b => {
-    const k = `button.${b}`, v = draft[k];
-    return `<div>${b}${v === null ? unread : select(b, k, '', [['', 'Something else'], ...TARGETS])}</div>`;
-  }).join('') + `</div>${SLOTS.some(b => settings[`button.${b}`]?.other) ? '<p class="dim sm">“Something else” was set outside LegendCTL. If you change it, LegendCTL can’t put it back.</p>' : ''}
-    <h2>Extra buttons</h2><p class="dim sm">The controller doesn’t report what these are set to. “Last sent” is what this browser last sent, to this or any other controller.</p>
-    <div class="keys wide">` + PADDLES.map(p => `<div><span>${p}<span class="dim sm"> ${EXTRA[p]}</span></span>${select(p, `paddle.${p}`, '', [['', lastSent(p)], ...TARGETS, NOTHING])}</div>`).join('') + '</div>',
+    const k = `button.${b}`, v = draft[k], turbo = settings.turbo[b];
+    return `<div><span>${b}${turbo && turbo !== 'Off' ? `<span class="dim sm"> ${turbo} turbo</span>` : ''}<span class="dim sm says" data-says="${k}"></span></span>${v === null ? unread : select(b, k, '', [['', 'Other'], ...TARGETS])}</div>`;
+  }).join('') + `</div>
+    <h2>Extra buttons</h2><p class="dim sm">“Press” is how long each press lasts. “Gap” is how long it waits before pressing again while you hold the button. With a gap of 0 it stays pressed. The ZD app starts at 50 and 0.</p>` +
+    PADDLES.map(p => {
+      const k = `paddle.${p}`, name = `<span>${p}<span class="dim sm"> ${EXTRA[p]}</span></span>`;
+      if (draft[k] === null) return `<div class="extra">${name}${unread}</div>`;
+      const time = (part, text) => `<label class="sm">${text}<input type="number" min="${part === 'hold' ? 2 : 0}" max="${MAX_PRESS}" step="2" data-k="${k}" data-p="${part}" aria-label="${p} ${text.toLowerCase()} in milliseconds">ms</label>`;
+      return `<div class="extra">${name}<span class="times">${time('hold', 'Press')}${time('gap', 'Gap')}</span>${select(p, k, 'target', [['', 'Set in the ZD app'], ...TARGETS, ...(p === 'M3' || p === 'M4' ? Object.keys(FRONT) : []), NOTHING])}<div class="dim sm says" data-says="${k}"></div></div>`;
+    }).join('') + '<p class="dim sm about">Macros, keyboard keys and turbo are set in the ZD app. LegendCTL shows them, and keeps macros and keys in saved profiles and restore points, but not turbo.' + (Object.values(settings.turbo).includes(null) ? ' It couldn’t read some of the turbo settings.' : '') + '</p>',
   rum: () => slider('Left grip', 'Low, heavy rumble', 'vibration', 'leftGrip') + slider('Right grip', 'Light, fast rumble', 'vibration', 'rightGrip') +
     slider('Left trigger', 'Rumble in the trigger', 'vibration', 'leftTrigger') + slider('Right trigger', 'Rumble in the trigger', 'vibration', 'rightTrigger') +
     row('Trigger rumble type', '', draft.vibration ? select('Trigger rumble type', 'vibration', 'mode', RUMBLE_MODES) : unread),
@@ -95,13 +90,15 @@ const VIEWS = {
   }).join(''),
   prof: () => {
     const saved = profiles.all(), old = points.all();
-    return `<form class="row" data-form="save"><div>Save as a profile<div class="dim sm">Keeps everything on screen, with changes you haven’t applied yet. Extra buttons you haven’t changed are kept as last sent from here</div></div>
+    return `<h2>On the controller</h2><div class="cards">${Array.from({ length: PROFILES }, (_, i) => `<button class="card" data-do="edit" data-id="${i}"><span class="tag sm"></span><b>${nth(i)}</b>${'<span class="dim sm"></span>'.repeat(3)}</button>`).join('')}</div>
+      <div class="using"><span id="using"></span><button class="btn go" data-do="use"></button></div>
+      <h2>Saved in this browser</h2><form class="row" data-form="save"><div>Save ${nth(editing)} here<div class="dim sm">Keeps everything you can change here, macros and keyboard keys, with changes you haven’t applied yet</div></div>
       <div class="pair"><input class="text" name="name" maxlength="64" placeholder="Name" aria-label="Profile name" autocomplete="off"><button class="btn">Save</button></div></form>` +
       saved.map(p => `<form class="row" data-form="rename" data-id="${esc(p.id)}">${p.id === renaming ? `<div><input class="text" name="name" maxlength="64" value="${esc(p.name)}" aria-label="New name" autocomplete="off"></div><div><button class="btn">Rename</button></div>` :
-        `<div>${esc(p.name)}<div class="dim sm">Saved ${when(p.last_modified_at)}</div></div><div class="pair"><button type="button" class="btn" data-do="load" data-id="${esc(p.id)}" aria-label="Load ${esc(p.name)}">Load</button>
+        `<div>${esc(p.name)}<div class="dim sm">Saved ${when(p.last_modified_at)}</div></div><div class="pair"><button type="button" class="btn" data-do="load" data-id="${esc(p.id)}" aria-label="Load ${esc(p.name)} into ${nth(editing)}">Load into ${nth(editing)}</button>
         <select data-more="${esc(p.id)}" aria-label="More for ${esc(p.name)}"><option value="" hidden>More</option><option value="rename">Rename</option><option value="replace">Replace with what’s on screen</option><option value="save">Save as a file</option><option value="remove">Delete</option></select></div>`}</form>`).join('') +
       (undoable ? row(esc(undoable.what), '', '<button class="btn" data-do="restore">Bring it back</button>') : '') +
-      `<h2>Restore points</h2><p class="dim sm">Saved in this browser before each change. They leave out extra buttons, and buttons set to something else, because LegendCTL can’t put those back.</p>` +
+      `<h2>Restore points</h2><p class="dim sm">Saved in this browser before each change. The name says which profile it was. Loading one puts it into ${nth(editing)}.</p>` +
       (old.length ? old.slice(0, allPoints ? old.length : 5).map(p => row(esc(p.name), when(p.created_at), `<button class="btn" data-do="point" data-id="${esc(p.id)}" aria-label="Load the settings from ${when(p.created_at)}">Load</button>`)).join('') : row('None yet', '', '')) +
       (old.length > 5 && !allPoints ? row('', '', `<button class="btn" data-do="points">Show all ${old.length}</button>`) : '') +
       '<h2>Files</h2>' + row('Import', 'A backup, or profiles and restore points from the PC app. Its profiles are in %APPDATA%\\ZDUltimateLegend\\wrapper_profiles', '<button class="btn" data-do="import">Choose files</button>') +
@@ -109,6 +106,9 @@ const VIEWS = {
   },
   conn: () => row('Polling rate', 'How often the controller reports to your PC. 8000 Hz needs firmware 1.18 or newer', draft.polling ? select('Polling rate', 'polling', 'usb', RATES.map(r => [r, `${r} Hz`])) : unread) +
     row('Firmware', '', settings.info?.firmware ?? unread) +
+    '<h2>Set in the ZD app</h2><p class="dim sm">LegendCTL shows these but can’t change them.</p>' +
+    row('Motion controls', '', settings.motion ?? unread) + row('Swapped controls', '', settings.swap ?? unread) + row('Goes to sleep', 'When you’re not using it', settings.sleep ?? unread) +
+    '<h2>Check</h2>' +
     row('Reliability check', checked || `Reads everything ${CHECKS} times and compares the answers`, `<button class="btn" data-do="check">${busy === 'check' ? 'Checking' : 'Run check'}</button>`) +
     row('Results', 'Copies your settings and the check as text', '<button class="btn" data-do="copy">Copy results</button>') +
     (installer ? row('Install', 'Opens LegendCTL in its own window', '<button class="btn" data-do="install">Install</button>') : '') +
@@ -142,13 +142,14 @@ function render(focus = false) {
   $('page').innerHTML = ready ? body : `<div class="intro">${body}</div>`;
   if ($('why')) $('why').textContent = problem;
   $('side').hidden = !(ready && (page === 'sticks' || page === 'trig'));
+  $('which').hidden = !ready || page === 'prof';
   for (const b of $('side').children) b.setAttribute('aria-pressed', b.dataset.side === side);
   scene?.look(ready && page !== 'prof' ? (page === 'sticks' ? side : page) : 'home');
   sync();
   if (focus) $('title').focus();
 }
 
-const at = (o, path) => path ? path.split('.').reduce((v, p) => v[p], o) : o;
+const at = (o, path) => path && o?.steps ? plain(o)?.[path] ?? '' : path ? path.split('.').reduce((v, p) => v[p], o) : o;
 
 // Brings every control, the 3D controller and the footer in line with `draft`.
 function sync() {
@@ -159,12 +160,15 @@ function sync() {
     if (v) el.setAttribute('aria-pressed', String(value) === v);
     else if (el.type === 'checkbox') el.checked = value;
     else if (el.type === 'color') el.value = hex(value);
-    else el.value = value?.other || value === null ? '' : value;
+    else if (el.type !== 'number' || el !== document.activeElement) el.value = value?.other || value === null ? '' : value;
+    if (el.type === 'number') el.parentElement.hidden = value === '' || z.steps.length === 0;
     if (el.type === 'range') {
       el.style.setProperty('--v', `${(value - el.min) / (el.max - el.min) * 100}%`);
       el.nextElementSibling.textContent = unit === 'byte' ? `${Math.round(value / 2.55)}%` : value + unit;
     }
   }
+  if (ready) for (const el of $('page').querySelectorAll('[data-says]')) { const v = draft[el.dataset.says]; el.textContent = v?.other || v?.steps && !plain(v) ? describe(v) : ''; }
+  if (ready) profilesOnController();
   const graph = ready && $('page').querySelector('[data-curve]');
   if (graph) {
     const points = draft[graph.dataset.curve];
@@ -183,7 +187,7 @@ function sync() {
   const n = edited().length, working = !!busy;
   $('page').inert = busy === 'apply' || busy === 'check';
   $('note').replaceChildren(...(busy === 'apply' ? [progress] : n && !notes.length ? [`${n} ${n === 1 ? 'change' : 'changes'} not applied yet.`] :
-    notes.length ? notes : [ready ? 'This is what your controller has now.' : 'Nothing changes on your controller until you press Apply.']).map(t => Object.assign(document.createElement('div'), { textContent: t })));
+    notes.length ? notes : [ready ? `This is what ${nth(editing)} has now.` : 'Nothing changes on your controller until you press Apply.']).map(t => Object.assign(document.createElement('div'), { textContent: t })));
   $('again').hidden = !ready || !!n || busy === 'apply';
   $('back').hidden = !ready || !!n || !previous || busy === 'apply';
   $('undo').hidden = $('apply').hidden = !ready || !(n || busy === 'apply');
@@ -191,10 +195,39 @@ function sync() {
   $('apply').textContent = busy === 'apply' ? 'Applying' : 'Apply';
 }
 
+// The cards, and which profile is being edited or used.
+function profilesOnController() {
+  const which = $('which');
+  which.innerHTML = Array.from({ length: PROFILES }, (_, i) => `<option value="${i}">${nth(i)}${i === inUse ? ' (in use)' : ''}</option>`).join('');
+  which.value = editing;
+  which.disabled = !!busy;
+  for (const b of $('page').querySelectorAll('.card')) {
+    const i = +b.dataset.id, { step, deadzones: d, polling } = i === editing ? settings : cards[i] ?? {}, [tag, , ...lines] = b.children;
+    b.setAttribute('aria-pressed', i === editing);
+    tag.textContent = i === inUse ? 'In use now' : '';
+    tag.classList.toggle('on', i === inUse);
+    const zone = z => `${z.center}% and ${z.outer}%`;
+    [step ? `Step size ${step}` : 'Couldn’t read this', d ? `Deadzones ${zone(d.left)}${same(d.left, d.right) ? '' : ` left, ${zone(d.right)} right`}` : '', polling ? `${polling.usb} Hz` : ''].forEach((t, n) => { lines[n].textContent = t; });
+  }
+  const use = $('page').querySelector('[data-do=use]');
+  if (!use) return;
+  $('using').textContent = `You’re editing ${nth(editing)}${inUse === null ? '. The controller didn’t say which one it’s using.' : inUse === editing ? ', the one in use.' : `. The controller is using ${nth(inUse)}.`}`;
+  use.textContent = `Use ${nth(editing)}`;
+  use.style.visibility = inUse === editing ? 'hidden' : 'visible';
+  use.disabled = !!busy;
+}
+
 function edit(k, p, value) {
   if (busy) return;
   notes = [];
   const z = draft[k];
+  if (FIELDS.get(k).several) {
+    const was = plain(z);
+    if (p !== 'target' && !(Number.isInteger(value) && value >= (p === 'hold' ? 1 : 0) && value <= MAX_PRESS)) return sync(); // Still typing.
+    // A new button keeps the times it had. One that did nothing, or had a macro, starts fresh.
+    draft[k] = bind({ ...(was && was.target !== NOTHING && { hold: was.hold, gap: was.gap }), target: was?.target, [p]: value });
+    return sync();
+  }
   if (p === 'effect') { z.mode = value; if (value !== 'Off') z.on = true; }
   else if (!p) draft[k] = value;
   else {
@@ -232,7 +265,8 @@ const onlyOne = async d => {
   return device === d && found.length === 1 && found[0] === d;
 };
 
-async function load(d, keep = []) {
+// Reads the controller. `which` is the profile to show, or nothing for the one in use.
+async function load(d, keep = [], which = null) {
   if (busy) return;
   busy = 'read';
   previous = null;
@@ -247,11 +281,15 @@ async function load(d, keep = []) {
       pad?.retire();
       pad = p;
       await p.open();
-      return p.readAll(v => { if ($('progress')) $('progress').style.width = `${v * 100}%`; });
+      const used = await p.inUse(), shown = which ?? used ?? 0;
+      const all = await p.readAll(v => { if ($('progress')) $('progress').style.width = `${v * 100}%`; }, {}, shown), others = [];
+      if (all) for (let i = 0; i < PROFILES; i++) others[i] = i === shown ? null : await p.glance(i);
+      if (device === d) [inUse, editing, cards] = [used, shown, others];
+      return all;
     });
     if (device !== d) return;
     busy = '';
-    if (s) { settings = withExtras(s); draft = structuredClone(settings); }
+    if (s) { settings = s; draft = structuredClone(settings); }
     show(s ? 'ready' : 'silent');
     if (!s) await p.close();
   } catch (e) {
@@ -280,12 +318,69 @@ async function connect() {
   if (d) await load(d); else show('failed', 'The browser found the controller but not its settings connection.');
 }
 
-function describe({ results }) {
+// Shows another of the controller's profiles, for editing. The controller keeps using the same one.
+async function choose(p) {
+  if (busy || p === editing) return sync();
+  if (edited().length) { notes = [`Apply or undo your changes to ${nth(editing)} first.`]; return sync(); }
+  const glance = ({ step, deadzones, polling }) => ({ step, deadzones, polling }), from = editing, old = glance(settings);
+  await quietly(async pad => {
+    const s = await pad.readAll(undefined, {}, p);
+    return () => {
+      if (!s) { notes = [`Couldn’t read ${nth(p)}.`]; return; }
+      cards[from] = old;
+      inUse = s.info?.profile ?? inUse;
+      [editing, settings, draft, previous, undoable, checked] = [p, s, structuredClone(s), null, null, ''];
+    };
+  });
+}
+
+// Switches the controller itself to the profile on screen.
+async function use() {
+  const p = editing;
+  await quietly(async (pad, d) => {
+    if (!await onlyOne(d)) return () => { notes = ['Two controllers are plugged in. Unplug one, then try again. Nothing was sent.']; };
+    const done = await pad.use(p), now = done ? p : await pad.inUse();
+    return () => {
+      inUse = now;
+      notes = switched = [now === p ? `The controller is using ${nth(p)} now.` : now === null ? `Couldn’t confirm that the controller switched to ${nth(p)}.` : `The controller didn’t switch. It’s using ${nth(now)}.`];
+    };
+  });
+}
+
+// Talks to the controller without leaving the page. `job` returns what to show afterwards.
+async function quietly(job) {
+  if (busy) return;
+  busy = 'read';
+  notes = [];
+  sync();
+  const d = device, p = pad;
+  try {
+    const done = await alone(d, () => job(p, d));
+    busy = '';
+    if (device === d) { done(); render(); }
+  } catch (e) {
+    busy = '';
+    if (device === d) { device = null; settings = draft = null; show('failed', e.message); }
+  }
+  replaced();
+}
+
+// The button on the controller can switch profiles too, so keep an eye on it while that's on screen.
+async function follow() {
+  if (state !== 'ready' || busy || page !== 'prof' || document.hidden) return;
+  const d = device, p = pad;
+  const now = await alone(d, () => busy ? null : p.inUse()).catch(() => null);
+  if (now === null || device !== d || busy || state !== 'ready' || now === inUse) return;
+  inUse = now;
+  if (notes === switched) notes = []; // It said which one was in use before.
+  sync();
+}
+
+function outcome({ results }) {
   const by = status => Object.keys(results).filter(k => results[k].status === status);
-  const saved = by('saved'), sent = by('sent'), different = by('different'), unsure = by('unsure'), unsent = by('unsent');
+  const saved = by('saved'), different = by('different'), unsure = by('unsure'), unsent = by('unsent');
   return [
-    saved.length && `Saved and read back from the controller: ${list(saved)}.`,
-    sent.length && `Sent: ${list(sent)}. Try ${sent.length === 1 ? 'it' : 'them'} out, because the controller can’t confirm extra buttons.`,
+    saved.length && `Saved in ${nth(editing)} and read back from the controller: ${list(saved)}.`,
     different.length && `Didn’t save: ${list(different)}. The controller still reports something else.`,
     unsure.length && `Couldn’t confirm: ${list(unsure)}. ${unsure.length === 1 ? 'It' : 'They'} may or may not have saved.`,
     unsent.length && `Not sent: ${list(unsent)}.`,
@@ -299,9 +394,9 @@ async function apply() {
 
 // `to` as far as it can still be asked for, given what the controller has now.
 function again(key, from, to, now) {
-  if (now?.other && !same(from, now)) return now; // Set outside LegendCTL meanwhile, which couldn't put it back.
   if (Array.isArray(to) && to.length !== now?.length) return now; // A different kind of curve.
-  const v = putBack(to, from, now);
+  if (now === null) return now;
+  const v = putBackField(key, to, from, now);
   try { FIELDS.get(key).write(v); return v; } catch { return now; }
 }
 
@@ -314,37 +409,25 @@ function keepEdit(k, from, to) {
 async function applyEdits() {
   if (busy || !edited().length) return;
   const d = device, p = pad, from = settings, to = structuredClone(draft), keys = changes(from, to);
-  const extra = keys.filter(k => k.startsWith('paddle')).map(k => k.split('.')[1]);
   busy = 'apply';
   previous = null;
   notes = [];
   progress = 'Checking your controller';
   sync();
-  let r, remembered;
+  let r;
   try {
     r = await alone(d, async () => {
       const one = await onlyOne(d);
       if (device !== d) throw new Error('The controller was unplugged.');
       if (!one) return null;
       // Read again for the restore point: other settings may have changed since the page did.
-      const fresh = await p.readAll();
+      const fresh = await p.readAll(undefined, {}, from.profile);
       if (!fresh) throw new Error('The controller didn’t answer.');
       // It has to include everything about to change.
-      const gap = keys.find(k => FIELDS.get(k).read && !same(fresh[k], from[k]));
+      const gap = keys.find(k => !same(fresh[k], from[k]));
       if (gap) return { stopped: fresh[gap] === null ? 'unreadable' : 'moved', key: gap, results: {} };
-      points.add(`Before changing ${brief(keys)}`, fresh);
-      const sentBefore = memory.get();
-      memory.set(Object.fromEntries(extra.map(m => [m, null]))); // Until we know how it went.
-      let done;
-      try {
-        return done = await p.apply(from, to, (n, of) => { progress = `Applying ${Math.min(n + 1, of)} of ${of}`; sync(); }, () => onlyOne(d));
-      } finally {
-        // Stay silent about an extra button if its new setting may or may not have arrived.
-        remembered = memory.set(Object.fromEntries(extra.map(m => {
-          const status = done?.results[`paddle.${m}`]?.status ?? 'unsent';
-          return [m, status === 'sent' ? to[`paddle.${m}`] : status === 'unsent' ? sentBefore[m] : null];
-        })));
-      }
+      points.add(`${nth(from.profile)}, before changing ${brief(keys)}`, fresh);
+      return p.apply(from, to, (n, of) => { progress = `Applying ${Math.min(n + 1, of)} of ${of}`; sync(); }, () => onlyOne(d));
     });
   } catch (e) {
     // Controller.apply() only throws if it sent nothing.
@@ -361,39 +444,33 @@ async function applyEdits() {
 
   if (r.key && !Object.keys(r.results).length) {
     const why = r.stopped === 'moved' ? `${label(r.key)} changed on the controller since this page read it` : `Couldn’t read ${label(r.key).toLowerCase()} first`;
-    if (device === d) await load(d, [`${why}, so nothing was sent.`]);
+    if (device === d) await load(d, [`${why}, so nothing was sent.`], from.profile);
     return;
   }
-  notes = describe(r);
-  if (!remembered) notes.push('This browser has no room left to remember what was sent to the extra buttons.');
+  notes = outcome(r);
   if (r.key) notes.push(r.stopped === 'moved' ? `Stopped because ${label(r.key)} changed on the controller at the same time.` : `Stopped because ${label(r.key)} couldn’t be read.`);
   if (r.stopped === 'crowded') notes.push('Stopped because another controller was plugged in. Unplug one, then apply again.');
   if (device !== d) return sync(); // Unplugged meanwhile: that message is already on screen, now with the outcome.
   if (!r.settings) { device = null; settings = draft = null; return show('failed', 'The controller stopped answering partway.'); }
-  settings = withExtras(r.settings);
+  settings = r.settings;
+  inUse = settings.info?.profile ?? inUse;
   checked = ''; // That was about the settings before this.
   // Keep whatever didn't stick as an unapplied change, so Apply tries it again.
   draft = structuredClone(settings);
-  for (const k of keys) if (['different', 'unsent'].includes(r.results[k].status) && (settings[k] !== null || k.startsWith('paddle'))) keepEdit(k, from[k], to[k]);
-  const undoable = keys.filter(k => r.results[k].status === 'saved' && !from[k].other);
+  for (const k of keys) if (['different', 'unsent'].includes(r.results[k].status) && settings[k] !== null) keepEdit(k, from[k], to[k]);
+  const undoable = keys.filter(k => r.results[k].status === 'saved');
   previous = undoable.length ? { from, to, keys: undoable } : null;
   render();
 }
 
 // Puts saved settings on the page. Like any other edit, nothing changes until Apply.
 function loadSaved(p) {
-  const { values, left, kept } = fit(p.snapshot, settings);
+  const { values, left } = fit(p.snapshot, settings);
   draft = { ...structuredClone(settings), ...values };
-  notes = [edited().length ? `Loaded “${p.name}”. Press Apply to change ${brief(edited())}.` :
-    left.length || kept.length ? `Nothing in “${p.name}” to change here.` : `Everything in “${p.name}” is the same as what your controller has now.`];
-  if (kept.length) notes.push(`Left alone: ${list(kept)}. ${kept.length === 1 ? 'It was' : 'They were'} set outside LegendCTL, which couldn’t put ${kept.length === 1 ? 'it' : 'them'} back.`);
+  notes = [edited().length ? `Loaded “${p.name}”. Press Apply to change ${brief(edited())} in ${nth(editing)}.` :
+    left.length ? `Nothing in “${p.name}” to change here.` : `Everything in “${p.name}” is the same as what ${nth(editing)} has now.`];
   if (left.length) notes.push(`Left alone: ${list(left)}. This controller keeps ${left.length === 1 ? 'it' : 'them'} differently, or it couldn’t be read.`);
 }
-// What a new profile keeps: the page, plus what was last sent to the extra buttons.
-const onScreen = () => {
-  const sent = memory.get();
-  return { ...draft, ...Object.fromEntries(PADDLES.map(p => [`paddle.${p}`, draft[`paddle.${p}`] ?? ([...TARGETS, NOTHING].includes(sent[p]) ? sent[p] : null)])) };
-};
 function download(name, data) {
   const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })), download: name });
   a.click();
@@ -409,13 +486,13 @@ function keep(what, id, name) {
   renaming = null;
   try {
     const p = what === 'add' ? null : (what === 'point' ? points : profiles).get(id);
-    if (what === 'add') notes = [`Saved “${profiles.add(name, onScreen())}”.`];
+    if (what === 'add') notes = [`Saved “${profiles.add(name, draft)}”.`];
     else if (what === 'load') loadSaved(p);
     else if (what === 'point') loadSaved({ ...p, name: when(p.created_at) });
     else if (what === 'ask') renaming = id;
     else if (what === 'rename') profiles.rename(id, name);
     else if (what === 'save') download(`${fileName(p.name)}.json`, asFile(p));
-    else if (what === 'replace') undoable = { what: `Replaced “${p.name}”`, p, after: profiles.replace(id, onScreen()) };
+    else if (what === 'replace') undoable = { what: `Replaced “${p.name}”`, p, after: profiles.replace(id, draft) };
     else if (what === 'remove') { profiles.remove(id); undoable = { what: `Deleted “${p.name}”`, p }; }
   } catch (e) { notes = [e.name === 'QuotaExceededError' ? 'This browser has no room left for that. Back up your profiles, then delete some.' : `That didn’t work. ${e.message}`]; }
   render();
@@ -441,7 +518,9 @@ async function importFiles(files) {
 // Shows newer values from the controller, keeping any edits on top of them.
 function refresh(newer) {
   const old = settings, mine = draft, next = { ...old, ...newer };
-  if (same(old, next)) return;
+  inUse = newer.info?.profile ?? inUse;
+  // Which profile is in use isn't one of its settings, and a turbo that couldn't be read hasn't changed.
+  if (same({ ...next, info: old.info, turbo: old.turbo }, old) && Object.entries(next.turbo).every(([b, v]) => v === null || v === old.turbo[b])) { settings = next; return; }
   // An old-style curve next to a new-style one was never real.
   if (next['curve.left']?.length + next['curve.right']?.length === 11) for (const k of ['curve.left', 'curve.right']) if (next[k].length === 3) next[k] = null;
   settings = next;
@@ -455,13 +534,16 @@ function refresh(newer) {
 async function check() {
   if (busy) return;
   busy = 'check';
+  notes = [];
   sync();
   const d = device, p = pad, latest = {};
+  const known = o => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== null));
+  // What any of the reads got. Something none of them could read isn't shown as if it were known.
   // One full read as text, or null if any part of it is missing.
   const read = async () => {
     const seen = {};
-    try { await alone(d, () => p.readAll(undefined, seen)); } finally { for (const k in seen) if (seen[k] !== null) latest[k] = seen[k]; }
-    return Object.values(seen).every(v => v !== null) ? JSON.stringify(seen) : null;
+    try { await alone(d, () => p.readAll(undefined, seen, editing)); } finally { for (const k in seen) latest[k] = k === 'turbo' ? { ...seen.turbo, ...latest.turbo, ...known(seen.turbo) } : seen[k] ?? latest[k] ?? null; }
+    return [...Object.values(seen), ...Object.values(seen.turbo ?? {})].every(v => v !== null) ? JSON.stringify(seen) : null;
   };
   const first = await read().catch(() => null), started = performance.now();
   let matched = 0, n = 0;
@@ -494,12 +576,14 @@ async function copy(button) {
 $('nav').insertAdjacentHTML('beforeend', Object.entries(PAGES).map(([k, n]) => `<button data-page="${k}"><svg viewBox="0 0 18 18" aria-hidden="true">${ICONS[k]}</svg>${n}</button>`).join(''));
 $('nav').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { page = b.dataset.page; renaming = null; undoable = null; render(); } });
 $('side').addEventListener('click', e => { if (e.target.dataset.side) { side = e.target.dataset.side; render(); } });
-$('again').addEventListener('click', () => { if (device) load(device); });
+$('again').addEventListener('click', () => { if (device) load(device, [], editing); });
+$('which').addEventListener('change', e => choose(+e.target.value));
+setInterval(follow, 2000);
 $('undo').addEventListener('click', () => { if (busy) return; draft = structuredClone(settings); notes = []; sync(); });
 // Only undoes what the last Apply changed, and only on the page. Apply sends it.
 $('back').addEventListener('click', () => {
   if (busy || !previous) return;
-  for (const k of previous.keys) draft[k] = putBack(previous.from[k], previous.to[k], draft[k]);
+  for (const k of previous.keys) draft[k] = putBackField(k, previous.from[k], previous.to[k], draft[k]);
   previous = null;
   notes = [];
   sync();
@@ -509,18 +593,19 @@ $('page').addEventListener('input', e => {
   const { k, p } = e.target.dataset, v = e.target.value;
   if (!k) return;
   edit(k, p, e.target.type === 'checkbox' ? e.target.checked : e.target.type === 'color' ? [1, 3, 5].map(i => parseInt(v.slice(i, i + 2), 16)) :
-    e.target.type === 'range' || p === 'usb' ? Number(v) : v);
+    e.target.type === 'number' ? (v ? Number(v) : null) : e.target.type === 'range' || p === 'usb' ? Number(v) : v);
 });
 $('page').addEventListener('click', e => {
   const b = e.target.closest('button');
   if (!b) return;
   const { id } = b.dataset;
-  if (b.dataset.do) ({ load: () => keep('load', id), point: () => keep('point', id), points: () => { allPoints = true; render(); }, restore: () => { const { p, after } = undoable; undoable = null; try { profiles.restore(p, after); } catch { notes = ['This browser has no room left for that.']; } render(); },
+  if (b.dataset.do) ({ edit: () => choose(+id), use, load: () => keep('load', id), point: () => keep('point', id), points: () => { allPoints = true; render(); }, restore: () => { const { p, after } = undoable; undoable = null; try { profiles.restore(p, after); } catch { notes = ['This browser has no room left for that.']; } render(); },
     import: chooseFiles, backup: () => download(`LegendCTL backup ${new Date().toISOString().slice(0, 10)}.json`, backup()), connect, check, copy: () => copy(b), install: () => installer.prompt() })[b.dataset.do]();
   else if (b.dataset.preset) { const k = `curve.${side}`; edit(k, '', structuredClone(PRESETS[draft[k].length][b.dataset.preset])); }
   else if (b.dataset.k) edit(b.dataset.k, b.dataset.p, b.dataset.v);
 });
 $('page').addEventListener('change', e => {
+  if (e.target.type === 'number') { e.target.blur(); sync(); } // Shows what was understood, if it wasn't a time.
   const id = e.target.dataset.more, what = e.target.value;
   if (id !== undefined) keep(what === 'rename' ? 'ask' : what, id);
 });
