@@ -1,5 +1,24 @@
 # Changelog
 
+## v2.6.8 — 2027-01-01
+
+Six buttons had each other's names, and applying a profile could replace a
+macro. Release notes: [v2.6.8](docs/release-notes/RELEASE_NOTES_v2.6.8.md).
+
+- LT, RT, Back, Start, LS and RS now have the right names. Extra buttons in a
+  saved profile are kept by name, so applying or importing one that may have the
+  old names says which to check.
+- Apply, Restore, Retry and Safe Import leave an ordinary button alone when
+  LegendCTL sees that it holds a macro, keyboard key or button combo, and name it.
+  Macros on the extra buttons aren't protected.
+- Saved profiles and restore points leave those ordinary buttons out. Macros and
+  keyboard keys used to make files LegendCTL couldn't open, and combos were saved
+  as one button.
+- A button or light that doesn't answer the check after a write counts as not
+  confirmed, not as a different value.
+- The compatibility report no longer counts several results that wrote nothing as
+  writes.
+
 ## v2.6.7 — 2026-12-30
 
 Fixes for settings being overwritten and for the app getting stuck. Release
