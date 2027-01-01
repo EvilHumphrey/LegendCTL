@@ -278,19 +278,25 @@ class ButtonSlot(Enum):
     Y = 0x08
     LB = 0x09
     RB = 0x0A
-    LT = 0x0B
-    RT = 0x0C
-    BACK = 0x0D
-    START = 0x0E
-    LS = 0x0F
-    RS = 0x10
+    BACK = 0x0B
+    START = 0x0C
+    LS = 0x0D
+    RS = 0x0E
+    LT = 0x0F
+    RT = 0x10
 
 
 class ControllerButtonTarget(Enum):
-    """Confirmed controller-button target values from 1.2.7 captures."""
+    """Controller-button target values.
 
-    LS = 0x09
-    RS = 0x0A
+    The numbers come from 1.2.7 captures. LT, RT, BACK, START, LS and RS were
+    first matched to the wrong ones. ZD's web app has this table, and pressing
+    extra buttons bound to 0x09, 0x0A, 0x17 and 0x18 gave LT, RT and the two
+    stick clicks on a real controller (2026-12-31).
+    """
+
+    LT = 0x09
+    RT = 0x0A
     UP = 0x0B
     RIGHT = 0x0C
     DOWN = 0x0D
@@ -301,10 +307,10 @@ class ControllerButtonTarget(Enum):
     Y = 0x12
     LB = 0x13
     RB = 0x14
-    LT = 0x15
-    RT = 0x16
-    BACK = 0x17
-    START = 0x18
+    BACK = 0x15
+    START = 0x16
+    LS = 0x17
+    RS = 0x18
 
 
 class MacroSlot(Enum):

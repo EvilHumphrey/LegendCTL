@@ -94,7 +94,7 @@ def _record(**overrides) -> LastAppliedRecord:
             sensitivity_left_8point=tuple(
                 SensitivityAnchor(i * 10, i * 10) for i in range(8)
             ),
-            # 01 00 TT remap with a real target (TT=0x0A -> RS): the codec
+            # 01 00 TT remap with a real target (TT=0x0A -> RT): the codec
             # validates the target value at decode, so 0x05 (not a button target)
             # would now be rejected on load.
             button_bindings={ButtonSlot.A: ButtonMapping(0x01, 0x00, 0x0A)},
@@ -334,6 +334,34 @@ class ControllerBindingTests(unittest.TestCase):
         self.assertIsNotNone(legacy)
         self.assertIsNone(legacy.controller_binding)
         self.assertIsNone(scoped)
+
+    def test_v2_button_names_become_what_was_really_sent(self) -> None:
+        payload = record_to_dict(_record(
+            failed_fields=("vibration", "binding_LT", "binding_RS", "binding_A"),
+            snapshot=_snap(back_paddle_bindings={
+                MacroSlot.M1: BackPaddleBinding(target=ControllerButtonTarget.LT),
+                MacroSlot.M2: BackPaddleBinding(target=ControllerButtonTarget.BACK),
+                MacroSlot.LM: BackPaddleBinding(target=ControllerButtonTarget.A),
+                MacroSlot.RM: BackPaddleBinding(target=None),
+            }),
+        ))
+        unchanged = record_from_dict(json.loads(json.dumps(payload)))
+        self.assertEqual(unchanged.failed_fields, ("vibration", "binding_LT", "binding_RS", "binding_A"))
+
+        payload["schema_version"] = 2
+        old = record_from_dict(json.loads(json.dumps(payload)))
+
+        self.assertEqual(old.failed_fields, ("vibration", "binding_BACK", "binding_RT", "binding_A"))
+        self.assertEqual(
+            {slot.name: binding.target for slot, binding in old.snapshot.back_paddle_bindings.items()},
+            {
+                "M1": ControllerButtonTarget.BACK,
+                "M2": ControllerButtonTarget.LS,
+                "LM": ControllerButtonTarget.A,
+                "RM": None,
+            },
+        )
+        self.assertEqual(old.controller_binding, unchanged.controller_binding)
 
     def test_cross_key_scope_is_not_comparable_and_is_suppressed(self) -> None:
         with TemporaryDirectory() as first_tmp, TemporaryDirectory() as second_tmp:

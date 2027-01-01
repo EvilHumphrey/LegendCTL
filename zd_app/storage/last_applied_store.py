@@ -18,7 +18,10 @@ Honesty notes (mirrors the apply pipeline's claims, never exceeds them):
   presented as on-device truth.
 * Storage is **best-effort** at the call sites: a write failure here must never
   affect an apply result (see ``AppShell._record_last_applied_safe``).
-* Schema v2 binds the record to the controller through an installation-keyed
+* Before schema v3, six buttons had the wrong names (LT was really Back, and
+  so on). Loading an older record gives its failed fields and extra buttons
+  the names of what was really sent.
+* Since schema v2 the record is bound to the controller through an installation-keyed
   HMAC of DeviceService's stable identifier. The raw identifier is never
   persisted. Legacy v1, unknown/mismatched v2, and unusable live identity all
   suppress the record; the screen never falls back to model-level evidence.
@@ -60,7 +63,19 @@ logger = logging.getLogger(__name__)
 
 
 LEGACY_SCHEMA_VERSION = 1
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+_SUPPORTED_SCHEMA_VERSIONS = (LEGACY_SCHEMA_VERSION, 2, SCHEMA_VERSION)
+# The name a button had before v3, and the button it really was. Slots and
+# targets were mixed up the same way.
+_BUTTON_NAMES_BEFORE_V3 = {
+    "LT": "BACK",
+    "RT": "START",
+    "BACK": "LS",
+    "START": "RS",
+    "LS": "LT",
+    "RS": "RT",
+}
+_BINDING_LABEL_PREFIX = "binding_"
 FILENAME = "last_applied.json"
 _HEX_64 = re.compile(r"[0-9a-f]{64}\Z")
 _HEX_12 = re.compile(r"[0-9a-f]{12}\Z")
@@ -127,7 +142,7 @@ def record_from_dict(payload: dict) -> LastAppliedRecord:
     if not isinstance(payload, dict):
         raise ValueError(f"last-applied record must be a JSON object, got {type(payload).__name__}")
     schema_version = payload.get("schema_version")
-    if schema_version not in (LEGACY_SCHEMA_VERSION, SCHEMA_VERSION):
+    if type(schema_version) is not int or schema_version not in _SUPPORTED_SCHEMA_VERSIONS:
         raise ValueError(
             f"unsupported last-applied schema_version: {schema_version!r}"
         )
@@ -144,7 +159,10 @@ def record_from_dict(payload: dict) -> LastAppliedRecord:
     if not isinstance(snapshot_payload, dict):
         raise ValueError("last-applied record has no snapshot object")
     binding = None
-    if schema_version == SCHEMA_VERSION:
+    if schema_version < 3:
+        failed_raw = [_failed_field_since_v3(label) for label in failed_raw]
+        snapshot_payload = _snapshot_since_v3(snapshot_payload)
+    if schema_version != LEGACY_SCHEMA_VERSION:
         binding = _binding_from_dict(payload.get("controller_binding"))
     return LastAppliedRecord(
         profile_name=profile_name,
@@ -154,6 +172,28 @@ def record_from_dict(payload: dict) -> LastAppliedRecord:
         snapshot=snapshot_from_dict(snapshot_payload),
         controller_binding=binding,
     )
+
+
+def _failed_field_since_v3(label: str) -> str:
+    name = label.removeprefix(_BINDING_LABEL_PREFIX)
+    if name == label:
+        return label
+    return _BINDING_LABEL_PREFIX + _BUTTON_NAMES_BEFORE_V3.get(name, name)
+
+
+def _snapshot_since_v3(snapshot: dict) -> dict:
+    """Rename extra-button targets. Everything else is stored by number."""
+
+    paddles = snapshot.get("back_paddle_bindings")
+    if not isinstance(paddles, dict):
+        return snapshot
+    renamed = {}
+    for slot, binding in paddles.items():
+        target = binding.get("target") if isinstance(binding, dict) else None
+        if isinstance(target, str):
+            binding = {**binding, "target": _BUTTON_NAMES_BEFORE_V3.get(target, target)}
+        renamed[slot] = binding
+    return {**snapshot, "back_paddle_bindings": renamed}
 
 
 def _binding_from_dict(payload: object) -> LastAppliedControllerBinding:

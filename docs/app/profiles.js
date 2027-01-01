@@ -1,12 +1,25 @@
 // Profiles and restore points. Both are kept in this browser, in the PC app's own
 // profile format, so files can move between the two. Nothing here talks to the
 // controller: loading one only gives the page values to show.
-import { FIELDS, LIGHT_MODES, NOTHING, PADDLES, RATES, RUMBLE_MODES, SLOTS, TARGETS, TRAVEL, ZONES } from './controller.js';
+import { FIELDS, LIGHT_MODES, NOTHING, PADDLES, RATES, RUMBLE_MODES, SLOTS, TARGETS, TRAVEL, ZONES, bind, mapping, plain } from './controller.js';
 
 const SIDES = ['left', 'right'];
 const MAX_POINTS = 30;
 const MAX_FILE = 2e7; // More than a browser keeps for one site, so any backup fits.
 const each = (list, f) => Object.fromEntries(list.map(f).filter(Boolean));
+
+// An extra button the way the PC app stores it, or undefined if that would lose something:
+// its format only has one controller button, and it always sends the same press length.
+function pcTarget(v) {
+  const t = v && plain(v)?.target;
+  return t === NOTHING ? null : TARGETS.includes(t) && same(v, bind({ target: t })) ? t.toUpperCase() : undefined;
+}
+// What the PC app's format has no room for. The PC app skips this part of a file.
+function webOnly(s) {
+  const buttons = each(SLOTS, (b, i) => { const v = s[`button.${b}`]; return v?.other && [i + 1, v.other]; });
+  const extra = each(PADDLES, p => { const v = s[`paddle.${p}`]; return v && pcTarget(v) === undefined && [p, v]; });
+  return Object.keys({ ...buttons, ...extra }).length ? { web_only: { buttons, extra_buttons: extra } } : {};
+}
 
 // The page's settings in the PC app's format. Settings that weren't read are left empty.
 export function toSnapshot(s) {
@@ -23,8 +36,9 @@ export function toSnapshot(s) {
     button_bindings: each(SLOTS, (b, i) => { const t = TARGETS.indexOf(s[`button.${b}`]); return t >= 0 && [i + 1, { target_kind: 1, target_low: 0, target_value: 9 + t }]; }),
     lighting_zones: each(ZONES, (_, i) => { const l = s[`light.${i}`]; return l && [i, { light_on: l.on, mode: LIGHT_MODES.indexOf(l.mode), brightness_byte: l.brightness, color: { r: l.color[0], g: l.color[1], b: l.color[2] } }]; }),
     motion_settings: null,
-    back_paddle_bindings: each(PADDLES, p => { const t = s[`paddle.${p}`]; return t && [p, { target: t === NOTHING ? null : t.toUpperCase() }]; }),
+    back_paddle_bindings: each(PADDLES, p => { const t = s[`paddle.${p}`] ? pcTarget(s[`paddle.${p}`]) : undefined; return t !== undefined && [p, { target: t }]; }),
     step_size: s.step ?? null,
+    ...webOnly(s),
   };
 }
 
@@ -59,24 +73,24 @@ export function fromSnapshot(p) {
   const buttons = table(p.button_bindings, SLOTS.map((_, i) => `${i + 1}`)), lights = table(p.lighting_zones, ZONES.map((_, i) => `${i}`)), extra = table(p.back_paddle_bindings, PADDLES);
   for (const [i, b] of SLOTS.entries()) put(`button.${b}`, buttons[i + 1], v => v.target_kind === 1 && v.target_low === 0 ? nth(TARGETS, v.target_value, 9) : wrong());
   for (const i of ZONES.keys()) put(`light.${i}`, lights[i], v => ({ on: v.light_on, mode: nth(LIGHT_MODES, v.mode), brightness: v.brightness_byte, color: [v.color.r, v.color.g, v.color.b] }));
-  for (const m of PADDLES) put(`paddle.${m}`, extra[m], v => v.target === null ? NOTHING : TARGETS.find(t => t.toUpperCase() === v.target));
+  for (const m of PADDLES) put(`paddle.${m}`, extra[m], v => bind({ target: v.target === null ? NOTHING : TARGETS.find(t => t.toUpperCase() === v.target) }));
+  const own = table(p.web_only, ['buttons', 'extra_buttons']), others = table(own.buttons, SLOTS.map((_, i) => `${i + 1}`)), macros = table(own.extra_buttons, PADDLES);
+  for (const [i, b] of SLOTS.entries()) put(`button.${b}`, others[i + 1], v => Array.isArray(v) && v.length === 3 && v.every(Number.isInteger) && !buttons[i + 1] ? mapping(...v) : wrong());
+  for (const m of PADDLES) put(`paddle.${m}`, macros[m], v => extra[m] || !Array.isArray(v.steps) || [v.click, v.loop].some(f => typeof f !== 'boolean') ? wrong() : !v.steps.length ? bind({ target: NOTHING }) : ({ steps: v.steps.map(({ key, hold, cycle, keyboard }) => ({ key, hold, cycle, keyboard })), click: v.click, loop: v.loop }));
   put('step', p.step_size, v => v);
   if (!Object.keys(s).length) throw new Error('No settings in it.');
   return s;
 }
 
 // What a saved profile would set on the controller whose settings are `now`.
-// `left` lists what can't be used there, and `kept` the buttons it leaves alone
-// because they do something LegendCTL couldn't put back.
+// `left` lists what can't be used there.
 export function fit(snapshot, now) {
-  const values = {}, left = [], kept = [];
+  const values = {}, left = [];
   for (const [k, v] of Object.entries(fromSnapshot(snapshot))) {
-    if (k.startsWith('paddle')) values[k] = v;
-    else if (now[k]?.other) kept.push(k);
-    else if (!now[k] || (k.startsWith('curve') && now[k].length !== v.length)) left.push(k);
+    if (!now[k] || (k.startsWith('curve') && now[k].length !== v.length)) left.push(k);
     else values[k] = k === 'polling' ? { usb: v.usb, wireless: now[k].wireless } : v; // Wireless rates aren't part of a profile.
   }
-  return { values, left, kept };
+  return { values, left };
 }
 
 const cleanName = v => typeof v === 'string' ? v.toWellFormed().replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, '').trim().slice(0, 64) : '';
@@ -95,8 +109,6 @@ function akin(a, b) {
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const withId = p => ({ ...p, id: crypto.randomUUID() });
 const noId = ({ id, ...p }) => p;
-// The controller can't report its extra buttons, so a restore point never has any.
-const asPoint = p => ({ ...p, snapshot: { ...p.snapshot, back_paddle_bindings: {} } });
 function unique(name, list) {
   const taken = new Set(list.map(p => p.name.toLowerCase()));
   for (let n = 1; ; n++) {
@@ -155,11 +167,13 @@ export const profiles = {
 
 export const points = {
   all: () => load().points,
-  get: id => { const list = load().points; return asPoint(list[find(list, id)]); },
+  get: id => { const list = load().points; return list[find(list, id)]; },
   // Called right before a change is sent. The newest ones are kept.
   add(name, settings) {
-    const all = load(), p = withId(asPoint(make(name, settings)));
-    if (all.points[0] && same(all.points[0].snapshot, p.snapshot)) return;
+    const all = load(), p = withId(make(name, settings));
+    // Two of the controller's profiles can be the same, and each needs its own.
+    const which = q => q.name.match(/^Profile \d,/)?.[0];
+    if (all.points[0] && same(all.points[0].snapshot, p.snapshot) && which(all.points[0]) === which(p)) return;
     all.points = [p, ...all.points].slice(0, MAX_POINTS);
     save(all);
   },
@@ -176,15 +190,12 @@ export async function importFile(file) {
   let j;
   try { j = JSON.parse(await file.text()); } catch { throw new Error('It isn’t a LegendCTL file.'); }
   let found = [], old = [];
-  const alone = j?.kind === 'zd_restore_point';
   if (j?.kind === 'legendctl_backup' && j.schema_version === 1 && Array.isArray(j.profiles) && Array.isArray(j.restore_points)) [found, old] = [j.profiles, j.restore_points];
-  else if (alone && [1, 2].includes(j.schema_version) && j.snapshot) found = [{ schema_version: 1, name: j.title, created_at: j.created_at, snapshot: j.snapshot }];
+  else if (j?.kind === 'zd_restore_point' && [1, 2].includes(j.schema_version) && j.snapshot) found = [{ schema_version: 1, name: j.title, created_at: j.created_at, snapshot: j.snapshot }];
   else if (j?.schema_version === 1 && j.kind === undefined && j.snapshot) found = [j];
   else throw new Error('It isn’t a LegendCTL file.');
   try {
     [found, old] = [found, old].map(l => l.map(tidy));
-    if (alone) found = found.map(asPoint);
-    old = old.map(asPoint);
     for (const p of [...found, ...old]) fromSnapshot(p.snapshot); // Something has to be left.
   } catch { throw new Error('It has settings this controller doesn’t have.'); }
 
