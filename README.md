@@ -231,7 +231,7 @@ bindings are reported as sent, not verified):
   says plainly when a value is "Not set in LegendCTL" instead of inventing one.
   **Known issue up to v2.6.7:** six buttons have each other's names in the Windows
   app. LT sets Back, RT sets Start, Back sets LS, Start sets RS, LS sets LT and RS
-  sets RT. It's fixed in the source and will be in the next release
+  sets RT. It's fixed in v2.6.8
 - Wrapper profiles: save / apply / delete profile-scoped controller settings,
   with optional polling-rate and step-size capture
 
