@@ -35,6 +35,7 @@ main { display: flex; flex-direction: column; min-width: 0; height: 100vh }
 
 #page { flex: 1; overflow: auto; scrollbar-width: thin; padding: 6px var(--gut) 20px }
 #page > * { max-width: 860px }
+#page > [inert] { opacity: .5 }
 .row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 322px); gap: 20px; align-items: center; padding: 11px 0; border-bottom: 1px solid var(--line); min-height: 62px }
 .row:last-child { border: 0 }
 .row > :last-child { text-align: right }
@@ -78,7 +79,7 @@ input[type=number] { font: inherit; color: var(--ink); background: var(--bg); bo
 .card:hover { background: #ebebee }
 .card b { font-weight: 600 }
 .card[aria-pressed=true] { box-shadow: inset 0 0 0 2px var(--acc) }
-.tag { height: 18px; display: flex; align-items: center; gap: 6px }
+.tag { min-height: 18px; display: flex; align-items: center; gap: 6px }
 .tag.on::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #1e9e50 }
 .using { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 32px; margin: 12px 0 8px }
 
