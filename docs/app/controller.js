@@ -407,10 +407,10 @@ export class Controller {
     sides('curve', this.#link.curve8 ? { left, right } : old);
     for (let z = 0; z < ZONES.length; z++) s[`light.${z}`] = await step(this.#read('lighting', z, on));
     for (const [i, name] of SLOTS.entries()) s[`button.${name}`] = await step(this.#read('button', i + 1, on));
-    // Firmware that doesn't answer about one extra button won't about the others either.
-    for (const [i, name] of PADDLES.entries()) s[`paddle.${name}`] = await step(s['paddle.M1'] === null ? null : this.#readPaddle(i, on));
-    // What the ZD app can set and this page only shows. Older firmware may not answer, so ask once.
+    // Older firmware may not answer about these, so until one does, ask about the rest only once.
     const once = { ...on, attempts: 1, timeout: PROBE_TIMEOUT };
+    for (const [i, name] of PADDLES.entries()) s[`paddle.${name}`] = await step(this.#readPaddle(i, !i || PADDLES.slice(0, i).some(p => s[`paddle.${p}`]) ? on : once));
+    // What the ZD app can set and this page only shows.
     for (const name of ['swap', 'motion', 'sleep']) s[name] = await step(this.#read(name, null, once));
     s.turbo = {};
     for (const [i, name] of SLOTS.entries()) s.turbo[name] = await step(s.turbo.Up === null ? null : this.#read('turbo', i + 1, once));

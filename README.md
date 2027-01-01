@@ -48,7 +48,7 @@ settings as the Windows app, keeps profiles and restore points in your browser, 
 
 - **Before you start:** plug in only one controller by USB, on firmware 1.18 or newer, and close the ZD app and the LegendCTL Windows app.
   Chrome shows the page only the controllers you've allowed, so it may not notice a second one.
-- **Settings only change when you press Apply.** It then reads each setting back. A restore point is saved first.
+- **Settings only change when you press Apply.** Switching profiles happens right away. Apply then reads each setting back. A restore point is saved first.
 - **All four profiles on the controller** are on the first page: switch to one, edit it, or load a saved one into it.
   They're the same four the ZD app shows, so you can use both, one at a time.
 - **Extra buttons (M1–M4, LM, RM, LK, RK)** show what they're set to, and can have a press length and a gap in milliseconds.
@@ -56,8 +56,10 @@ settings as the Windows app, keeps profiles and restore points in your browser, 
   macros, keys and combos.
 - **Network:** your browser loads the page's own files from GitHub Pages, and checks for newer ones when you open it. The page sends
   your settings nowhere, and its content policy blocks other connections. Everything below about zero network calls is about the Windows app.
-- **It's new.** It has been tried on one real controller, on firmware 1.24. Every kind of setting it can change was changed, read back
-  and put back there. For the extra buttons and the profile switch, that was the page's controller code running outside the browser.
+- **It's new.** It has been tried on one real controller, on firmware 1.24. An earlier version of this page changed
+  every kind of setting it had there, apart from the extra buttons and the 3-point curves of older firmware, read them back and
+  put them back. The new parts, switching profiles and the extra buttons, were tried on the same controller with the page's
+  controller code running outside the browser. The new page itself hasn't been tried in Chrome with a real controller yet.
   The Windows app is still here and has live stick testing, which the web version doesn't.
 - The code is in [`docs/app`](docs/app), as readable files with no build step.
 

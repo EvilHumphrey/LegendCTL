@@ -1,5 +1,5 @@
 import { Controller, DEVICE_FILTER, FIELDS, FRONT, LIGHT_MODES, MAX_PRESS, NOTHING, PADDLES, PROFILES, RATES, RUMBLE_MODES, SLOTS, TARGETS, TRAVEL, ZONES, bind, changes, describe, pickInterface, plain, putBackField, same } from './controller.js';
-import { asFile, backup, fit, importFile, points, profiles } from './profiles.js';
+import { fromSnapshot, asFile, backup, fit, importFile, points, profiles } from './profiles.js';
 import { createScene } from './scene.js';
 
 const $ = id => document.getElementById(id);
@@ -99,7 +99,7 @@ const VIEWS = {
         <select data-more="${esc(p.id)}" aria-label="More for ${esc(p.name)}"><option value="" hidden>More</option><option value="rename">Rename</option><option value="replace">Replace with what’s on screen</option><option value="save">Save as a file</option><option value="remove">Delete</option></select></div>`}</form>`).join('') +
       (undoable ? row(esc(undoable.what), '', '<button class="btn" data-do="restore">Bring it back</button>') : '') +
       `<h2>Restore points</h2><p class="dim sm">Saved in this browser before each change. The name says which profile it was. Loading one puts it into ${nth(editing)}.</p>` +
-      (old.length ? old.slice(0, allPoints ? old.length : 5).map(p => row(esc(p.name), when(p.created_at), `<button class="btn" data-do="point" data-id="${esc(p.id)}" aria-label="Load the settings from ${when(p.created_at)}">Load</button>`)).join('') : row('None yet', '', '')) +
+      (old.length ? old.slice(0, allPoints ? old.length : 5).map(p => row(esc(p.name), when(p.created_at) + (/^Profile \d,/.test(p.name) ? '' : '. From an older version of this page, so it’s Profile 1 without the extra buttons'), `<button class="btn" data-do="point" data-id="${esc(p.id)}" aria-label="Load the settings from ${when(p.created_at)}">Load</button>`)).join('') : row('None yet', '', '')) +
       (old.length > 5 && !allPoints ? row('', '', `<button class="btn" data-do="points">Show all ${old.length}</button>`) : '') +
       '<h2>Files</h2>' + row('Import', 'A backup, or profiles and restore points from the PC app. Its profiles are in %APPDATA%\\ZDUltimateLegend\\wrapper_profiles', '<button class="btn" data-do="import">Choose files</button>') +
       row('Back up', 'Puts all your profiles and restore points in one file. Clearing Chrome’s site data deletes the ones kept here', '<button class="btn" data-do="backup">Save backup</button>');
@@ -187,7 +187,7 @@ function sync() {
   const n = edited().length, working = !!busy;
   $('page').inert = busy === 'apply' || busy === 'check';
   $('note').replaceChildren(...(busy === 'apply' ? [progress] : n && !notes.length ? [`${n} ${n === 1 ? 'change' : 'changes'} not applied yet.`] :
-    notes.length ? notes : [ready ? `This is what ${nth(editing)} has now.` : 'Nothing changes on your controller until you press Apply.']).map(t => Object.assign(document.createElement('div'), { textContent: t })));
+    notes.length ? notes : [ready ? `This is what ${nth(editing)} has now.` : 'Your settings only change when you press Apply.']).map(t => Object.assign(document.createElement('div'), { textContent: t })));
   $('again').hidden = !ready || !!n || busy === 'apply';
   $('back').hidden = !ready || !!n || !previous || busy === 'apply';
   $('undo').hidden = $('apply').hidden = !ready || !(n || busy === 'apply');
@@ -212,6 +212,7 @@ function profilesOnController() {
   const use = $('page').querySelector('[data-do=use]');
   if (!use) return;
   $('using').textContent = `You’re editing ${nth(editing)}${inUse === null ? '. The controller didn’t say which one it’s using.' : inUse === editing ? ', the one in use.' : `. The controller is using ${nth(inUse)}.`}`;
+  if (inUse !== editing) $('using').textContent += ` “Use ${nth(editing)}” switches it right away.`;
   use.textContent = `Use ${nth(editing)}`;
   use.style.visibility = inUse === editing ? 'hidden' : 'visible';
   use.disabled = !!busy;
@@ -485,14 +486,17 @@ function keep(what, id, name) {
   notes = [];
   renaming = null;
   try {
+    const unread = [...FIELDS.keys()].filter(k => draft[k] === null);
     const p = what === 'add' ? null : (what === 'point' ? points : profiles).get(id);
-    if (what === 'add') notes = [`Saved “${profiles.add(name, draft)}”.`];
+    if (what === 'add') notes = [`Saved “${profiles.add(name, draft)}”.`, unread.length ? `${list(unread)} couldn’t be read, so ${unread.length > 1 ? 'they aren’t' : 'it isn’t'} in it.` : ''].filter(Boolean);
     else if (what === 'load') loadSaved(p);
     else if (what === 'point') loadSaved({ ...p, name: when(p.created_at) });
     else if (what === 'ask') renaming = id;
     else if (what === 'rename') profiles.rename(id, name);
     else if (what === 'save') download(`${fileName(p.name)}.json`, asFile(p));
-    else if (what === 'replace') undoable = { what: `Replaced “${p.name}”`, p, after: profiles.replace(id, draft) };
+    else if (what === 'replace' && unread.some(k => fromSnapshot(p.snapshot)[k] !== undefined)) { // It would lose those.
+      notes = [`“${p.name}” wasn’t replaced, because it has settings that couldn’t be read from ${nth(editing)}: ${list(unread.filter(k => fromSnapshot(p.snapshot)[k] !== undefined))}. Press Read again and try once more, or save a new one.`];
+    } else if (what === 'replace') undoable = { what: `Replaced “${p.name}”`, p, after: profiles.replace(id, draft) };
     else if (what === 'remove') { profiles.remove(id); undoable = { what: `Deleted “${p.name}”`, p }; }
   } catch (e) { notes = [e.name === 'QuotaExceededError' ? 'This browser has no room left for that. Back up your profiles, then delete some.' : `That didn’t work. ${e.message}`]; }
   render();
@@ -536,7 +540,9 @@ async function check() {
   busy = 'check';
   notes = [];
   sync();
-  const d = device, p = pad, latest = {};
+  const d = device, p = pad;
+  // Starts out unknown, in case a read gives up before getting to everything.
+  const latest = Object.fromEntries(Object.entries(settings).map(([k, v]) => [k, k === 'profile' ? v : k === 'turbo' ? Object.fromEntries(Object.keys(v).map(b => [b, null])) : null]));
   const known = o => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== null));
   // What any of the reads got. Something none of them could read isn't shown as if it were known.
   // One full read as text, or null if any part of it is missing.

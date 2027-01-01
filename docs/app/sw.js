@@ -1,5 +1,5 @@
 // Fresh files when they're reachable, the saved copy when they aren't.
-const CACHE = 'legendctl-5';
+const CACHE = 'legendctl-6';
 const FILES = ['./', 'index.html', 'app.css', 'app.js', 'controller.js', 'profiles.js', 'scene.js', 'pad.js', 'manifest.webmanifest',
   'vendor/three.module.min.js', 'fonts/inter-Regular.woff2', 'fonts/inter-SemiBold.woff2', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));
