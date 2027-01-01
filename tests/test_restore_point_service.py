@@ -3261,6 +3261,25 @@ class VerifyAppliedSnapshotTests(unittest.TestCase):
                 verify_applied_snapshot(applied, _verify_snapshot(button_bindings=read)), expected
             )
 
+    def test_a_light_missing_from_the_readback_is_unverifiable(self) -> None:
+        home, other = list(LightingZone)[:2]
+        sent = LightingSettings(
+            light_on=True,
+            mode=LightingMode.ALWAYS_ON,
+            brightness_byte=100,
+            color=RgbColor(1, 2, 3),
+        )
+        applied = _verify_snapshot(lighting_zones={home: sent, other: sent})
+        names = {zone: f"lighting_zones[{zone.name}]" for zone in (home, other)}
+        for read, expected in (
+            ({}, ([], [names[home], names[other]])),
+            ({other: sent}, ([], [names[home]])),
+            ({other: replace(sent, light_on=False)}, ([names[other]], [names[home]])),
+        ):
+            self.assertEqual(
+                verify_applied_snapshot(applied, _verify_snapshot(lighting_zones=read)), expected
+            )
+
     def test_readable_collection_value_differs_is_mismatched(self) -> None:
         applied = _verify_snapshot(
             button_bindings={ButtonSlot.A: ButtonMapping(0, 0, 0)}

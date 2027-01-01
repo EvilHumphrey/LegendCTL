@@ -16,6 +16,7 @@ import dearpygui.dearpygui as dpg
 from tests.r2_shell_test_helpers import make_shell
 from zd_app import i18n
 from zd_app.models import WrapperProfile
+from zd_app.services.device_service import DeviceService
 from zd_app.services.settings_apply_coordinator import ApplyFailure, ApplyResult
 from zd_app.ui import app_shell as app_shell_module
 from zd_app.services.settings_service import (
@@ -41,7 +42,11 @@ from zd_app.services.settings_service import (
     VibrationSettings,
 )
 from zd_app.services.write_verification import all_unverified_outcomes, summarize_field_outcomes
-from zd_app.storage.wrapper_profile_store import WrapperProfileStore, slugify
+from zd_app.storage.wrapper_profile_store import (
+    WrapperProfileError,
+    WrapperProfileStore,
+    slugify,
+)
 from zd_app.ui import safe_import_badges
 from zd_app.ui.safe_import_badges import BadgeKind
 from zd_app.ui import safe_import_model as model
@@ -1232,10 +1237,11 @@ class ModalThreadDeferralTests(_DpgTestCase):
         self._drain_swap(shell)
 
         recorded: list[str] = []
-        shell.device_service.record_apply_result.side_effect = (
-            lambda *a, **k: recorded.append("status")
-        )
         with patch.object(
+            shell,
+            "_record_settings_apply_result",
+            side_effect=lambda *a, **k: recorded.append("status"),
+        ), patch.object(
             shell,
             "_refresh_footer_profile_combo",
             side_effect=lambda **kw: recorded.append("footer"),
@@ -1915,6 +1921,42 @@ class ApplyVerifyTests(_DpgTestCase):
         )
         shell._supersede_slider_writes.assert_not_called()
         self.assertEqual(shell.last_controller_snapshot, before)
+        shell.device_service.record_apply_result.assert_not_called()
+
+    def _assert_import_keeps_the_last_write(self, prepare, *, to_controller: bool) -> None:
+        shell, applied = self._apply_shell()
+        service = DeviceService()
+        service.record_apply_result(True, "the last write")
+        written_at = service.state.last_apply_time
+        shell.device_service = service
+        prepare(shell)
+        logged = len(service.event_log)
+        shell.safe_import_apply(apply_to_controller=to_controller)
+        self.assertEqual(applied, {})
+        self.assertEqual(service.last_apply_result, "the last write")
+        self.assertEqual(service.state.last_apply_time, written_at)
+        self.assertEqual(service.state.data_freshness, "write_success")
+        # It's still logged.
+        self.assertGreater(len(service.event_log), logged)
+
+    @staticmethod
+    def _save_fails(shell) -> None:
+        shell.wrapper_profile_store.save_new.side_effect = WrapperProfileError("full")
+
+    def test_import_without_a_restore_point_keeps_the_last_write(self) -> None:
+        def no_restore_point(shell) -> None:
+            shell._create_safe_import_restore_point = MagicMock(return_value=None)
+
+        self._assert_import_keeps_the_last_write(no_restore_point, to_controller=True)
+
+    def test_import_that_cannot_save_before_applying_keeps_the_last_write(self) -> None:
+        self._assert_import_keeps_the_last_write(self._save_fails, to_controller=True)
+
+    def test_plain_save_keeps_the_last_write(self) -> None:
+        self._assert_import_keeps_the_last_write(lambda shell: None, to_controller=False)
+
+    def test_plain_save_that_fails_keeps_the_last_write(self) -> None:
+        self._assert_import_keeps_the_last_write(self._save_fails, to_controller=False)
 
     def test_failed_apply_keeps_legacy_sent_and_skips_readback(self) -> None:
         shell = make_shell(settings_service=MagicMock())

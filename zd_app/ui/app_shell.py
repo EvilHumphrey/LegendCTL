@@ -9209,7 +9209,7 @@ class AppShell:
             except WrapperProfileError as exc:
                 safe_import.close_modals()
                 self._record_settings_apply_result(
-                    False, t("safe_import.error.save_failed", reason=exc)
+                    None, t("safe_import.error.save_failed", reason=exc)
                 )
                 self.refresh_shell()
                 return
@@ -9412,7 +9412,7 @@ class AppShell:
             if state == "save_failed":
                 safe_import.close_modals()
                 self._record_settings_apply_result(
-                    False, t("safe_import.error.save_failed", reason=save_error)
+                    None, t("safe_import.error.save_failed", reason=save_error)
                 )
                 self.refresh_shell()
                 return
@@ -9471,12 +9471,13 @@ class AppShell:
             message = self._with_sensitivity_downgrade_notice(
                 message, apply_result
             )
-        sent_nothing = (
+        # Saving the profile isn't a write to the controller.
+        wrote = (
             apply_to_controller
             and apply_result is not None
-            and self._sent_nothing(apply_result)
+            and not self._sent_nothing(apply_result)
         )
-        self._record_settings_apply_result(None if sent_nothing else True, message)
+        self._record_settings_apply_result(True if wrote else None, message)
         self._refresh_footer_profile_combo(selected_name=name)
         self.rebuild_current_screen()
         apply_failed = (
@@ -9566,7 +9567,7 @@ class AppShell:
         """Render the Safe Import fail-closed outcome after a missing checkpoint."""
 
         self._record_settings_apply_result(
-            False,
+            None,
             t("safe_import.apply.aborted_no_restore_point"),
         )
         self.rebuild_current_screen()
