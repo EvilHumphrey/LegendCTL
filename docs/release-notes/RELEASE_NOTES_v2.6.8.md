@@ -20,9 +20,9 @@ So binding an extra button to LT made it press Back. The names are right now.
 
 - **Extra buttons (M1–M4, LM, RM, LK, RK) in a saved profile are kept by name.**
   If you chose a button by trying it until it worked, the profile may now do
-  something else. When you apply or import a profile that may have the old names,
-  LegendCTL says which extra buttons to check. It doesn't change the profile.
-  Fix what's wrong and save the profile again.
+  something else. For a profile that may have the old names, LegendCTL says which
+  extra buttons to check: Safe Import before you apply it, and Apply afterwards.
+  It doesn't change the profile. Fix what's wrong and save the profile again.
 - **Older restore points** get the names of what was really sent, so restoring
   one sends the same thing as before.
 - The 16 ordinary buttons are kept by number. A saved profile still sends the
@@ -34,16 +34,19 @@ So binding an extra button to LT made it press Back. The names are right now.
   can't put these back, so Apply, Restore, Retry and Safe Import now look at each
   ordinary button before writing it. If it holds one of these, it's left as it
   is and the result names it. To replace it, set it in the Buttons tab.
-- **Saved profiles and restore points with such a button.** LegendCTL used to
-  save these in a form it couldn't open again. Now those buttons are left out,
-  and saving a profile says which ones.
+- **Saved profiles and restore points with such a button.** A macro or keyboard
+  key made a file LegendCTL couldn't open again, and a combo was saved as just one
+  of its buttons. Now all three are left out, and saving a profile says which
+  buttons that was. If nothing LegendCTL can restore could be read, it doesn't
+  create a restore point.
 - **Settings that couldn't be read back.** After an Apply, Restore or Safe
   Import, a button or light that didn't answer was reported as having a different
   value, though none was read. It now counts as not confirmed.
-- **Results when nothing was written.** An Apply, Retry or Safe Import that
-  leaves everything alone, or loses the controller before it tries its first
-  setting, is no longer recorded as a write. Neither is a Safe Import that only
-  saves the profile, can't save it, or can't make its restore point.
+- **Results when nothing was written.** The compatibility report keeps the
+  previous write result when an Apply, Retry or Safe Import leaves everything
+  alone, or loses the controller before it tries its first setting. It also keeps
+  it when a Safe Import only saves the profile, can't save it, or can't make its
+  restore point.
 - **The button editor** no longer fills in an action from before a refresh that
   couldn't read the button. If there's nothing to fill in, choose an action
   first.
@@ -61,16 +64,20 @@ So binding an extra button to LT made it press Back. The names are right now.
   stops looking after two failed reads in a row or about three seconds, and the
   buttons after that are treated the same way.
 - A profile or restore point saved by an earlier version while an ordinary button
-  had a macro, keyboard key or combo still doesn't open.
+  had a macro or keyboard key still doesn't open. One saved with a button combo may
+  open, but has only one of the combo's buttons, and the other can't be recovered
+  from the file.
 
 ## What was tested
 
 On one real controller with firmware 1.24, a macro, a keyboard key and a button
-combo were put on three ordinary buttons. Applying, retrying and restoring left
-all three in place and named them, and a saved restore point left them out. The
-macro was an empty one, so this shows that the button was left alone, not that a
-macro plays. Safe Import uses the same code to apply settings, but wasn't tried
-with a macro on that controller. The other fixes are covered by automated tests.
+combo were put on three ordinary buttons. Apply left all three in place and named
+them. Retry and Restore left them in place too, each with the macro button among
+the settings it was asked to change. A saved restore point left all three out and
+opened again. The macro was an empty one, so this shows that the button was left
+alone, not that a macro plays. Safe Import uses the same code to apply settings,
+but wasn't tried with a macro on that controller. The other fixes are covered by
+automated tests.
 
 As before, a completed write means Windows accepted it, not that the controller
 confirmed it. Extra-button bindings are reported as sent, not verified.
