@@ -502,6 +502,9 @@ function loadSaved(p) {
   draft = { ...structuredClone(settings), ...values };
   notes = [edited().length ? `Loaded “${p.name}”. Press Apply to change ${brief(edited())} in ${nth(editing)}.` :
     left.length ? `Nothing in “${p.name}” to change here.` : `Everything in “${p.name}” is the same as what ${nth(editing)} has now.`];
+  // An update cut short can leave the last version's profiles.js, which hasn't got this, for offline use.
+  const odd = (profiles.renamed?.(p) ?? []).filter(m => edited().includes(`paddle.${m}`));
+  if (odd.length) notes.push(`“${p.name}” may be from before some button names were fixed, so ${words(odd)} may do something else than when you saved it. Check ${odd.length === 1 ? 'it' : 'them'} on the Buttons page before you apply.`);
   if (left.length) notes.push(`Left alone: ${list(left)}. This controller keeps ${left.length === 1 ? 'it' : 'them'} differently, or it couldn’t be read.`);
 }
 function download(name, data) {
@@ -601,7 +604,7 @@ async function check() {
   } finally {
     busy = '';
     if (device === d && settings) refresh(latest); // Don't go on showing something older than what was just read.
-    if (state === 'ready') render();
+    if (state === 'ready') render(); else sync(); // Unplugged: make the page usable again.
     replaced();
   }
 }

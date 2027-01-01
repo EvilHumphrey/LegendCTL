@@ -82,6 +82,11 @@ export function fromSnapshot(p) {
   return s;
 }
 
+// The extra buttons whose saved name may have meant another button when it was saved: these six had each
+// other's names before. Those saved with today's names have `button_names: 2`, only where it matters, since the
+// PC app says it doesn't know it. A button saved with its codes, in web_only, always means the same.
+const renamed = p => p.button_names === 2 ? [] : PADDLES.filter(m => ['LT', 'RT', 'BACK', 'START', 'LS', 'RS'].includes(p.snapshot.back_paddle_bindings?.[m]?.target));
+
 // What a saved profile would set on the controller whose settings are `now`.
 // `left` lists what can't be used there.
 export function fit(snapshot, now) {
@@ -96,9 +101,13 @@ export function fit(snapshot, now) {
 const cleanName = v => typeof v === 'string' ? v.toWellFormed().replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, '').trim().slice(0, 64) : '';
 const time = v => typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? new Date(v).toISOString() : new Date().toISOString();
 // Rebuilt from the parts we know, so nothing else in a file is ever kept.
-const tidy = p => p.schema_version !== 1 ? wrong() : ({ schema_version: 1, name: cleanName(p.name) || 'Imported profile', description: cleanName(p.description), created_at: time(p.created_at),
-  last_modified_at: time(p.last_modified_at ?? p.created_at), snapshot: toSnapshot(fromSnapshot(p.snapshot)) });
-const make = (name, settings, description = '') => tidy({ schema_version: 1, name, description, snapshot: toSnapshot(settings) });
+const tidy = p => {
+  if (p.schema_version !== 1) wrong();
+  const snapshot = toSnapshot(fromSnapshot(p.snapshot)), sure = !renamed(p).length; // A code can become a name here.
+  return { schema_version: 1, name: cleanName(p.name) || 'Imported profile', description: cleanName(p.description), created_at: time(p.created_at),
+    last_modified_at: time(p.last_modified_at ?? p.created_at), snapshot, ...(sure && renamed({ snapshot }).length && { button_names: 2 }) };
+};
+const make = (name, settings, description = '') => tidy({ schema_version: 1, name, description, button_names: 2, snapshot: toSnapshot(settings) });
 
 // Whether two names differ only by the numbers `unique` adds, which can cut a long name short.
 function akin(a, b) {
@@ -107,6 +116,7 @@ function akin(a, b) {
   return x === y;
 }
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const sameSettings = (p, q) => same(p.snapshot, q.snapshot) && same(renamed(p), renamed(q));
 const withId = p => ({ ...p, id: crypto.randomUUID() });
 const noId = ({ id, ...p }) => p;
 function unique(name, list) {
@@ -131,6 +141,7 @@ function save(all) {
 const find = (list, id) => { const i = list.findIndex(p => p.id === id); if (i < 0) throw new Error('It was deleted in another tab.'); return i; };
 
 export const profiles = {
+  renamed,
   all: () => load().profiles,
   get: id => { const list = load().profiles; return list[find(list, id)]; },
   add(name, settings) {
@@ -173,7 +184,7 @@ export const points = {
     const all = load(), p = withId(make(name, settings));
     // Two of the controller's profiles can be the same, and each needs its own.
     const which = q => q.name.match(/^Profile \d,/)?.[0];
-    if (all.points[0] && same(all.points[0].snapshot, p.snapshot) && which(all.points[0]) === which(p)) return;
+    if (all.points[0] && sameSettings(all.points[0], p) && which(all.points[0]) === which(p)) return;
     all.points = [p, ...all.points].slice(0, MAX_POINTS);
     save(all);
   },
@@ -204,7 +215,7 @@ export async function importFile(file) {
   // one in the file, so twins in a backup both come back.
   const here = [...all.profiles];
   for (const alike of [(p, q) => p.name === q.name, (p, q) => akin(p.name, q.name)]) found = found.filter(p => {
-    const i = here.findIndex(q => alike(p, q) && same(p.snapshot, q.snapshot));
+    const i = here.findIndex(q => alike(p, q) && sameSettings(p, q));
     if (i >= 0) here.splice(i, 1);
     return i < 0;
   });
@@ -213,7 +224,7 @@ export async function importFile(file) {
     all.profiles.push(withId(p));
     added.push(p.name);
   }
-  const fresh = old.filter(p => !all.points.some(q => q.created_at === p.created_at && same(q.snapshot, p.snapshot)));
+  const fresh = old.filter(p => !all.points.some(q => q.created_at === p.created_at && sameSettings(q, p)));
   all.points = [...all.points, ...fresh.map(withId)].sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, MAX_POINTS);
   const count = all.points.filter(p => !is.has(p.id)).length;
   if (added.length || count) save(all);
