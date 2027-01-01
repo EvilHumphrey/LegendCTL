@@ -470,6 +470,27 @@ class RestoreShellSnapshotHandoffTests(unittest.TestCase):
                 shell.device_service.record_apply_result.assert_called_once()
                 self.assertIs(shell.device_service.record_apply_result.call_args.args[0], success)
 
+    def test_a_restore_that_wrote_nothing_keeps_its_footer_and_the_last_write(self) -> None:
+        shell, service, values = self.footer_shell()
+        before = shell.device_service.last_apply_result
+        service.restore.return_value = self.restore_result(
+            self.new, label=RestoreResultLabel.RESTORE_FAILED, attempted=0, fields=(),
+            wrote_succeeded=0, write_failed=0, verified_matched=0, could_not_verify=0,
+            mismatched=0, kept_bindings=("A",),
+        )
+        restore_points._execute_restore(shell)
+        expected = t("restore_points.result.footer", status=t("restore_points.result.header.nothing_written"), matched=0, attempted=0)
+        self.assertEqual(values["footer_status_text"], expected)
+        self.refresh_after_banner_expires(shell)
+        self.assertEqual(values["footer_status_text"], expected)
+        self.assertEqual(values["bottom_apply_result"], expected)
+        shell.device_service.record_apply_result.assert_not_called()
+        self.assertIs(shell.device_service.last_apply_result, before)
+        # A later write's result takes over.
+        shell.device_service.last_apply_result = "OK: later"
+        self.refresh_after_banner_expires(shell)
+        self.assertEqual(values["footer_status_text"], "OK: later")
+
     def test_restore_exception_replaces_canonical_footer_with_failure(self) -> None:
         shell, service, values = self.footer_shell()
         service.restore.side_effect = RuntimeError("fixture partial-write exception")

@@ -31,9 +31,12 @@ from tests.test_app_shell_hid_busy_guard import (
     _RecordingService,
     _capture_widget_state,
 )
-from zd_app.models import AppSettings, DeviceState
+from zd_app.models import AppSettings, DeviceState, WrapperProfile
 from zd_app.services.settings_apply_coordinator import ApplyFailure, ApplyResult
 from zd_app.services.settings_service import (
+    ButtonSlot,
+    ButtonMapping,
+    ControllerButtonTarget,
     PollingRate,
     SensitivityAnchor,
     SettingsService,
@@ -497,7 +500,7 @@ class SafeImportRecordingTests(unittest.TestCase):
                 _RecordingService(empty_snapshot()), last_applied_store=store
             )
             shell._safe_import_result = SimpleNamespace(
-                profile=SimpleNamespace(snapshot=empty_snapshot(step_size=99)),
+                profile=WrapperProfile("Import", empty_snapshot(step_size=99)),
                 generated_name="Imported Profile",
                 audit=SimpleNamespace(),
                 categories={},
@@ -536,7 +539,7 @@ class SafeImportRecordingTests(unittest.TestCase):
                 _RecordingService(empty_snapshot()), last_applied_store=store
             )
             shell._safe_import_result = SimpleNamespace(
-                profile=SimpleNamespace(snapshot=empty_snapshot()),
+                profile=WrapperProfile("Import", empty_snapshot()),
                 generated_name="Imported Profile",
                 audit=SimpleNamespace(),
                 categories={},
@@ -631,6 +634,42 @@ class RetryRecordUpdateTests(unittest.TestCase):
                 _capture_widget_state(lambda: shell._retry_failed_settings(failures))
             record = store.load()
         self.assertEqual(record.failed_fields, ())
+
+    def test_button_left_alone_on_retry_leaves_the_recorded_profile(self) -> None:
+        bindings = {
+            slot: ButtonMapping.controller_button(ControllerButtonTarget.X)
+            for slot in (ButtonSlot.A, ButtonSlot.B)
+        }
+        failure = ApplyFailure(
+            setting_label="binding_A",
+            error="write failed",
+            is_transient=True,
+            retry_fn=lambda: None,
+        )
+        with TemporaryDirectory() as tmp:
+            store = LastAppliedStore(base_dir=tmp)
+            store.save_for_controller(
+                LastAppliedRecord(
+                    profile_name="race day",
+                    applied_at=utc_now_iso_z(),
+                    include_device=True,
+                    failed_fields=("binding_A",),
+                    snapshot=empty_snapshot(button_bindings=bindings),
+                ),
+                _UNIT_A,
+            )
+            shell = _make_shell(
+                _RecordingService(empty_snapshot()), last_applied_store=store
+            )
+            shell._update_last_applied_after_retry_safe(
+                [failure],
+                ApplyResult(kept_bindings=("A",)),
+                controller_stable_identifier=_UNIT_A,
+            )
+            record = store.load()
+        self.assertEqual(record.failed_fields, ())
+        self.assertEqual(record.kept_bindings, ("A",))
+        self.assertEqual(set(record.snapshot.button_bindings), {ButtonSlot.B})
 
     def test_retry_without_record_is_a_quiet_no_op(self) -> None:
         with TemporaryDirectory() as tmp:

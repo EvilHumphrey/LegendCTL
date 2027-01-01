@@ -440,6 +440,15 @@ def attempted_fields_from_snapshot(snapshot: ControllerSnapshot) -> list[str]:
     return attempted
 
 
+def unwritable_slots(snapshot: object) -> tuple[str, ...]:
+    """Names of the buttons in ``snapshot`` this app can't write back."""
+
+    bindings = getattr(snapshot, "button_bindings", None)
+    if not isinstance(bindings, dict):
+        return ()
+    return tuple(slot.name for slot, mapping in bindings.items() if not mapping.is_writable)
+
+
 def attempted_fields_as_sent(
     attempted_fields: list[str],
     sent_snapshot: ControllerSnapshot,
@@ -457,6 +466,9 @@ def attempted_fields_as_sent(
         # An 8-point rider without a 3-point fallback is not a write after an
         # unsupported-capability downgrade, so do not invent a host outcome.
         if sent_name != name and getattr(sent_snapshot, sent_name) is None:
+            continue
+        # Every slot in it was left alone.
+        if sent_name == "button_bindings" and not sent_snapshot.button_bindings:
             continue
         fields_as_sent.append(sent_name)
     return fields_as_sent
@@ -519,9 +531,8 @@ def verify_collection_outcome(
     differs is a KNOWN mismatch, and is surfaced even when a sibling entry's
     getter raised mid-sweep. A known-bad must never be masked behind a
     sibling's "could not verify". Only when NO readable entry mismatched does
-    a read error or an all-empty read-back degrade the field to
-    could-not-verify — never to a firmware mismatch, because the read error is
-    proof we cannot make that call.
+    a read error or a missing entry degrade the field to could-not-verify —
+    never to a mismatch, because without a value we cannot make that call.
     """
 
     # Write-only fields have no trustworthy read-back channel at all -- checked
@@ -537,33 +548,23 @@ def verify_collection_outcome(
         return None, "read-back did not return a value", None, None
 
     # KNOWN mismatches: entries present in the read-back that genuinely differ.
-    # Unambiguous, so they win over any sibling read error. Entries ABSENT from
-    # read_entries are deliberately left to the fall-through logic below, where a
-    # read error degrades them to could-not-verify and an error-free absence
-    # (e.g. an unbound slot read as None) stays a mismatch as it always has.
-    readable_mismatches = [
-        (key, applied_value, read_entries[key])
-        for key, applied_value in applied_entries.items()
-        if key in read_entries
-        and readback_differs(f"{name}[{key.name}]", applied_value, read_entries[key])
-    ]
+    # Unambiguous, so they win over any sibling that couldn't be read.
+    mismatches = mismatched_collection_entries(name, applied_entries, read_entries)
+    readable_mismatches = [entry for entry in mismatches if entry[2] is not None]
     if readable_mismatches:
         expected_str, observed_str = _format_collection_mismatches(
             name, readable_mismatches
         )
         return False, "read-back value differs from expected", expected_str, observed_str
 
-    # No readable entry mismatched — the original three-valued logic stands.
-    if read_errors.get(name) or not read_entries:
-        read_err = read_errors.get(name)
-        if read_err:
-            return None, f"verify-read failed: {read_err}", None, None
+    read_err = read_errors.get(name)
+    if read_err:
+        return None, f"verify-read failed: {read_err}", None, None
+    # The getters return None, often without an error, when a read failed. That
+    # says nothing about the value, so an entry that's missing isn't a mismatch.
+    if mismatches:
         return None, "read-back did not return a value", None, None
-    mismatches = mismatched_collection_entries(name, applied_entries, read_entries)
-    if not mismatches:
-        return True, None, None, None
-    expected_str, observed_str = _format_collection_mismatches(name, mismatches)
-    return False, "read-back value differs from expected", expected_str, observed_str
+    return True, None, None, None
 
 
 def build_field_outcomes(

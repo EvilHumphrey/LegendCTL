@@ -7,6 +7,7 @@ import logging
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -570,7 +571,7 @@ class ShellAndRestoreExportHardeningTests(unittest.TestCase):
         self.assertNotIn("My Secret Profile Name", joined)
 
     def test_restore_result_save_sanitizes_home_paths_and_instance_ids(self) -> None:
-        from zd_app.storage.restore_point_models import RestoreResultLabel
+        from zd_app.storage.restore_point_models import RestoreResult, RestoreResultLabel
         from zd_app.ui.screens import restore_points
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -584,7 +585,7 @@ class ShellAndRestoreExportHardeningTests(unittest.TestCase):
                 expected_value=1000,
                 observed_value=None,
             )
-            result = SimpleNamespace(
+            result = RestoreResult(
                 label=RestoreResultLabel.RESTORE_FAILED,
                 attempted=1,
                 wrote_succeeded=0,
@@ -594,9 +595,7 @@ class ShellAndRestoreExportHardeningTests(unittest.TestCase):
                 mismatched=0,
                 before_restore_point_id=None,
                 completed_at="2026-11-25T00:00:00Z",
-                sensitivity_downgrades=[],
-                unverified_writes=[],
-                fields=[outcome],
+                fields=(outcome,),
             )
             state = restore_points.RestorePointsScreenState(result=result)
             shell = SimpleNamespace(
@@ -612,6 +611,13 @@ class ShellAndRestoreExportHardeningTests(unittest.TestCase):
             self.assertNotIn("12345678", raw)
             parsed = json.loads(raw)
             self.assertEqual(parsed["kind"], "restore_result")
+            self.assertEqual(parsed["label"], "restore_failed")
+
+            written[0].unlink()
+            state.result = replace(result, attempted=0, fields=(), kept_bindings=("A",))
+            restore_points._on_save_result_to_diagnostics(shell)
+            parsed = json.loads(next(export_dir.glob("restore_result_*.json")).read_text("utf-8"))
+            self.assertEqual((parsed["label"], parsed["kept_bindings"]), ("nothing_written", ["A"]))
 
 
 if __name__ == "__main__":

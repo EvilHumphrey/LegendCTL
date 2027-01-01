@@ -86,6 +86,7 @@ def _record(**overrides) -> LastAppliedRecord:
         applied_at=_ts(),
         include_device=True,
         failed_fields=("vibration", "binding_A"),
+        kept_bindings=("B", "LT"),
         controller_binding=_BINDING,
         snapshot=_snap(
             polling_rate=PollingRate.HZ_8000,
@@ -120,6 +121,7 @@ class RoundTripTests(unittest.TestCase):
         self.assertEqual(loaded.applied_at, original.applied_at)
         self.assertTrue(loaded.include_device)
         self.assertEqual(loaded.failed_fields, ("vibration", "binding_A"))
+        self.assertEqual(loaded.kept_bindings, ("B", "LT"))
         self.assertEqual(loaded.controller_binding, original.controller_binding)
         # The snapshot rides the codec — frozen-dataclass equality covers the
         # nested enums / tuples / dicts.
@@ -279,6 +281,7 @@ class CodecShapeTests(unittest.TestCase):
                 "applied_at",
                 "include_device",
                 "failed_fields",
+                "kept_bindings",
                 "snapshot",
                 "controller_binding",
             },

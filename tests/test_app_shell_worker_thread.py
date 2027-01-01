@@ -28,6 +28,7 @@ import threading
 import time
 import unittest
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -42,7 +43,7 @@ from zd_app.storage.restore_point_models import (
 from tests.r2_shell_test_helpers import empty_snapshot
 from zd_app import i18n
 from zd_app.models import AppSettings, DeviceState, WrapperProfile
-from zd_app.services.settings_apply_coordinator import ApplyFailure
+from zd_app.services.settings_apply_coordinator import ApplyFailure, ApplyResult
 from zd_app.services.restore_point_service import (
     ControllerPresenceChangedError,
     RestorePointService,
@@ -828,15 +829,72 @@ class ThreadedExecutorLifecycleTests(unittest.TestCase):
         )
         recovery = i18n.t("restore_points.confirm.connection_expired")
         self.assertEqual(state.status_text, expected + "\n" + recovery if writes_started else recovery)
-        recorded = shell.device_service.record_apply_result.call_args
-        self.assertIs(recorded.args[0], False)
-        self.assertEqual(recorded.args[1], expected)
+        if writes_started:
+            shell.device_service.record_apply_result.assert_called_once_with(False, expected)
+        else:
+            shell.device_service.record_apply_result.assert_not_called()
+            shell.device_service.log_event.assert_called_with(expected)
 
     def test_restore_swap_before_write_uses_nothing_applied_copy(self) -> None:
         self._assert_restore_swap_copy(writes_started=False)
 
     def test_restore_swap_after_write_uses_may_have_applied_copy(self) -> None:
         self._assert_restore_swap_copy(writes_started=True)
+
+    def test_a_swap_after_an_operation_that_sent_nothing_does_not_say_it_may_have(self) -> None:
+        for sent in (False, True):
+            result = ApplyResult(
+                total_attempted=int(sent),
+                attempted_labels=("vibration",) * sent,
+                kept_bindings=("A",),
+            )
+            failure = ApplyFailure("vibration", "write failed", True, retry_fn=MagicMock())
+            for start in (
+                lambda shell: shell._apply_wrapper_profile_snapshot("Apex", empty_snapshot()),
+                lambda shell: shell._retry_failed_settings([failure]),
+            ):
+                shell = _make_shell(MagicMock())
+                _set_connected_identity(shell, "zd-unit-a")
+
+                def swap(*_args, **_kwargs):
+                    shell.device_service.state.stable_identifier = "zd-unit-b"
+                    shell._observe_controller_presence()
+                    return result
+
+                shell._apply_snapshot_to_controller = swap
+                shell._apply_coordinator = SimpleNamespace(retry_failures=swap)
+                with patch("zd_app.ui.app_shell.time.sleep"):
+                    _capture_widget_state(lambda: start(shell))
+                service = shell.device_service
+                if sent:
+                    service.record_apply_result.assert_called_once_with(
+                        False, i18n.t("apply.device_changed_after_write")
+                    )
+                else:
+                    service.record_apply_result.assert_not_called()
+                    service.log_event.assert_called_with(i18n.t("apply.device_changed"))
+
+    def test_a_swap_before_the_result_of_a_restore_that_wrote_nothing_is_shown(self) -> None:
+        service = _TokenAwareStubRestoreService(writes_started=False)
+        service.result = replace(
+            service.result, attempted=0, fields=(), kept_bindings=("A",)
+        )
+        shell = _make_shell(
+            MagicMock(), hid_executor=threaded_hid_executor, restore_point_service=service
+        )
+        _set_connected_identity(shell, "zd-unit-a")
+        shell.restore_points_screen_state = _restore_screen_state()
+        service.release.set()
+        rp_screen._execute_restore(shell)
+        _drain_queued_completions(shell, 1)
+        shell.device_service.state.stable_identifier = "zd-unit-b"
+        shell._observe_controller_presence()
+        _capture_widget_state(shell._drain_hid_job_completions)
+        self.assertEqual(
+            shell.restore_points_screen_state.status_text,
+            i18n.t("restore_points.confirm.connection_expired"),
+        )
+        shell.device_service.record_apply_result.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1180,12 +1238,9 @@ class ApplyOriginPresenceBindingTests(unittest.TestCase):
 
         self.assertEqual(service.write_calls, 0)
         self.assertEqual(service.read_calls, 0)
-        recorded = shell.device_service.record_apply_result.call_args
-        self.assertIs(recorded.args[0], False)
-        self.assertEqual(recorded.args[1], i18n.t("apply.device_changed"))
-        self.assertNotEqual(
-            recorded.args[1], i18n.t("apply.device_changed_after_write")
-        )
+        # Logged, but there was no write to record.
+        shell.device_service.record_apply_result.assert_not_called()
+        shell.device_service.log_event.assert_called_with(i18n.t("apply.device_changed"))
         self.assertFalse(shell._hid_job_in_flight)
 
     def _assert_swap_after_write_discards_nested_read(
@@ -1425,8 +1480,9 @@ class DeviceConfirmedApplyThreadBoundaryTests(unittest.TestCase):
         self.assertIn("apply_device_confirm_modal", deleted)
         self.assertIn("apply_failure_modal", deleted)
         self.assertFalse(config["footer_apply_readback_details_button"]["show"])
-        recorded = shell.device_service.record_apply_result.call_args
-        self.assertEqual(recorded.args[1], i18n.t("apply.device_changed"))
+        # Logged, but there was no write to record.
+        shell.device_service.record_apply_result.assert_not_called()
+        shell.device_service.log_event.assert_called_with(i18n.t("apply.device_changed"))
 
     def test_stale_device_confirm_origin_refuses_before_capture_or_write(self) -> None:
         snapshot = empty_snapshot(polling_rate=PollingRate.HZ_8000)
@@ -1454,8 +1510,9 @@ class DeviceConfirmedApplyThreadBoundaryTests(unittest.TestCase):
 
         capture.capture.assert_not_called()
         self.assertEqual(service.write_calls, 0)
-        recorded = shell.device_service.record_apply_result.call_args
-        self.assertEqual(recorded.args[1], i18n.t("apply.device_changed"))
+        # Logged, but there was no write to record.
+        shell.device_service.record_apply_result.assert_not_called()
+        shell.device_service.log_event.assert_called_with(i18n.t("apply.device_changed"))
 
     def test_capture_completion_starts_ui_phase_only_on_render_thread(self) -> None:
         snapshot = empty_snapshot(polling_rate=PollingRate.HZ_8000)
@@ -1990,8 +2047,9 @@ class RetryFailedSettingsJobbingTests(unittest.TestCase):
         deleted = {call.args[0] for call in delete_item.call_args_list}
         self.assertIn("apply_failure_modal", deleted)
         self.assertFalse(config["footer_apply_readback_details_button"]["show"])
-        recorded = shell.device_service.record_apply_result.call_args
-        self.assertEqual(recorded.args[1], i18n.t("apply.device_changed"))
+        # Logged, but there was no write to record.
+        shell.device_service.record_apply_result.assert_not_called()
+        shell.device_service.log_event.assert_called_with(i18n.t("apply.device_changed"))
 
     def test_retry_swap_after_write_skips_baseline_and_normal_result(self) -> None:
         service = _StoppableGatedService(empty_snapshot())

@@ -3324,6 +3324,98 @@ class TestGetButtonBinding(unittest.TestCase):
             ButtonMapping(target_kind=0x02, target_low=0x03, target_value=0x04),
         )
 
+    def test_get_button_binding_keeps_both_buttons_of_a_combo(self) -> None:
+        rec = _Recorder(read_results=[_make_read_response(
+            category=CATEGORY_BUTTON_BINDING,
+            payload=bytes([ButtonSlot.A.value, 0x01, 0x16, 0x11]),
+        )])
+
+        mapping = _make_service(rec).get_button_binding(ButtonSlot.A)
+
+        self.assertEqual(mapping, ButtonMapping(target_kind=0x01, target_low=0x16, target_value=0x11))
+        self.assertFalse(mapping.is_writable)
+
+    def test_last_seen_button_binding_follows_reads_writes_and_the_connection(self) -> None:
+        macro = ButtonMapping(target_kind=0x03, target_low=0x00, target_value=0x01)
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.B)
+
+        def answer(mapping):
+            return _make_read_response(
+                category=CATEGORY_BUTTON_BINDING,
+                payload=bytes(
+                    [ButtonSlot.A.value, mapping.target_kind, mapping.target_low, mapping.target_value]
+                ),
+            )
+
+        rec = _Recorder()
+        service = _make_service(rec)
+        lost = [SettingsServiceError("lost")] * BUTTON_BINDING_READ_ATTEMPTS
+        service._read_response = _ScriptedReadResponse(  # type: ignore[assignment]
+            [answer(macro), *lost, answer(plain), answer(macro), answer(macro), answer(macro)]
+        )
+        seen = lambda: service.last_seen_button_binding(ButtonSlot.A)  # noqa: E731
+
+        self.assertIsNone(seen())
+        service.get_button_binding(ButtonSlot.A)
+        self.assertEqual(seen(), macro)
+        self.assertIsNone(service.get_button_binding(ButtonSlot.A))
+        self.assertEqual(seen(), macro, "a failed read tells nothing new")
+        service.get_button_binding(ButtonSlot.A)
+        self.assertEqual(seen(), plain)
+
+        for writes, left in (
+            ([(True, 0, HID_FEATURE_REPORT_SIZE)], None),
+            ([(False, 995, 0), (True, 0, HID_FEATURE_REPORT_SIZE)], None),
+            ([(False, 995, 0), (False, 995, 0)], macro),
+        ):
+            service.get_button_binding(ButtonSlot.A)
+            rec.write_results = list(writes)
+            service.set_button_binding(ButtonSlot.A, plain)
+            self.assertEqual(seen(), left)
+
+        service.stop()
+        self.assertIsNone(seen())
+
+    def test_last_seen_button_binding_survives_overlapping_work(self) -> None:
+        macro = ButtonMapping(target_kind=0x03, target_low=0x00, target_value=0x01)
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.B)
+        answer = _make_read_response(
+            category=CATEGORY_BUTTON_BINDING,
+            payload=bytes([ButtonSlot.A.value, 0x03, 0x00, 0x01]),
+        )
+        service = _make_service(_Recorder())
+        read, write = (lambda *_args, **_kwargs: answer), service._execute_write
+        service._read_response = read  # type: ignore[assignment]
+
+        def write_then_reconnect(*args, **kwargs):
+            result = write(*args, **kwargs)
+            service.stop()
+            self.assertEqual(service.get_button_binding(ButtonSlot.A), macro)
+            return result
+
+        with mock.patch.object(service, "_execute_write", side_effect=write_then_reconnect):
+            result = service.set_button_binding(ButtonSlot.A, plain)
+        self.assertEqual(result.outcome, SetButtonBindingOutcome.OK)
+        self.assertEqual(
+            service.last_seen_button_binding(ButtonSlot.A), macro, "read on the newer connection"
+        )
+
+        def write_during_read(*_args, **_kwargs):
+            service.set_button_binding(ButtonSlot.A, plain)
+            return answer
+
+        service._read_response = write_during_read  # type: ignore[assignment]
+        self.assertEqual(service.get_button_binding(ButtonSlot.A), macro)
+        self.assertIsNone(service.last_seen_button_binding(ButtonSlot.A), "read before the write")
+
+        def other_write_during_read(*_args, **_kwargs):
+            service.set_button_binding(ButtonSlot.B, plain)
+            return answer
+
+        service._read_response = other_write_during_read  # type: ignore[assignment]
+        service.get_button_binding(ButtonSlot.A)
+        self.assertEqual(service.last_seen_button_binding(ButtonSlot.A), macro)
+
     def test_get_button_binding_read_error_returns_none(self) -> None:
         rec = _Recorder(read_results=[
             SettingsServiceError("synthetic binding read failure")

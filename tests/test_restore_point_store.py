@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -142,6 +143,60 @@ class RoundTripStoreTests(unittest.TestCase):
             store = RestorePointStore(tmp)
             with self.assertRaises(FileNotFoundError):
                 store.load("rp_does_not_exist")
+
+
+class ButtonNamesTests(unittest.TestCase):
+    """Six buttons had each other's names up to 2.6.7."""
+
+    def test_an_older_file_gets_the_names_of_what_was_really_sent(self) -> None:
+        before = {"M1": "LT", "M2": "RT", "M3": "BACK", "M4": "START", "LM": "LS", "RM": "RS", "LK": "A", "RK": None}
+        really = {"M1": "BACK", "M2": "START", "M3": "LS", "M4": "RS", "LM": "LT", "RM": "RT", "LK": "A", "RK": None}
+
+        def names(rp: RestorePoint) -> dict[str, str | None]:
+            return {
+                slot.name: binding.target and binding.target.name
+                for slot, binding in rp.snapshot.back_paddle_bindings.items()
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RestorePointStore(Path(tmp))
+            path = store.save(_make_rp())
+            old = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("button_names", old)
+            old["snapshot"]["back_paddle_bindings"] = {
+                slot: {"target": target} for slot, target in before.items()
+            }
+            path.write_text(json.dumps(old), encoding="utf-8")
+            # What 2.6.7 wrote next to it after a restore.
+            del old["last_restore_attempt"]
+            attempt = {
+                "attempted_at": "2026-05-24T19:05:11Z", "label": "verified",
+                "attempted": 1, "wrote_succeeded": 1, "write_failed": 0,
+                "verified_matched": 1, "could_not_verify": 0, "mismatched": 0,
+            }
+            fingerprint = hashlib.sha256(
+                json.dumps(old, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            path.with_name(f"{old['id']}.attempt").write_text(
+                json.dumps({"source_sha256": fingerprint, "attempt": attempt}), encoding="utf-8"
+            )
+
+            loaded = store.load(old["id"])
+            self.assertEqual(names(loaded), really)
+            self.assertIsNotNone(loaded.last_restore_attempt)
+            self.assertEqual(store.list(), ([loaded], []))
+
+            # Saved or frozen for a restore, it isn't renamed a second time.
+            store.save(loaded)
+            self.assertEqual(store.load(old["id"]), loaded)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["button_names"], 2)
+            # Names it doesn't know aren't guessed at.
+            for mark in ("2", 3, 2.0, True, None):
+                path.write_text(json.dumps({**saved, "button_names": mark}), encoding="utf-8")
+                with self.assertRaises(RestorePointSchemaError):
+                    store.load(old["id"])
+                self.assertEqual([len(found) for found in store.list()], [0, 1])
 
 
 class ListTests(unittest.TestCase):
@@ -428,6 +483,18 @@ class PruneTests(unittest.TestCase):
             valid, _ = store.list()
             self.assertEqual(len(valid), 3)
 
+    def test_prune_leaves_a_refused_file_with_the_same_id_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RestorePointStore(tmp)
+            path = store.save(_make_rp(product_string=None))
+            refused = path.with_name("zz-" + path.name)
+            refused.write_text(
+                json.dumps({**json.loads(path.read_text(encoding="utf-8")), "button_names": 3}),
+                encoding="utf-8",
+            )
+            self.assertEqual(len(store.prune(max_count=0, max_disk_mb=999)), 1)
+            self.assertEqual((path.exists(), refused.exists()), (False, True))
+
     def test_prune_preserves_manual_until_disk_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = RestorePointStore(tmp)
@@ -536,6 +603,24 @@ class DeleteTests(unittest.TestCase):
             self.assertTrue(store.delete(rp.id))
             valid, _ = store.list()
             self.assertEqual(valid, [])
+
+    def test_a_refused_file_with_the_same_id_is_passed_over(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RestorePointStore(tmp)
+            rp = _make_rp()
+            path = store.save(rp)
+            payload = {**json.loads(path.read_text(encoding="utf-8")), "button_names": 3}
+            # One is found before it and one after, whatever the order is.
+            refused = [path.with_name(start + path.name) for start in ("00-", "zz-")]
+            for copy in refused:
+                copy.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertEqual(store.load(rp.id), rp)
+            self.assertTrue(store.delete(rp.id))
+            self.assertFalse(path.exists())
+            self.assertTrue(all(copy.exists() for copy in refused))
+            self.assertFalse(store.delete(rp.id))
+            with self.assertRaises(RestorePointSchemaError):
+                store.load(rp.id)
 
     def test_delete_returns_false_for_unknown_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

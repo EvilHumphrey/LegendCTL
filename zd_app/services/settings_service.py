@@ -351,6 +351,19 @@ class ButtonMapping:
             raise NotImplementedError(f"Unsupported controller-button target: {target!r}")
         return cls(target_kind=0x01, target_low=0x00, target_value=target.value)
 
+    @property
+    def is_writable(self) -> bool:
+        """Whether this app can write, and so restore, this mapping.
+
+        Button combos, keyboard keys and macros can be read but not written.
+        """
+
+        return (
+            self.target_kind == 0x01
+            and self.target_low == 0x00
+            and self.target_value in {t.value for t in SUPPORTED_CONTROLLER_BUTTON_TARGETS}
+        )
+
 
 CAPTURED_A_TO_B_MAPPING = ButtonMapping.controller_button(ControllerButtonTarget.B)
 
@@ -1936,6 +1949,12 @@ class SettingsService:
         # The two bytes read after the USB polling rate on the current HID
         # connection, so a write can send them back. None = not read yet.
         self._polling_rate_suffix: Optional[bytes] = None
+        # What each button was last read as on the current HID connection, for
+        # when a later read fails. Forgotten once this app writes the button.
+        self._button_bindings_seen: dict[ButtonSlot, ButtonMapping] = {}
+        # Successful writes of each button so far. A read of it that one of them
+        # overlapped may have the older value, so it isn't remembered.
+        self._button_writes: dict[ButtonSlot, int] = {}
         # When the last setting finished sending. Kept across connections: a
         # quick restart can reach the same controller.
         self._last_setting_sent_at: Optional[float] = None
@@ -2358,6 +2377,7 @@ class SettingsService:
         self._last_open_error = None
         self._supports_8point = None
         self._polling_rate_suffix = None
+        self._button_bindings_seen = {}
         # Also advance when no handle is cached: an opener that already released
         # the lock must see stop/invalidation and discard its candidate instead
         # of resurrecting a field after shutdown.
@@ -3033,7 +3053,9 @@ class SettingsService:
         target_kind = response[8]
         target_low = response[9]
         target_value = response[10]
-        if target_kind == 0x01:
+        # A nonzero low byte is a second button: both are pressed together. That
+        # stays raw, so it's never mistaken for the one in target_value.
+        if target_kind == 0x01 and target_low == 0x00:
             try:
                 target = ControllerButtonTarget(target_value)
             except ValueError:
@@ -3073,6 +3095,8 @@ class SettingsService:
             return None
         last_error: Optional[str] = None
         for attempt in range(BUTTON_BINDING_READ_ATTEMPTS):
+            with self._handle_lock:
+                writes = self._button_writes.get(slot, 0)
             if not self.session_admission_is_current(read_session):
                 return None
             if attempt:
@@ -3101,6 +3125,12 @@ class SettingsService:
                 return None
             mapping = self._decode_button_binding_response(response, slot)
             if mapping is not None:
+                with self._handle_lock:
+                    if (
+                        writes == self._button_writes.get(slot, 0)
+                        and self._session_admission_matches_locked(read_session)
+                    ):
+                        self._button_bindings_seen[slot] = mapping
                 return mapping
             # Slot/selector mismatch or unknown target: the helper logged the
             # specific reason; re-read within budget before giving up.
@@ -3115,6 +3145,16 @@ class SettingsService:
             )
         return None
 
+    def last_seen_button_binding(self, slot: ButtonSlot) -> Optional[ButtonMapping]:
+        """The newest successful read of ``slot`` on this connection, if any.
+
+        Reads nothing. ``None`` too once this app has written the button, since
+        a write outcome doesn't tell what the controller has there.
+        """
+
+        with self._handle_lock:
+            return self._button_bindings_seen.get(slot)
+
     def set_button_binding(
         self,
         slot: ButtonSlot,
@@ -3126,11 +3166,23 @@ class SettingsService:
         slots/targets raise ``NotImplementedError`` before any Win32 seam.
         """
 
-        return self._execute_write(
+        with self._handle_lock:
+            session = self._session_generation
+        result = self._execute_write(
             build_button_binding_payload(slot, mapping),
             context=f"button_binding:{slot.name}",
             make_result=partial(SetButtonBindingResult, slot=slot, mapping=mapping),
         )
+        if result.outcome in (
+            SetPollingRateOutcome.OK,
+            SetPollingRateOutcome.OK_WITH_RETRY,
+        ):
+            with self._handle_lock:
+                self._button_writes[slot] = self._button_writes.get(slot, 0) + 1
+                # A write from an ended connection says nothing about the next.
+                if session == self._session_generation:
+                    self._button_bindings_seen.pop(slot, None)
+        return result
 
     def get_back_paddle_binding(self, slot: MacroSlot) -> Optional[BackPaddleBinding]:
         """Return None because the decoded back-paddle categories are write-only."""

@@ -150,6 +150,8 @@ class ImportAudit:
     aborted_no_restore_point: bool = False
     sensitivity_downgrades: tuple[str, ...] = ()
     unverified_writes: tuple[str, ...] = ()
+    kept_bindings: tuple[str, ...] = ()
+    maybe_renamed_paddles: tuple[str, ...] = ()
     # Post-apply read-back verification detail, filled by the apply flow after
     # every write reported a successful outcome: "verified" is earned only by a clean read-back
     # comparison (both lists empty); otherwise the result modal renders the

@@ -951,7 +951,7 @@ class HomeSetupDrawerLocaleTests(unittest.TestCase):
             "home.setup_drawer.settings_read_helper": "Read the current on-device settings first — nothing is changed by reading.",
             "home.setup_drawer.read_now": "Read now",
             "home.setup_drawer.back_up_label": "Back up before changing anything",
-            "home.setup_drawer.back_up_helper": "A restore point saves the controller's current settings so any later change can be undone.",
+            "home.setup_drawer.back_up_helper": "A restore point saves the settings LegendCTL can put back, so you can return to them later.",
             "home.setup_drawer.create_restore_point": "Create restore point",
             "home.setup_drawer.restore_point_created": "Restore point created",
             "home.setup_drawer.complete": "First steps complete",

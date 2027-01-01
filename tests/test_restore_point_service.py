@@ -135,6 +135,7 @@ class _StubSettingsService:
         # Failure injection: setter labels that should fail.
         self.fail_labels: set[str] = set()
         self.write_calls: list[str] = []
+        self.bindings_seen: dict[ButtonSlot, ButtonMapping] = {}
 
     # -- getters ------------------------------------------------------------
 
@@ -175,7 +176,13 @@ class _StubSettingsService:
         return self.step_size
 
     def get_button_binding(self, slot: ButtonSlot) -> Optional[ButtonMapping]:
-        return self.button_bindings.get(slot)
+        mapping = self.button_bindings.get(slot)
+        if mapping is not None:
+            self.bindings_seen[slot] = mapping
+        return mapping
+
+    def last_seen_button_binding(self, slot: ButtonSlot) -> Optional[ButtonMapping]:
+        return self.bindings_seen.get(slot)
 
     def get_zone_lighting(self, zone: LightingZone) -> Optional[LightingSettings]:
         return self.lighting_zones.get(zone)
@@ -629,6 +636,22 @@ class CaptureFreshReadTests(unittest.TestCase):
                 rp.coverage.fields["polling_rate"].state,
                 CoverageState.CAPTURED,
             )
+
+    def test_mapping_this_app_cannot_restore_is_not_counted_or_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = _full_populated_stub()
+            stub.button_bindings = {
+                **stub.button_bindings,
+                ButtonSlot.B: ButtonMapping(0x01, 0x16, 0x11),
+                ButtonSlot.X: ButtonMapping(0x02, 0x00, 0x04),
+            }
+            service, _stub, store = _make_service(tmpdir=tmp, settings_stub=stub)
+            rp = service.capture(_basic_trigger(), device_identity=_identity())
+            assert rp is not None
+            coverage = rp.coverage.fields["button_bindings"]
+            self.assertEqual(coverage.state, CoverageState.PARTIAL)
+            self.assertIn("Captured 1 of 16", coverage.note or "")
+            self.assertEqual(set(store.load(rp.id).snapshot.button_bindings), {ButtonSlot.A})
 
     def test_capture_default_title_when_none_provided(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1139,6 +1162,129 @@ class RestoreSessionPinningTests(unittest.TestCase):
                     service.restore(prepared, acknowledge_identity_unknown=True)
                 self.assertTrue(error.exception.writes_may_have_occurred)
             self.assertIsNone(store.load(captured.id).last_restore_attempt)
+
+
+class RestoreKeepsWhatItCannotPutBackTests(unittest.TestCase):
+    def test_a_macro_set_since_then_is_left_alone_and_named(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, _store = _make_service(tmpdir=tmp, settings_stub=_full_populated_stub())
+            target = service.capture(_basic_trigger(), device_identity=_identity())
+            macro = ButtonMapping(0x03, 0x00, 0x01)
+            stub.button_bindings = {ButtonSlot.A: macro}
+
+            preview = service.compute_restore_preview(target.id)
+            self.assertEqual(preview.kept_bindings, ("A",))
+            self.assertNotIn("button_bindings[A]", [d.field_name for d in preview.fields])
+
+            result = _prepare_and_restore(service, target.id)
+            self.assertIn("vibration", stub.write_calls)
+            self.assertNotIn("binding_A", stub.write_calls)
+            self.assertEqual(result.kept_bindings, ("A",))
+            self.assertEqual(result.mismatched, 0)
+            self.assertNotIn("button_bindings", [f.field_name for f in result.fields])
+
+    def test_what_the_confirmation_promised_holds_if_the_later_reads_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, _store = _make_service(tmpdir=tmp, settings_stub=_full_populated_stub())
+            target = service.capture(_basic_trigger(), device_identity=_identity())
+            stub.button_bindings = {ButtonSlot.A: ButtonMapping(0x03, 0x00, 0x01)}
+            prepared = service.prepare_restore(target.id)
+            stub.button_bindings = {}
+            result = service.restore(
+                prepared,
+                acknowledge_identity_unknown=True,
+                acknowledge_write_only_paddles=bool(prepared.write_only_paddle_slots),
+            )
+            self.assertIn("vibration", stub.write_calls)
+            self.assertNotIn("binding_A", stub.write_calls)
+            self.assertEqual(result.kept_bindings, ("A",))
+
+    def test_the_safety_capture_counts_when_the_last_look_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, _store = _make_service(tmpdir=tmp, settings_stub=_full_populated_stub())
+            target = service.capture(_basic_trigger(), device_identity=_identity())
+            prepared = service.prepare_restore(target.id)
+            stub.button_bindings = {ButtonSlot.A: ButtonMapping(0x03, 0x00, 0x01)}
+            capture = service.capture
+
+            def capture_then_go_quiet(*args, **kwargs):
+                rp = capture(*args, **kwargs)
+                stub.button_bindings = {}
+                return rp
+
+            with patch.object(service, "capture", side_effect=capture_then_go_quiet):
+                result = service.restore(
+                    prepared,
+                    acknowledge_identity_unknown=True,
+                    acknowledge_write_only_paddles=bool(prepared.write_only_paddle_slots),
+                )
+            self.assertIn("vibration", stub.write_calls)
+            self.assertNotIn("binding_A", stub.write_calls)
+            self.assertEqual(result.kept_bindings, ("A",))
+
+    def test_losing_the_controller_after_writing_nothing_says_so(self) -> None:
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.B)
+        for live, wrote in ((ButtonMapping(0x03, 0x00, 0x01), False), (plain, True)):
+            with tempfile.TemporaryDirectory() as tmp:
+                service, stub, _store = _make_service(tmpdir=tmp)
+                stub.button_bindings = {ButtonSlot.A: plain}
+                target = service.capture(_basic_trigger(), device_identity=_identity())
+                stub.button_bindings = {ButtonSlot.A: live}
+                present = [True]
+                apply = service._apply_coordinator.apply_snapshot
+
+                def apply_then_unplug(*args, **kwargs):
+                    result = apply(*args, **kwargs)
+                    present[0] = False
+                    return result
+
+                with patch.object(
+                    service._apply_coordinator, "apply_snapshot", side_effect=apply_then_unplug
+                ), self.assertRaises(ControllerPresenceChangedError) as caught:
+                    _prepare_and_restore(
+                        service, target.id, presence_guard=lambda: present[0]
+                    )
+                self.assertIs(caught.exception.writes_may_have_occurred, wrote)
+
+    def test_a_safety_capture_of_only_a_macro_still_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = ButtonMapping.controller_button(ControllerButtonTarget.B)
+            service, stub, _store = _make_service(tmpdir=tmp)
+            stub.button_bindings = {ButtonSlot.A: plain, ButtonSlot.B: plain}
+            target = service.capture(_basic_trigger(), device_identity=_identity())
+            prepared = service.prepare_restore(target.id)
+            stub.button_bindings = {ButtonSlot.A: ButtonMapping(0x03, 0x00, 0x01)}
+            capture = service.capture
+
+            def capture_then_go_quiet(*args, **kwargs):
+                rp = capture(*args, **kwargs)
+                self.assertIsNone(rp)
+                stub.button_bindings = {}
+                return rp
+
+            with patch.object(service, "capture", side_effect=capture_then_go_quiet):
+                result = service.restore(prepared, acknowledge_identity_unknown=True)
+            self.assertEqual(stub.write_calls, ["binding_B"])
+            self.assertEqual(result.kept_bindings, ("A",))
+
+    def test_nothing_restorable_is_not_a_restore_point(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, store = _make_service(tmpdir=tmp)
+            stub.button_bindings = {ButtonSlot.A: ButtonMapping(0x03, 0x00, 0x01)}
+            # Read and recorded, but never written back.
+            stub.motion = _full_populated_stub().motion
+            self.assertIsNone(service.capture(_basic_trigger(), device_identity=_identity()))
+            self.assertEqual(store.list()[0], [])
+
+    def test_a_restore_with_everything_left_alone_is_not_a_failed_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, store = _make_service(tmpdir=tmp)
+            stub.button_bindings = {ButtonSlot.A: ButtonMapping.controller_button(ControllerButtonTarget.B)}
+            target = service.capture(_basic_trigger(), device_identity=_identity())
+            stub.button_bindings = {ButtonSlot.A: ButtonMapping(0x03, 0x00, 0x01)}
+            result = _prepare_and_restore(service, target.id)
+            self.assertEqual((result.attempted, result.kept_bindings), (0, ("A",)))
+            self.assertIsNone(store.load(target.id).last_restore_attempt)
 
 
 class RestoreFlowTests(unittest.TestCase):
@@ -2322,6 +2468,18 @@ class WearLedgerIntegrationTests(unittest.TestCase):
             self.assertEqual(capture_events[0].details["title"], rp.title)
             self.assertIn(rp.title, capture_events[0].summary)
 
+    def test_a_restore_that_wrote_nothing_is_not_an_event(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, ledger = self._service_with_ledger(tmp)
+            plain = ButtonMapping.controller_button(ControllerButtonTarget.B)
+            stub.__init__()
+            stub.button_bindings = {ButtonSlot.A: plain}
+            rp = service.capture(_basic_trigger(), device_identity=_identity())
+            assert rp is not None
+            stub.button_bindings = {ButtonSlot.A: ButtonMapping(0x03, 0x00, 0x01)}
+            self.assertTrue(_prepare_and_restore(service, rp.id).nothing_written)
+            self.assertNotIn("rp_restore", [e.event_type for e in ledger.read_events()])
+
     def test_restore_emits_rp_restore_event_with_result_label(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             service, _stub, ledger = self._service_with_ledger(tmp)
@@ -3086,17 +3244,41 @@ class VerifyAppliedSnapshotTests(unittest.TestCase):
             ([], ["back_paddle_bindings[M1]"]),
         )
 
-    def test_readable_collection_missing_key_is_mismatched(self) -> None:
-        # Buttons/lighting have a real read path that enumerates every slot —
-        # an applied slot absent from the read-back means the write didn't
-        # leave a value, which is a mismatch (not an honest read gap).
-        applied = _verify_snapshot(
-            button_bindings={ButtonSlot.A: ButtonMapping(0, 0, 0)}
+    def test_readable_collection_missing_key_is_unverifiable(self) -> None:
+        # The getters give None when a read failed, so a slot that's missing
+        # says nothing about what the controller has. One that differs does.
+        plain = ButtonMapping(0, 0, 0)
+        applied = _verify_snapshot(button_bindings={ButtonSlot.A: plain, ButtonSlot.B: plain})
+        for read, expected in (
+            ({}, ([], ["button_bindings[A]", "button_bindings[B]"])),
+            ({ButtonSlot.B: plain}, ([], ["button_bindings[A]"])),
+            (
+                {ButtonSlot.B: ButtonMapping(1, 0, 1)},
+                (["button_bindings[B]"], ["button_bindings[A]"]),
+            ),
+        ):
+            self.assertEqual(
+                verify_applied_snapshot(applied, _verify_snapshot(button_bindings=read)), expected
+            )
+
+    def test_a_light_missing_from_the_readback_is_unverifiable(self) -> None:
+        home, other = list(LightingZone)[:2]
+        sent = LightingSettings(
+            light_on=True,
+            mode=LightingMode.ALWAYS_ON,
+            brightness_byte=100,
+            color=RgbColor(1, 2, 3),
         )
-        self.assertEqual(
-            verify_applied_snapshot(applied, _verify_snapshot()),
-            (["button_bindings[A]"], []),
-        )
+        applied = _verify_snapshot(lighting_zones={home: sent, other: sent})
+        names = {zone: f"lighting_zones[{zone.name}]" for zone in (home, other)}
+        for read, expected in (
+            ({}, ([], [names[home], names[other]])),
+            ({other: sent}, ([], [names[home]])),
+            ({other: replace(sent, light_on=False)}, ([names[other]], [names[home]])),
+        ):
+            self.assertEqual(
+                verify_applied_snapshot(applied, _verify_snapshot(lighting_zones=read)), expected
+            )
 
     def test_readable_collection_value_differs_is_mismatched(self) -> None:
         applied = _verify_snapshot(
@@ -3250,7 +3432,7 @@ class PartialCaptureCollectionVerifyTests(unittest.TestCase):
         self.assertNotIn("A=", outcome.observed_value)
         self.assertNotIn("X=", outcome.observed_value)
 
-    def test_field_outcomes_applied_entry_absent_from_readback_is_mismatch(self) -> None:
+    def test_field_outcomes_applied_entry_absent_from_readback_is_not_a_mismatch(self) -> None:
         applied = _verify_snapshot(
             button_bindings={ButtonSlot.A: self._BIND_A, ButtonSlot.B: self._BIND_B}
         )
@@ -3267,9 +3449,9 @@ class PartialCaptureCollectionVerifyTests(unittest.TestCase):
         )
 
         outcome = outcomes[0]
-        self.assertIs(outcome.verify_matched, False)
-        self.assertEqual(outcome.observed_value, "B=None")
-        self.assertTrue(outcome.expected_value.startswith("B="))
+        self.assertIsNone(outcome.verify_matched)
+        self.assertEqual(outcome.verify_note, "read-back did not return a value")
+        self.assertIsNone(outcome.observed_value)
 
     def test_field_outcomes_back_paddles_stay_could_not_verify(self) -> None:
         applied = _verify_snapshot(

@@ -16,6 +16,8 @@ from typing import Callable
 from zd_app.i18n import t
 from zd_app.services.settings_service import (
     BackPaddleBinding,
+    ButtonMapping,
+    ButtonSlot,
     ControllerSnapshot,
     DISCONNECT_WIN32_ERRORS,
     ERROR_WRITE_TIMEOUT,
@@ -27,6 +29,10 @@ from zd_app.services.write_verification import ApplyReadbackVerification
 
 
 logger = logging.getLogger(__name__)
+
+# After this long, the check before an Apply starts no more button reads.
+BINDING_CHECK_BUDGET_S = 3.0
+_BINDING_LABEL_PREFIX = "binding_"
 
 
 def _safe_invoke(callback: Callable[..., object] | None, *args, _name: str = "callback") -> None:
@@ -115,6 +121,11 @@ class ApplyResult:
     failed: list[ApplyFailure] = field(default_factory=list)
     sensitivity_downgrades: tuple[str, ...] = ()
     unverified_writes: tuple[str, ...] = ()
+    # Names of button slots left alone, because what the controller has there
+    # is something this app could not put back.
+    kept_bindings: tuple[str, ...] = ()
+    # See ``WrapperProfile.maybe_renamed_paddles``.
+    maybe_renamed_paddles: tuple[str, ...] = ()
     # Profile Apply attaches this best-effort, post-burst read-only result.  It
     # remains None when no sweep completed, so existing write-only callers keep
     # their current result semantics.
@@ -145,19 +156,26 @@ def snapshot_as_sent(
     An unconfirmed cat-0x86 capability writes the existing 3-point host curve
     and records the matching ``sens_*`` downgrade label. The original 8-point
     rider is intent, not sent bytes, so callers that persist or verify an
-    applied snapshot must clear only those riders.
+    applied snapshot must clear only those riders. Button slots that were left
+    alone were not sent either.
     """
 
     rider_by_label = {
         "sens_left": "sensitivity_left_8point",
         "sens_right": "sensitivity_right_8point",
     }
-    updates = {
+    updates: dict[str, object] = {
         rider_name: None
         for label, rider_name in rider_by_label.items()
         if label in getattr(apply_result, "sensitivity_downgrades", ())
         and getattr(snapshot, rider_name) is not None
     }
+    kept = getattr(apply_result, "kept_bindings", ())
+    bindings = snapshot.button_bindings or {}
+    if isinstance(kept, tuple) and any(slot.name in kept for slot in bindings):
+        updates["button_bindings"] = {
+            slot: mapping for slot, mapping in bindings.items() if slot.name not in kept
+        }
     return replace(snapshot, **updates) if updates else snapshot
 
 
@@ -184,6 +202,54 @@ def _merge_unverified_writes(*groups: object) -> tuple[str, ...]:
     """Union unverified-write labels in deterministic first-seen order."""
 
     return _merge_unique_labels(*groups)
+
+
+def _failed_binding_slot(failure: ApplyFailure) -> ButtonSlot | None:
+    name = failure.setting_label.removeprefix(_BINDING_LABEL_PREFIX)
+    if name == failure.setting_label:
+        return None
+    return ButtonSlot.__members__.get(name)
+
+
+def _bindings_to_keep(
+    settings_service: SettingsService,
+    slots: list[ButtonSlot],
+) -> tuple[str, ...]:
+    """Names of the slots that hold something this app can't write back.
+
+    A slot that can't be read now goes by what it was last read as on this
+    connection. Without that nothing is known about it, and it isn't kept. Two
+    unread in a row, or running out of time, means the controller isn't
+    answering, so stop asking.
+    """
+
+    last_seen = getattr(settings_service, "last_seen_button_binding", lambda _slot: None)
+    kept = {
+        slot.name
+        for slot in slots
+        if (seen := last_seen(slot)) is not None and not seen.is_writable
+    }
+    unread = 0
+    deadline = time.monotonic() + BINDING_CHECK_BUDGET_S
+    for slot in slots:
+        if time.monotonic() > deadline:
+            break
+        try:
+            mapping = settings_service.get_button_binding(slot)
+        except Exception as exc:  # noqa: BLE001 - this check must not stop an Apply
+            logger.warning("apply: could not check binding %s first: %s", slot, exc)
+            mapping = None
+        if not isinstance(mapping, ButtonMapping):
+            unread += 1
+            if unread == 2:
+                break
+            continue
+        unread = 0
+        if mapping.is_writable:
+            kept.discard(slot.name)
+        else:
+            kept.add(slot.name)
+    return tuple(slot.name for slot in slots if slot.name in kept)
 
 
 # Declarative trailer steps preserving hardware-validated write order.
@@ -357,6 +423,12 @@ class SettingsApplyCoordinator:
         )
         use_8point = has_8point_curve and settings_service.supports_8point_sensitivity()
 
+        # A combo, keyboard key or macro set elsewhere would be gone for good if
+        # this Apply wrote over it, so look before the first write.
+        result.kept_bindings = _bindings_to_keep(
+            settings_service, list(snapshot.button_bindings or {})
+        )
+
         def trailer_write(
             label,
             fn,
@@ -474,9 +546,11 @@ class SettingsApplyCoordinator:
                     )(value),
                 )
         for slot, mapping in (snapshot.button_bindings or {}).items():
+            if getattr(slot, "name", None) in result.kept_bindings:
+                continue
             slot_label = slot.name if hasattr(slot, "name") else str(slot)
             trailer_write(
-                f"binding_{slot_label}",
+                f"{_BINDING_LABEL_PREFIX}{slot_label}",
                 lambda slot=slot, mapping=mapping: settings_service.set_button_binding(
                     slot,
                     mapping,
@@ -543,6 +617,12 @@ class SettingsApplyCoordinator:
             unverified_writes=_merge_unverified_writes(
                 getattr(originating_result, "unverified_writes", ())
             ),
+            kept_bindings=_merge_unique_labels(
+                getattr(originating_result, "kept_bindings", ())
+            ),
+            maybe_renamed_paddles=_merge_unique_labels(
+                getattr(originating_result, "maybe_renamed_paddles", ())
+            ),
             no_restore_point=bool(
                 getattr(originating_result, "no_restore_point", False)
             ),
@@ -556,6 +636,27 @@ class SettingsApplyCoordinator:
         operation_is_current, run_operation = _bind_operation_admission(
             self._settings_service
         )
+
+        # One of these may have been given a macro or key since, or couldn't be
+        # read the first time. Look again before writing it.
+        slots = [
+            slot
+            for failure in retry_failures
+            if failure.retry_fn is not None
+            and (slot := _failed_binding_slot(failure)) is not None
+        ]
+        if slots and self._settings_service is not None:
+            found = _bindings_to_keep(self._settings_service, slots)
+            retry_failures = [
+                failure
+                for failure in retry_failures
+                if (slot := _failed_binding_slot(failure)) is None
+                or slot.name not in found
+            ]
+            retry_result.total_attempted = len(retry_failures)
+            retry_result.kept_bindings = _merge_unique_labels(
+                retry_result.kept_bindings, found
+            )
 
         for failure in retry_failures:
             if failure.retry_fn is None:

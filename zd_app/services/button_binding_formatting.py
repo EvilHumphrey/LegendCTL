@@ -8,6 +8,7 @@ fabricated button name) cannot drift between screens.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from zd_app.i18n import t
@@ -20,6 +21,8 @@ from zd_app.services.settings_service import (
 
 UNKNOWN_BINDING_GLYPH = "—"
 
+_WORD_SLOTS = frozenset({"UP", "RIGHT", "DOWN", "LEFT", "BACK", "START"})
+
 
 @dataclass(frozen=True)
 class ButtonBindingDisplay:
@@ -27,6 +30,14 @@ class ButtonBindingDisplay:
     color_role: str
     show_unknown_tooltip: bool = False
     remapped_tag: str = ""
+
+
+def format_slot_names(names: Iterable[str]) -> str:
+    """Slot names as they're labelled in the button editor."""
+
+    return ", ".join(
+        name.capitalize() if name in _WORD_SLOTS else name for name in names
+    )
 
 
 def slot_identity_target(slot: ButtonSlot) -> ControllerButtonTarget | None:

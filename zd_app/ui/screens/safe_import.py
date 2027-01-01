@@ -14,6 +14,7 @@ import json
 import dearpygui.dearpygui as dpg
 
 from zd_app.i18n import get_locale, t
+from zd_app.services.button_binding_formatting import format_slot_names
 from zd_app.storage.snapshot_codec import snapshot_to_dict
 from zd_app.ui import safe_import_badges as badges
 from zd_app.ui.fonts import font_for
@@ -295,6 +296,15 @@ def _render_scan_summary(shell, result: ImportResult) -> None:
                 t("safe_import.summary.unknown_fields", count=len(result.unknown_fields)),
                 color=shell.COLORS["warn"],
             )
+        if result.profile.maybe_renamed_paddles:
+            dpg.add_text(
+                t(
+                    "safe_import.summary.old_button_names",
+                    slots=format_slot_names(result.profile.maybe_renamed_paddles),
+                ),
+                color=shell.COLORS["warn"],
+                wrap=700,
+            )
 
 
 def _render_category_checklist(shell, result: ImportResult) -> None:
@@ -506,6 +516,26 @@ def open_result(shell) -> None:
             if getattr(audit, "sensitivity_downgrades", ()):
                 dpg.add_text(
                     t("apply.result.sens_8point_downgraded"),
+                    color=shell.COLORS["warn"],
+                    wrap=520,
+                )
+            if getattr(audit, "kept_bindings", ()):
+                dpg.add_text(
+                    t(
+                        "apply.result.bindings_kept",
+                        slots=format_slot_names(audit.kept_bindings),
+                    ),
+                    color=shell.COLORS["warn"],
+                    wrap=520,
+                )
+            if getattr(audit, "maybe_renamed_paddles", ()):
+                dpg.add_text(
+                    t(
+                        "safe_import.summary.old_button_names"
+                        if audit.controller_write == "not_performed"
+                        else "apply.result.old_button_names",
+                        slots=format_slot_names(audit.maybe_renamed_paddles),
+                    ),
                     color=shell.COLORS["warn"],
                     wrap=520,
                 )

@@ -1013,6 +1013,142 @@ class TestAppShellSettingsIntegration(_DpgContextTestCase):
         self.assertEqual(settings_service.set_all_deadzones.call_count, 2)
         self.assertEqual(settings_service.set_polling_rate.call_count, before_polling_calls)
 
+    def test_a_retry_that_left_everything_alone_does_not_say_it_wrote(self) -> None:
+        settings_service = MagicMock()
+        settings_service.get_button_binding.return_value = ButtonMapping(0x03, 0x00, 0x01)
+        shell = _make_shell(settings_service)
+        shell.refresh_from_controller = MagicMock()
+        write = MagicMock()
+        failure = ApplyFailure(
+            setting_label="binding_A", error="write failed", is_transient=True, retry_fn=write
+        )
+        shell.device_service = DeviceService()
+        shell._open_profile_apply_readback_details_modal = MagicMock()
+        with patch("zd_app.ui.app_shell.time.sleep"):
+            shell._retry_failed_settings(
+                [failure],
+                originating_result=ApplyResult(
+                    unverified_writes=("step_size",), maybe_renamed_paddles=("LM",)
+                ),
+            )
+        write.assert_not_called()
+        rendered = self._assert_no_write_recorded(shell)
+        self.assertIn("Nothing was written.", rendered)
+        self.assertIn("Left as they are: A.", rendered)
+        self.assertIn("Check that LM do what you want", rendered)
+        opened = shell._open_profile_apply_readback_details_modal
+        opened.assert_called_once_with(shell._last_apply_result)
+        self.assertNotIn("succeeded", rendered)
+        self.assertNotIn("Some changes were written", rendered)
+
+    def _assert_no_write_recorded(self, shell) -> str:
+        """The newest log line, once it's clear that no write was noted."""
+
+        service = shell.device_service
+        self.assertIsNone(service.last_write_duration_ms)
+        self.assertIsNone(service.state.last_apply_time)
+        self.assertNotIn(service.state.data_freshness, ("write_success", "write_failed"))
+        report = build_compatibility_report(
+            device_state=service.state,
+            last_write_duration_ms=service.last_write_duration_ms,
+            last_apply_result=service.last_apply_result,
+        )
+        self.assertIn(i18n.t("compat_report.evidence.write_not_tried"), report.to_issue_body())
+        newest = service.event_log[0]
+        return newest if isinstance(newest, str) else render_log_message(newest)
+
+    def test_an_apply_or_retry_stopped_before_it_sent_anything_is_not_a_write(self) -> None:
+        # The connection ended first, so every setting failed without a call.
+        failure = ApplyFailure(
+            setting_label="vibration", error="gone", is_transient=True, retry_fn=MagicMock()
+        )
+        stopped = ApplyResult(total_attempted=1, failed=[failure])
+        self.assertTrue(stopped.nothing_sent)
+        tried = replace(stopped, attempted_labels=("vibration",))
+        for result, sent in ((stopped, False), (tried, True)):
+            for retry in (False, True):
+                with self.subTest(sent=sent, retry=retry):
+                    shell = _make_shell(MagicMock())
+                    shell.refresh_from_controller = MagicMock()
+                    shell._record_wear_event = MagicMock()
+                    shell._open_profile_apply_readback_details_modal = MagicMock()
+                    shell.device_service = DeviceService()
+                    shell._apply_snapshot_to_controller = MagicMock(return_value=result)
+                    shell._apply_coordinator = MagicMock()
+                    shell._apply_coordinator.retry_failures.return_value = result
+                    with patch("zd_app.ui.app_shell.time.sleep"):
+                        if retry:
+                            shell._retry_failed_settings([failure], originating_result=result)
+                        else:
+                            shell._apply_wrapper_profile_snapshot("Apex", _full_snapshot())
+                    if sent:
+                        self.assertEqual(shell.device_service.state.data_freshness, "write_failed")
+                    else:
+                        self.assertIn("1 failed", self._assert_no_write_recorded(shell))
+                    if not retry:
+                        self.assertEqual(shell._record_wear_event.call_count, int(sent))
+                    # Either way the failures are shown, with Retry.
+                    shell._open_profile_apply_readback_details_modal.assert_called_once()
+
+    def test_an_apply_that_wrote_nothing_is_not_a_write(self) -> None:
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.B)
+        # The second is what's left of a profile that only had buttons it can't save.
+        for bindings, left_alone in (({ButtonSlot.A: plain}, True), ({}, False)):
+            settings_service = MagicMock()
+            settings_service.get_button_binding.return_value = ButtonMapping(0x03, 0x00, 0x01)
+            shell = _make_shell(settings_service)
+            shell.refresh_from_controller = MagicMock()
+            shell._record_wear_event = MagicMock()
+            shell.device_service = DeviceService()
+            with patch("zd_app.ui.app_shell.time.sleep"):
+                shell._apply_wrapper_profile_snapshot(
+                    "Apex", empty_snapshot(button_bindings=bindings)
+                )
+            settings_service.set_button_binding.assert_not_called()
+            shell._record_wear_event.assert_not_called()
+            rendered = self._assert_no_write_recorded(shell)
+            self.assertIn("Nothing was written.", rendered)
+            self.assertEqual("Left as they are: A." in rendered, left_alone)
+
+    def test_applying_a_profile_with_old_button_names_says_what_to_check(self) -> None:
+        snapshot = _full_snapshot(
+            step_size=None,
+            polling_rate=None,
+            back_paddle_bindings={
+                MacroSlot.LM: BackPaddleBinding(target=ControllerButtonTarget.LT),
+                MacroSlot.RM: BackPaddleBinding(target=ControllerButtonTarget.A),
+            },
+        )
+        for current in (False, True):
+            settings_service = MagicMock()
+            _ok_profile_write_results(settings_service)
+            settings_service.set_vibration.return_value = SimpleNamespace(
+                outcome=SetVibrationOutcome.WRITE_FAILED, error_code=995
+            )
+            store = MagicMock()
+            store.load.return_value = WrapperProfile(
+                "Apex", snapshot, current_button_names=current
+            )
+            shell = _make_shell(settings_service, store)
+            shell.refresh_from_controller = MagicMock()
+            shell._open_profile_apply_readback_details_modal = MagicMock()
+            note = i18n.t("apply.result.old_button_names", slots="LM")
+            with patch("zd_app.ui.app_shell.time.sleep"):
+                shell.apply_named_wrapper_profile("Apex")
+                first = shell.device_service.record_apply_result.call_args.args[1]
+                settings_service.set_vibration.return_value = SimpleNamespace(
+                    outcome=SetVibrationOutcome.OK, error_code=None
+                )
+                shell._retry_failed_settings()
+            retried = shell.device_service.record_apply_result.call_args.args[1]
+            self.assertIsNot(first, retried)
+            for message in (first, retried):
+                self.assertEqual(note in render_log_message(message), not current)
+            # The first had a failure to show anyway. The Retry had none.
+            opened = shell._open_profile_apply_readback_details_modal
+            self.assertEqual(opened.call_count, 1 if current else 2)
+            self.assertIs(opened.call_args.args[0] is shell._last_apply_result, not current)
+
     def test_retry_preserves_downgrade_and_no_restore_point_disclosures(self) -> None:
         settings_service = MagicMock()
         _ok_profile_write_results(settings_service)
@@ -1849,6 +1985,93 @@ class TestAppShellSettingsIntegration(_DpgContextTestCase):
         values = _run_with_widget_capture(lambda: shell.on_binding_source_changed("A"))
 
         self.assertEqual(values["binding_target_combo"], "B")
+
+    def test_a_mapping_it_cannot_write_clears_the_target(self) -> None:
+        shell = _make_shell(MagicMock())
+        shell.last_controller_snapshot = _full_snapshot(
+            button_bindings={
+                ButtonSlot.A: ButtonMapping(0x01, 0x16, 0x11),
+                ButtonSlot.B: ButtonMapping(0x03, 0x00, 0x01),
+            },
+        )
+        for label in ("A", "B"):
+            values = _run_with_widget_capture(lambda: shell.on_binding_source_changed(label))
+            self.assertEqual(values["binding_target_combo"], "")
+
+    def test_apply_button_binding_without_a_target_asks_for_one(self) -> None:
+        settings_service = MagicMock()
+        shell = _make_shell(settings_service)
+        values = {"binding_source_combo": "A", "binding_target_combo": ""}
+        shell.refresh_shell = MagicMock()
+        with patch("zd_app.ui.app_shell.dpg.get_value", side_effect=values.__getitem__):
+            self.assertIsNone(shell.apply_button_binding())
+        settings_service.set_button_binding.assert_not_called()
+        shell.device_service.record_apply_result.assert_not_called()
+        shell.device_service.log_event.assert_called_once_with(
+            "Choose a target action first. Nothing was sent."
+        )
+
+    def test_the_target_goes_by_the_newest_read_and_never_guesses(self) -> None:
+        settings_service = MagicMock()
+        seen = {ButtonSlot.A: ButtonMapping(0x03, 0x00, 0x01)}
+        settings_service.last_seen_button_binding.side_effect = seen.get
+        shell = _make_shell(settings_service)
+        plain = _controller_button_mapping(ControllerButtonTarget.B)
+        # A wasn't in the last full read, or was still plain then. B was in neither.
+        for bindings in ({}, {ButtonSlot.A: plain}):
+            shell.last_controller_snapshot = _full_snapshot(button_bindings=bindings)
+            for label in ("A", "B"):
+                values = _run_with_widget_capture(lambda: shell.on_binding_source_changed(label))
+                self.assertEqual(values["binding_target_combo"], "")
+        # A refresh that got no buttons at all doesn't leave the old target either.
+        settings_service.get_all_settings.return_value = _full_snapshot(button_bindings={})
+        values = _run_with_widget_capture(shell.refresh_from_controller)
+        self.assertEqual(values["binding_target_combo"], "")
+        # Nor does one that missed a button bring back what it did before.
+        seen[ButtonSlot.A] = plain
+        values = _run_with_widget_capture(lambda: shell.on_binding_source_changed("A"))
+        self.assertEqual(values["binding_target_combo"], "")
+        old = _controller_button_mapping(ControllerButtonTarget.X)
+        shell.last_controller_snapshot = _full_snapshot(button_bindings={ButtonSlot.A: old})
+        values = _run_with_widget_capture(lambda: shell.on_binding_source_changed("A"))
+        self.assertEqual(values["binding_target_combo"], "B")
+
+    def test_a_read_that_failed_completely_clears_the_target(self) -> None:
+        for outcome in ([OSError("gone")], []):
+            shell = _make_shell(_FlakyReadSettingsService(outcome, empty_controller_snapshot()))
+            shell.restore_point_service = None
+            values = _run_with_widget_capture(shell.refresh_from_controller)
+            self.assertIsNone(shell.last_controller_snapshot)
+            self.assertEqual(values["binding_target_combo"], "")
+        shell = _make_shell(MagicMock())
+        shell._dpg_context_ready = True
+        values = _run_with_widget_capture(shell._prepare_controller_snapshot_for_restore)
+        self.assertEqual(values["binding_target_combo"], "")
+
+    def test_save_current_names_the_buttons_it_leaves_out(self) -> None:
+        shell = _make_shell(MagicMock())
+        shell.wrapper_profile_store = MagicMock()
+        shell._record_settings_apply_result = MagicMock()
+        shell.last_controller_snapshot = _full_snapshot(
+            button_bindings={
+                ButtonSlot.A: _controller_button_mapping(ControllerButtonTarget.B),
+                ButtonSlot.UP: ButtonMapping(0x02, 0x00, 0x04),
+                ButtonSlot.LT: ButtonMapping(0x03, 0x00, 0x01),
+            },
+        )
+        shell.save_current_as_named_wrapper_profile("Race")
+        success, message = shell._record_settings_apply_result.call_args.args
+        self.assertTrue(success)
+        rendered = render_log_message(message)
+        self.assertIn("Saved profile 'Race'", rendered)
+        self.assertIn("Not in the profile: Up, LT.", rendered)
+
+    def test_apply_result_names_the_buttons_left_alone(self) -> None:
+        shell = _make_shell(MagicMock())
+        message = shell._with_sensitivity_downgrade_notice(
+            "Applied", ApplyResult(kept_bindings=("A", "BACK"))
+        )
+        self.assertIn("Left as they are: A, Back.", render_log_message(message))
 
     def test_on_binding_source_changed_unknown_slot_no_widget_change(self) -> None:
         shell = _make_shell(MagicMock())
@@ -3767,12 +3990,24 @@ class ProfileApplyReadbackVerificationTests(_DpgContextTestCase):
         )
         self.assertEqual(verification.mismatched, len(expected_plain_fields))
 
-        # The first read begins the shared post-apply sweep. Every event after
-        # it is a getter: the verifier cannot issue a second write.
+        # The bindings are looked at before the first write. After that, the
+        # first read begins the shared post-apply sweep. Every event after it
+        # is a getter: the verifier cannot issue a second write.
+        first_write = next(
+            index
+            for index, event in enumerate(settings_service.events)
+            if event[0] != "read"
+        )
+        self.assertTrue(
+            all(
+                event[1].startswith("get_button_binding(")
+                for event in settings_service.events[:first_write]
+            )
+        )
         first_read = next(
             index
             for index, event in enumerate(settings_service.events)
-            if event[0] == "read"
+            if index > first_write and event[0] == "read"
         )
         self.assertTrue(
             all(event[0] == "read" for event in settings_service.events[first_read:])

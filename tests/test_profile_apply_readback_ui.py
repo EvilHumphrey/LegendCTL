@@ -566,11 +566,14 @@ class ProfileApplyReadbackUiTests(unittest.TestCase):
             shell._sync_profile_apply_readback_details_action()
             shell._last_apply_result = ApplyResult()
             shell._sync_profile_apply_readback_details_action()
+            shell._last_apply_result = ApplyResult(maybe_renamed_paddles=("LM",))
+            shell._sync_profile_apply_readback_details_action()
 
         configure_item.assert_has_calls(
             [
                 call("footer_apply_readback_details_button", show=True),
                 call("footer_apply_readback_details_button", show=False),
+                call("footer_apply_readback_details_button", show=True),
             ]
         )
 

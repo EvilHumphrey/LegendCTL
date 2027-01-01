@@ -16,13 +16,16 @@ from zd_app.services.settings_apply_coordinator import (
     ApplyFailure,
     ApplyResult,
     SettingsApplyCoordinator,
+    _bindings_to_keep,
     outcome_is_success,
+    snapshot_as_sent,
 )
 from zd_app.services.settings_service import (
     AxisInversion,
     BackPaddleBinding,
     ButtonMapping,
     ButtonSlot,
+    ControllerButtonTarget,
     ControllerSnapshot,
     LIGHTING_VERIFY_SETTLE_S,
     LightingMode,
@@ -449,6 +452,154 @@ class CoordinatorCallbacksTests(unittest.TestCase):
         self.assertEqual(events, ["started", "finished"])
         self.assertEqual(result.total_attempted, 0)
         self.assertEqual(len(result.failed), 1)
+
+
+class CoordinatorKeptBindingsTests(unittest.TestCase):
+    """An Apply never writes over a button this app couldn't put back."""
+
+    def _apply(self, live: dict, *slots: ButtonSlot):
+        service = mock.Mock()
+        service.get_button_binding.side_effect = lambda slot: live.get(slot)
+        service.set_button_binding.return_value = _polling_result(SetPollingRateOutcome.OK)
+        service.set_polling_rate.return_value = _polling_result(SetPollingRateOutcome.OK)
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.A)
+        snapshot = _empty_snapshot(
+            polling_rate=PollingRate.HZ_1000, button_bindings={slot: plain for slot in slots}
+        )
+        result = SettingsApplyCoordinator(
+            service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
+        ).apply_snapshot(snapshot)
+        written = [call.args[0] for call in service.set_button_binding.call_args_list]
+        return service, snapshot, result, written
+
+    def test_combo_keyboard_key_and_macro_are_left_alone(self) -> None:
+        service, snapshot, result, written = self._apply(
+            {
+                ButtonSlot.A: ButtonMapping(0x01, 0x16, 0x11),  # Two buttons at once.
+                ButtonSlot.B: ButtonMapping(0x02, 0x00, 0x04),  # A keyboard key.
+                ButtonSlot.X: ButtonMapping(0x03, 0x00, 0x01),  # A macro.
+                ButtonSlot.Y: ButtonMapping.controller_button(ControllerButtonTarget.B),
+            },
+            ButtonSlot.A, ButtonSlot.B, ButtonSlot.X, ButtonSlot.Y,
+        )
+        self.assertEqual(written, [ButtonSlot.Y])
+        self.assertEqual(result.kept_bindings, ("A", "B", "X"))
+        self.assertEqual(result.total_attempted, 2)  # Polling rate and Y.
+        self.assertEqual(result.failed, [])
+        self.assertEqual(set(snapshot_as_sent(snapshot, result).button_bindings), {ButtonSlot.Y})
+        # It looks before it changes anything.
+        names = [call[0] for call in service.method_calls]
+        self.assertLess(
+            max(i for i, n in enumerate(names) if n == "get_button_binding"),
+            min(i for i, n in enumerate(names) if n.startswith("set_")),
+        )
+
+    def test_a_slot_that_cannot_be_read_is_written_as_before(self) -> None:
+        _service, _snapshot, result, written = self._apply(
+            {ButtonSlot.B: ButtonMapping(0x03, 0x00, 0x01)}, ButtonSlot.A, ButtonSlot.B
+        )
+        self.assertEqual(written, [ButtonSlot.A])
+        self.assertEqual(result.kept_bindings, ("B",))
+
+    def test_it_stops_asking_a_controller_that_is_not_answering(self) -> None:
+        service, _snapshot, result, written = self._apply({}, *ButtonSlot)
+        self.assertEqual(service.get_button_binding.call_count, 2)
+        self.assertEqual(len(written), len(ButtonSlot))
+        self.assertEqual(result.kept_bindings, ())
+
+    def test_no_bindings_means_no_reads(self) -> None:
+        service, _snapshot, _result, _written = self._apply({})
+        service.get_button_binding.assert_not_called()
+
+    def test_an_earlier_read_decides_only_when_this_one_fails(self) -> None:
+        service = mock.Mock()
+        live = {ButtonSlot.B: ButtonMapping.controller_button(ControllerButtonTarget.B)}
+        service.get_button_binding.side_effect = lambda slot: live.get(slot)
+        service.set_button_binding.return_value = _polling_result(SetPollingRateOutcome.OK)
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.A)
+        macro = ButtonMapping(0x03, 0x00, 0x01)
+        service.last_seen_button_binding.side_effect = {
+            ButtonSlot.A: macro,
+            ButtonSlot.B: macro,
+            ButtonSlot.X: plain,
+            ButtonSlot.LB: macro,
+        }.get
+        # X, Y and LB: two unread in a row end the check before it gets to LB.
+        slots = (ButtonSlot.A, ButtonSlot.B, ButtonSlot.X, ButtonSlot.Y, ButtonSlot.LB)
+        result = SettingsApplyCoordinator(
+            service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
+        ).apply_snapshot(
+            _empty_snapshot(button_bindings={slot: plain for slot in slots}),
+        )
+        self.assertEqual(result.kept_bindings, ("A", "LB"))
+        written = [call.args[0] for call in service.set_button_binding.call_args_list]
+        self.assertEqual(written, [ButtonSlot.B, ButtonSlot.X, ButtonSlot.Y])
+
+    def test_the_check_runs_out_of_time(self) -> None:
+        service = mock.Mock()
+        service.get_button_binding.return_value = ButtonMapping.controller_button(
+            ControllerButtonTarget.A
+        )
+        with mock.patch(
+            "zd_app.services.settings_apply_coordinator.time.monotonic",
+            side_effect=[0.0, 1.0, 2.9, 3.1],
+        ):
+            _bindings_to_keep(service, list(ButtonSlot))
+        self.assertEqual(service.get_button_binding.call_count, 2)
+
+    def test_retry_goes_by_the_last_read_when_it_cannot_read_a_button(self) -> None:
+        service = mock.Mock()
+        service.get_button_binding.return_value = None
+        service.last_seen_button_binding.return_value = None
+        service.set_button_binding.return_value = _polling_result(
+            SetPollingRateOutcome.WRITE_FAILED
+        )
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.A)
+        coordinator = SettingsApplyCoordinator(
+            service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
+        )
+        first = coordinator.apply_snapshot(
+            _empty_snapshot(button_bindings={ButtonSlot.A: plain})
+        )
+        # The read after that Apply found a macro.
+        service.last_seen_button_binding.return_value = ButtonMapping(0x03, 0x00, 0x01)
+        service.set_button_binding.reset_mock()
+        retry = coordinator.retry_failures(first.failed, originating_result=first)
+        service.set_button_binding.assert_not_called()
+        self.assertEqual((retry.total_attempted, retry.kept_bindings), (0, ("A",)))
+
+    def test_retry_looks_again_before_writing_a_button(self) -> None:
+        service = mock.Mock()
+        service.get_button_binding.return_value = None
+        service.set_button_binding.return_value = _polling_result(
+            SetPollingRateOutcome.WRITE_FAILED
+        )
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.A)
+        coordinator = SettingsApplyCoordinator(
+            service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
+        )
+        first = coordinator.apply_snapshot(
+            _empty_snapshot(button_bindings={ButtonSlot.A: plain, ButtonSlot.B: plain})
+        )
+        self.assertEqual(len(first.failed), 2)
+        # A has a macro now, or had one that couldn't be read before.
+        live = {ButtonSlot.A: ButtonMapping(0x03, 0x00, 0x01), ButtonSlot.B: plain}
+        service.get_button_binding.side_effect = live.get
+        service.get_button_binding.return_value = mock.DEFAULT
+        service.set_button_binding.reset_mock()
+        service.set_button_binding.return_value = _polling_result(SetPollingRateOutcome.OK)
+        retry = coordinator.retry_failures(first.failed, originating_result=first)
+        service.set_button_binding.assert_called_once_with(ButtonSlot.B, plain)
+        self.assertEqual(retry.kept_bindings, ("A",))
+        self.assertEqual((retry.total_attempted, retry.succeeded), (1, 1))
+        self.assertEqual(retry.failed, [])
+        self.assertEqual(retry.succeeded_labels, ("binding_B",))
+
+    def test_retry_still_says_which_were_left_alone(self) -> None:
+        retry = SettingsApplyCoordinator(mock.Mock()).retry_failures(
+            [], originating_result=ApplyResult(kept_bindings=("A",))
+        )
+        self.assertEqual(retry.kept_bindings, ("A",))
 
 
 class CoordinatorRetryTests(unittest.TestCase):
@@ -1213,7 +1364,10 @@ class CoordinatorFieldTrailerTests(unittest.TestCase):
 
         coordinator.apply_snapshot(snapshot)
 
-        method_calls = [c[0] for c in settings_service.method_calls]
+        # Writes only. The bindings are looked at before any of them.
+        method_calls = [
+            c[0] for c in settings_service.method_calls if c[0].startswith("set_")
+        ]
         # polling first, step_size last (now via the verified setter)
         self.assertEqual(method_calls[0], "set_polling_rate")
         self.assertEqual(method_calls[-1], "set_step_size_verified")
