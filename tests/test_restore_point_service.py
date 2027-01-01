@@ -3244,17 +3244,22 @@ class VerifyAppliedSnapshotTests(unittest.TestCase):
             ([], ["back_paddle_bindings[M1]"]),
         )
 
-    def test_readable_collection_missing_key_is_mismatched(self) -> None:
-        # Buttons/lighting have a real read path that enumerates every slot —
-        # an applied slot absent from the read-back means the write didn't
-        # leave a value, which is a mismatch (not an honest read gap).
-        applied = _verify_snapshot(
-            button_bindings={ButtonSlot.A: ButtonMapping(0, 0, 0)}
-        )
-        self.assertEqual(
-            verify_applied_snapshot(applied, _verify_snapshot()),
-            (["button_bindings[A]"], []),
-        )
+    def test_readable_collection_missing_key_is_unverifiable(self) -> None:
+        # The getters give None when a read failed, so a slot that's missing
+        # says nothing about what the controller has. One that differs does.
+        plain = ButtonMapping(0, 0, 0)
+        applied = _verify_snapshot(button_bindings={ButtonSlot.A: plain, ButtonSlot.B: plain})
+        for read, expected in (
+            ({}, ([], ["button_bindings[A]", "button_bindings[B]"])),
+            ({ButtonSlot.B: plain}, ([], ["button_bindings[A]"])),
+            (
+                {ButtonSlot.B: ButtonMapping(1, 0, 1)},
+                (["button_bindings[B]"], ["button_bindings[A]"]),
+            ),
+        ):
+            self.assertEqual(
+                verify_applied_snapshot(applied, _verify_snapshot(button_bindings=read)), expected
+            )
 
     def test_readable_collection_value_differs_is_mismatched(self) -> None:
         applied = _verify_snapshot(
@@ -3408,7 +3413,7 @@ class PartialCaptureCollectionVerifyTests(unittest.TestCase):
         self.assertNotIn("A=", outcome.observed_value)
         self.assertNotIn("X=", outcome.observed_value)
 
-    def test_field_outcomes_applied_entry_absent_from_readback_is_mismatch(self) -> None:
+    def test_field_outcomes_applied_entry_absent_from_readback_is_not_a_mismatch(self) -> None:
         applied = _verify_snapshot(
             button_bindings={ButtonSlot.A: self._BIND_A, ButtonSlot.B: self._BIND_B}
         )
@@ -3425,9 +3430,9 @@ class PartialCaptureCollectionVerifyTests(unittest.TestCase):
         )
 
         outcome = outcomes[0]
-        self.assertIs(outcome.verify_matched, False)
-        self.assertEqual(outcome.observed_value, "B=None")
-        self.assertTrue(outcome.expected_value.startswith("B="))
+        self.assertIsNone(outcome.verify_matched)
+        self.assertEqual(outcome.verify_note, "read-back did not return a value")
+        self.assertIsNone(outcome.observed_value)
 
     def test_field_outcomes_back_paddles_stay_could_not_verify(self) -> None:
         applied = _verify_snapshot(

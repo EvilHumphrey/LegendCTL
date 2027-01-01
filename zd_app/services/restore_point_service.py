@@ -1110,11 +1110,9 @@ def verify_applied_snapshot(
     Returns ``(mismatched_fields, unverifiable_fields)``:
 
     * mismatched — the device read back a value that differs from what was
-      applied (or a readable collection is missing an applied slot/zone: the
-      read path enumerates every entry, so an absent one means the device
-      answered with nothing where the write burst should have left a value);
-    * unverifiable — no honest read-back exists: a scalar (or rider) read
-      back ``None``, or a ``back_paddle_bindings`` entry — a write-only HID
+      applied;
+    * unverifiable — no honest read-back exists: a scalar (or rider), slot or
+      zone read back nothing, or a ``back_paddle_bindings`` entry — a write-only HID
       surface (see :data:`_PREVIEW_EXCLUDED_FIELDS`) the device cannot echo.
 
     Both lists empty == every written field was positively confirmed.
@@ -1151,15 +1149,12 @@ def verify_applied_snapshot(
         if not applied_entries:
             continue
         read_entries = getattr(readback, name, None) or {}
-        write_only = name in _PREVIEW_EXCLUDED_FIELDS
         for key, _applied_value, read_value in _mismatched_collection_entries(
             name, applied_entries, read_entries
         ):
-            entry_name = f"{name}[{key.name}]"
-            if read_value is None:
-                (unverifiable if write_only else mismatched).append(entry_name)
-            else:
-                mismatched.append(entry_name)
+            (unverifiable if read_value is None else mismatched).append(
+                f"{name}[{key.name}]"
+            )
 
     return mismatched, unverifiable
 

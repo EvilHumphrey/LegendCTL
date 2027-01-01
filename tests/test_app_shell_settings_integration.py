@@ -1057,6 +1057,39 @@ class TestAppShellSettingsIntegration(_DpgContextTestCase):
         newest = service.event_log[0]
         return newest if isinstance(newest, str) else render_log_message(newest)
 
+    def test_an_apply_or_retry_stopped_before_it_sent_anything_is_not_a_write(self) -> None:
+        # The connection ended first, so every setting failed without a call.
+        failure = ApplyFailure(
+            setting_label="vibration", error="gone", is_transient=True, retry_fn=MagicMock()
+        )
+        stopped = ApplyResult(total_attempted=1, failed=[failure])
+        self.assertTrue(stopped.nothing_sent)
+        tried = replace(stopped, attempted_labels=("vibration",))
+        for result, sent in ((stopped, False), (tried, True)):
+            for retry in (False, True):
+                with self.subTest(sent=sent, retry=retry):
+                    shell = _make_shell(MagicMock())
+                    shell.refresh_from_controller = MagicMock()
+                    shell._record_wear_event = MagicMock()
+                    shell._open_profile_apply_readback_details_modal = MagicMock()
+                    shell.device_service = DeviceService()
+                    shell._apply_snapshot_to_controller = MagicMock(return_value=result)
+                    shell._apply_coordinator = MagicMock()
+                    shell._apply_coordinator.retry_failures.return_value = result
+                    with patch("zd_app.ui.app_shell.time.sleep"):
+                        if retry:
+                            shell._retry_failed_settings([failure], originating_result=result)
+                        else:
+                            shell._apply_wrapper_profile_snapshot("Apex", _full_snapshot())
+                    if sent:
+                        self.assertEqual(shell.device_service.state.data_freshness, "write_failed")
+                    else:
+                        self.assertIn("1 failed", self._assert_no_write_recorded(shell))
+                    if not retry:
+                        self.assertEqual(shell._record_wear_event.call_count, int(sent))
+                    # Either way the failures are shown, with Retry.
+                    shell._open_profile_apply_readback_details_modal.assert_called_once()
+
     def test_an_apply_that_wrote_nothing_is_not_a_write(self) -> None:
         plain = ButtonMapping.controller_button(ControllerButtonTarget.B)
         # The second is what's left of a profile that only had buttons it can't save.

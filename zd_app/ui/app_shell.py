@@ -5316,7 +5316,8 @@ class AppShell:
                 controller_stable_identifier=apply_presence_key[2],
             )
             wrote_nothing = self._wrote_nothing(apply_result)
-            if not wrote_nothing:
+            sent_nothing = self._sent_nothing(apply_result)
+            if not sent_nothing:
                 self._record_wear_event(
                     PROFILE_APPLY,
                     summary=f"Applied profile: {name}",
@@ -5366,7 +5367,7 @@ class AppShell:
                 )
                 message = self._with_sensitivity_downgrade_notice(message, apply_result)
                 self._record_settings_apply_result(
-                    False,
+                    None if sent_nothing else False,
                     message,
                     no_restore_point=no_restore_point,
                 )
@@ -6351,7 +6352,7 @@ class AppShell:
                 )
                 message = self._with_sensitivity_downgrade_notice(message, retry_result)
                 self._record_settings_apply_result(
-                    False,
+                    None if self._sent_nothing(retry_result) else False,
                     message,
                     no_restore_point=retry_result.no_restore_point,
                 )
@@ -6639,8 +6640,9 @@ class AppShell:
             self._render_settings_snapshot_status()
 
     def _update_target_combo_for_slot(self, slot: ButtonSlot) -> None:
-        # Only what the settings on screen have. The last good read of a button
-        # can be from before one that failed, so it isn't a suggestion.
+        # Only what the settings on screen have: the last read, or a write made
+        # here since. The last good read of a button can be from before one
+        # that failed, so it isn't a suggestion.
         snapshot = self.last_controller_snapshot
         mapping = snapshot.button_bindings.get(slot) if snapshot is not None else None
         if mapping is not None:
@@ -6710,9 +6712,10 @@ class AppShell:
     ) -> None:
         """Fold a just-applied button binding into the cached snapshot.
 
-        ``apply_button_binding`` wrote ``mapping`` to the device, so it is the
-        authoritative current value for ``slot`` — record it WITHOUT a device
-        read so the read-only Current Bindings display can refresh in place.
+        ``apply_button_binding`` sent ``mapping`` and the write call succeeded.
+        The controller hasn't confirmed it, but it's the newest value there is
+        for ``slot`` until the next read, so the Current Bindings display can
+        refresh in place.
         Mirrors :meth:`_remember_back_paddle_binding`'s locked
         read-modify-write so a concurrent snapshot overwrite (refresh on_done /
         Save-As) can't drop it.
@@ -9468,12 +9471,12 @@ class AppShell:
             message = self._with_sensitivity_downgrade_notice(
                 message, apply_result
             )
-        wrote_nothing = (
+        sent_nothing = (
             apply_to_controller
             and apply_result is not None
-            and self._wrote_nothing(apply_result)
+            and self._sent_nothing(apply_result)
         )
-        self._record_settings_apply_result(None if wrote_nothing else True, message)
+        self._record_settings_apply_result(None if sent_nothing else True, message)
         self._refresh_footer_profile_combo(selected_name=name)
         self.rebuild_current_screen()
         apply_failed = (
