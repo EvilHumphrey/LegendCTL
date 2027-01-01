@@ -63,10 +63,10 @@ So binding an extra button to LT made it press Back. The names are right now.
   on this connection. With nothing to go by, it writes the button as before. It
   stops looking after two failed reads in a row or about three seconds, and the
   buttons after that are treated the same way.
-- A profile or restore point saved by an earlier version while an ordinary button
-  had a macro or keyboard key still doesn't open. One saved with a button combo may
-  open, but has only one of the combo's buttons, and the other can't be recovered
-  from the file.
+- A profile or restore point that an earlier version saved with a macro or keyboard
+  key on an ordinary button still doesn't open. If it saved a button combo, the
+  file may open, but only one of the combo's buttons was saved. The other can't be
+  recovered from the file.
 
 ## What was tested
 
