@@ -43,6 +43,7 @@ from zd_app.storage.restore_point_models import (
     restore_point_to_dict,
 )
 from zd_app.storage.settings_store import initialize_user_data_dir
+from zd_app.storage.snapshot_codec import BUTTON_NAMES_BEFORE, rename_paddle_targets
 
 
 logger = logging.getLogger(__name__)
@@ -161,6 +162,11 @@ class RestorePointStore:
     def _source_fingerprint(rp: RestorePoint) -> str:
         payload = restore_point_to_dict(rp)
         payload.pop("last_restore_attempt", None)
+        # Fingerprints saved before six buttons were renamed used the old names.
+        payload.pop("button_names", None)
+        payload["snapshot"] = rename_paddle_targets(
+            payload["snapshot"], {new: old for old, new in BUTTON_NAMES_BEFORE.items()}
+        )
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"),
                                ensure_ascii=True, allow_nan=False).encode("utf-8")
         return hashlib.sha256(canonical).hexdigest()
@@ -238,6 +244,7 @@ class RestorePointStore:
         :class:`RestorePointSchemaError` for unreadable files.
         """
 
+        refused: RestorePointParseError | None = None
         for path in self.base_dir.glob("*.json"):
             try:
                 payload = read_guarded_json(path)
@@ -246,7 +253,13 @@ class RestorePointStore:
                 continue
             if not isinstance(payload, dict) or payload.get("id") != rp_id:
                 continue
-            return self._with_attempt(restore_point_from_dict(payload))
+            try:
+                return self._with_attempt(restore_point_from_dict(payload))
+            except RestorePointParseError as exc:
+                # Another file can have the same id, like a changed copy.
+                refused = refused or exc
+        if refused is not None:
+            raise refused
         raise FileNotFoundError(f"restore point not found: {rp_id!r}")
 
     # -- delete + prune -----------------------------------------------------
@@ -260,6 +273,10 @@ class RestorePointStore:
             except (OSError, ValueError, RecursionError, json.JSONDecodeError):
                 continue
             if isinstance(payload, dict) and payload.get("id") == rp_id:
+                try:
+                    restore_point_from_dict(payload)
+                except RestorePointParseError:
+                    continue  # Not the one on screen: that list leaves these out.
                 path.unlink()
                 self._remove_attempt(rp_id)
                 return True
@@ -285,10 +302,14 @@ class RestorePointStore:
         """
 
         protect_set = set(protect)
-        valid, _ = self.list()
+        valid, skipped = self.list()
+        unreadable = {file.path for file in skipped}
         # Map id -> path so we can unlink without re-glob'ing.
         id_to_path: dict[str, Path] = {}
         for path in self.base_dir.glob("*.json"):
+            # A file we couldn't use may still have the id of one we could.
+            if str(path) in unreadable:
+                continue
             try:
                 payload = read_guarded_json(path)
             except (OSError, ValueError, RecursionError, json.JSONDecodeError):

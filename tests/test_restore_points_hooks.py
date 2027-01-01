@@ -30,6 +30,7 @@ from unittest.mock import MagicMock
 import dearpygui.dearpygui as dpg
 
 from tests.r2_shell_test_helpers import make_shell
+from zd_app.models import WrapperProfile
 from zd_app.services._log_entry import ComposedLogEntry, render_log_message
 from zd_app.services.settings_apply_coordinator import outcome_label
 from zd_app.services.settings_service import (
@@ -135,7 +136,7 @@ class ProfileApplyHookTests(unittest.TestCase):
             back_paddle_bindings={},
             step_size=128 if with_device else None,
         )
-        return SimpleNamespace(name="Apex", snapshot=snapshot)
+        return WrapperProfile(name="Apex", snapshot=snapshot)
 
     def test_include_device_true_fires_before_profile_apply_with_device_settings(self) -> None:
         profile = self._profile(with_device=True)

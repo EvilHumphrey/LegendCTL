@@ -42,13 +42,23 @@ _SUPPORTED_BUTTON_TARGET_VALUES: frozenset[int] = frozenset(
 )
 
 
-def snapshot_to_dict(snapshot: ControllerSnapshot) -> dict[str, Any]:
-    """Serialize a :class:`ControllerSnapshot` using the explicit field table."""
+def snapshot_to_dict(
+    snapshot: ControllerSnapshot, *, for_display: bool = False
+) -> dict[str, Any]:
+    """Serialize a :class:`ControllerSnapshot` using the explicit field table.
 
-    return {
+    Buttons this app can't write back are left out, unless it's ``for_display``.
+    """
+
+    payload = {
         field_name: encoder(getattr(snapshot, field_name))
         for field_name, encoder, _decoder in _SNAPSHOT_FIELD_SPECS
     }
+    if for_display:
+        payload["button_bindings"] = _enum_map_to_dict(
+            snapshot.button_bindings, _button_mapping_to_dict
+        )
+    return payload
 
 
 def snapshot_from_dict(payload: dict[str, Any]) -> ControllerSnapshot:
@@ -362,6 +372,17 @@ def _button_mapping_to_dict(mapping: ButtonMapping) -> dict[str, Any]:
     }
 
 
+def _button_bindings_to_dict(
+    bindings: dict[ButtonSlot, ButtonMapping] | None,
+) -> dict[str, Any]:
+    # A combo, keyboard key or macro set in the ZD app is left out. This app
+    # can't write one back, and the decoder below would refuse the whole file.
+    return _enum_map_to_dict(
+        {slot: m for slot, m in (bindings or {}).items() if m.is_writable},
+        _button_mapping_to_dict,
+    )
+
+
 def _button_mapping_from_dict(payload: dict[str, Any]) -> ButtonMapping:
     target_kind = _byte(payload["target_kind"], "button.target_kind")
     target_low = _byte(payload["target_low"], "button.target_low")
@@ -384,6 +405,50 @@ def _button_mapping_from_dict(payload: dict[str, Any]) -> ButtonMapping:
         target_kind=target_kind,
         target_low=target_low,
         target_value=target_value,
+    )
+
+
+# Six buttons once had each other's names: what was called LT was really Back,
+# and so on. Extra-button targets are saved by name, so a file has to say which
+# names it used. Everything else is stored by number.
+BUTTON_NAMES_VERSION = 2
+BUTTON_NAMES_BEFORE = {
+    "LT": "BACK",
+    "RT": "START",
+    "BACK": "LS",
+    "START": "RS",
+    "LS": "LT",
+    "RS": "RT",
+}
+
+
+def has_current_button_names(payload: dict[str, Any]) -> bool:
+    version = payload.get("button_names")
+    return type(version) is int and version == BUTTON_NAMES_VERSION
+
+
+def rename_paddle_targets(snapshot: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
+    """Return a serialized snapshot with its extra-button targets renamed."""
+
+    paddles = snapshot.get("back_paddle_bindings")
+    if not isinstance(paddles, dict):
+        return snapshot
+    renamed = {}
+    for slot, binding in paddles.items():
+        target = binding.get("target") if isinstance(binding, dict) else None
+        if isinstance(target, str):
+            binding = {**binding, "target": names.get(target, target)}
+        renamed[slot] = binding
+    return {**snapshot, "back_paddle_bindings": renamed}
+
+
+def paddles_with_changed_names(snapshot: ControllerSnapshot) -> tuple[str, ...]:
+    """Extra buttons set to one of the six buttons whose names changed."""
+
+    return tuple(
+        slot.name
+        for slot, binding in (getattr(snapshot, "back_paddle_bindings", None) or {}).items()
+        if binding.target is not None and binding.target.name in BUTTON_NAMES_BEFORE
     )
 
 
@@ -510,7 +575,7 @@ _SNAPSHOT_FIELD_SPECS: tuple[tuple[str, Callable[[Any], Any], Callable[[Any], An
     ("trigger_right", _trigger_to_dict, _trigger_from_dict),
     (
         "button_bindings",
-        lambda val: _enum_map_to_dict(val, _button_mapping_to_dict),
+        _button_bindings_to_dict,
         lambda raw: _enum_map_from_dict(raw, ButtonSlot, _button_mapping_from_dict),
     ),
     (

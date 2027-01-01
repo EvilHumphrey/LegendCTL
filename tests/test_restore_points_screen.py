@@ -1407,6 +1407,38 @@ class ResultViewTests(unittest.TestCase):
             ps.build()
         self.assertIn(t("apply.result.sens_8point_downgraded"), " ".join(ps.text_strings()))
 
+    def test_result_view_names_the_buttons_left_alone(self) -> None:
+        state = screen.RestorePointsScreenState(
+            view=screen.VIEW_RESULT,
+            selected_rp_id="rp_test",
+            result=replace(_result(), kept_bindings=("LT", "BACK")),
+        )
+        shell = _shell_with(_FakeService(valid=[_rp(id="rp_test")]), screen_state=state)
+        with _PatchedScreen(shell) as ps:
+            ps.build()
+        self.assertIn("Left as they are: LT, Back.", " ".join(ps.text_strings()))
+
+    def test_a_restore_that_wrote_nothing_does_not_say_it_failed(self) -> None:
+        result = replace(
+            _result(),
+            label=RestoreResultLabel.RESTORE_FAILED,
+            attempted=0,
+            fields=(),
+            kept_bindings=("A",),
+        )
+        self.assertEqual(
+            screen._result_header_key(result), "restore_points.result.header.nothing_written"
+        )
+        self.assertEqual(
+            screen._result_header_key(replace(result, kept_bindings=())),
+            "restore_points.result.header.restore_failed",
+        )
+        # Nor is there a write to call a success or a failure.
+        shell = MagicMock()
+        for shown, success in ((result, None), (replace(result, kept_bindings=()), False)):
+            screen._record_restore_footer_result(shell, shown)
+            self.assertIs(shell._record_settings_apply_result.call_args.args[0], success)
+
     def test_result_view_renders_both_apply_disclosures(self) -> None:
         state = screen.RestorePointsScreenState(
             view=screen.VIEW_RESULT,

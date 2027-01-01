@@ -39,6 +39,7 @@ import dearpygui.dearpygui as dpg
 
 from zd_app.i18n import t
 from zd_app.services._log_entry import LogEntry
+from zd_app.services.button_binding_formatting import format_slot_names
 from zd_app.services.restore_field_formatting import format_field_value
 from zd_app.services.restore_points import (
     CLAIM_BOUNDARY_PARAGRAPH,
@@ -899,6 +900,17 @@ def _build_confirm(shell, service, state: RestorePointsScreenState) -> None:
         )
 
 
+def _render_kept_bindings(shell, names: tuple[str, ...]) -> None:
+    """Name the buttons a restore leaves alone, before and after it runs."""
+
+    if names:
+        dpg.add_text(
+            t("apply.result.bindings_kept", slots=format_slot_names(names)),
+            color=shell.COLORS["warn"],
+            wrap=900,
+        )
+
+
 def _build_confirm_preview(
     shell,
     preview: RestorePreview,
@@ -915,6 +927,7 @@ def _build_confirm_preview(
     section_title(
         t("restore_points.confirm.preview_heading"),
     )
+    _render_kept_bindings(shell, preview.kept_bindings)
     if (
         preview.fields_changing == 0
         and preview.fields_unreadable == 0
@@ -1027,14 +1040,21 @@ def _build_in_progress(shell, service, state: RestorePointsScreenState) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _result_header_key(result: RestoreResult) -> str:
+    if result.nothing_written:
+        return "restore_points.result.header.nothing_written"
+    return _RESULT_HEADER_KEYS.get(
+        result.label, "restore_points.result.header.restore_failed"
+    )
+
+
 def _build_result(shell, service, state: RestorePointsScreenState) -> None:
     result = state.result
     if result is None:
         _back_to_list(shell, status="", status_kind="info")
         return
 
-    header_key = _RESULT_HEADER_KEYS.get(result.label, "restore_points.result.header.restore_failed")
-    screen_title(t(header_key))
+    screen_title(t(_result_header_key(result)))
     dpg.add_spacer(height=SPACE_MD)
 
     # Six count rows. Fit to content (DPG-2.x auto_resize_y, legacy fill flag
@@ -1071,6 +1091,7 @@ def _build_result(shell, service, state: RestorePointsScreenState) -> None:
             color=shell.COLORS["warn"],
             wrap=900,
         )
+    _render_kept_bindings(shell, result.kept_bindings)
     if result.unverified_writes:
         dpg.add_text(
             t("apply.result.write_unverified"),
@@ -1504,11 +1525,12 @@ def _execute_restore(shell) -> None:
             _record_restore_footer_result(shell, None)
             shell.rebuild_current_screen()
             return
+        # A completed Restore crossed its write burst, unless it left everything alone.
+        may_have_written = getattr(outcome, "nothing_written", False) is not True
         if not presence_guard():
-            # A completed Restore necessarily crossed its write burst. If B
-            # became current before the render-side completion, discard the
+            # If B became current before the render-side completion, discard the
             # result rather than presenting A's verification as B's.
-            finish_presence_changed(writes_may_have_occurred=True)
+            finish_presence_changed(writes_may_have_occurred=may_have_written)
             return
         publish_readback = getattr(shell, "_publish_restore_readback", None)
         if (
@@ -1522,7 +1544,7 @@ def _execute_restore(shell) -> None:
                 presence_generation,
             )
         if not presence_guard():
-            finish_presence_changed(writes_may_have_occurred=True)
+            finish_presence_changed(writes_may_have_occurred=may_have_written)
             return
         _invalidate_prepared_restore(state)
         _record_restore_footer_result(shell, outcome)
@@ -1566,11 +1588,13 @@ def _record_restore_footer_result(shell, result: RestoreResult | None) -> None:
         success = False
     else:
         message = LogEntry(timestamp, "restore_points.result.footer", {
-            "status_key": _RESULT_HEADER_KEYS.get(result.label, "restore_points.result.header.restore_failed"),
+            "status_key": _result_header_key(result),
             "matched": result.verified_matched,
             "attempted": result.attempted,
         })
-        success = result.label in (RestoreResultLabel.VERIFIED, RestoreResultLabel.RESTORED_WITH_WARNINGS)
+        success = None if result.nothing_written else result.label in (
+            RestoreResultLabel.VERIFIED, RestoreResultLabel.RESTORED_WITH_WARNINGS
+        )
     record(success, message)
     # Restore's own label already distinguishes verified/warnings/partial/
     # mismatch/failure. Do not add a generic OK/Apply-failed banner prefix.
@@ -1749,7 +1773,7 @@ def _on_save_result_to_diagnostics(shell) -> None:
         return
     payload = {
         "kind": "restore_result",
-        "label": state.result.label.value,
+        "label": "nothing_written" if state.result.nothing_written else state.result.label.value,
         "attempted": state.result.attempted,
         "wrote_succeeded": state.result.wrote_succeeded,
         "write_failed": state.result.write_failed,
@@ -1760,6 +1784,7 @@ def _on_save_result_to_diagnostics(shell) -> None:
         "completed_at": state.result.completed_at,
         "sensitivity_downgrades": list(state.result.sensitivity_downgrades),
         "unverified_writes": list(state.result.unverified_writes),
+        "kept_bindings": list(state.result.kept_bindings),
         "fields": [
             {
                 "field_name": outcome.field_name,

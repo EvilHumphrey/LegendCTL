@@ -254,11 +254,25 @@ class WrapperProfile:
     description: str = ""
     created_at: str = field(default_factory=utc_now_iso)
     last_modified_at: str = field(default_factory=utc_now_iso)
+    # False for a file that doesn't say it was saved with today's button names.
+    current_button_names: bool = True
+
+    @property
+    def maybe_renamed_paddles(self) -> tuple[str, ...]:
+        """Extra buttons that may do something else than when this was saved."""
+
+        from zd_app.storage.snapshot_codec import paddles_with_changed_names
+
+        return () if self.current_button_names else paddles_with_changed_names(self.snapshot)
 
     def to_dict(self) -> dict[str, Any]:
-        from zd_app.storage.snapshot_codec import snapshot_to_dict
+        from zd_app.storage.snapshot_codec import (
+            BUTTON_NAMES_VERSION,
+            paddles_with_changed_names,
+            snapshot_to_dict,
+        )
 
-        return {
+        payload = {
             "schema_version": 1,
             "name": self.name,
             "description": self.description,
@@ -266,10 +280,14 @@ class WrapperProfile:
             "last_modified_at": self.last_modified_at,
             "snapshot": snapshot_to_dict(self.snapshot),
         }
+        # Only where it matters: older versions call it an unknown field.
+        if self.current_button_names and paddles_with_changed_names(self.snapshot):
+            payload["button_names"] = BUTTON_NAMES_VERSION
+        return payload
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "WrapperProfile":
-        from zd_app.storage.snapshot_codec import snapshot_from_dict
+        from zd_app.storage.snapshot_codec import has_current_button_names, snapshot_from_dict
 
         # Normalize a non-object root the same way Profile.from_dict does. A
         # tampered file whose root is a list reaches .get() and raises
@@ -289,6 +307,7 @@ class WrapperProfile:
                 created_at=payload["created_at"],
                 last_modified_at=payload["last_modified_at"],
                 snapshot=snapshot_from_dict(payload["snapshot"]),
+                current_button_names=has_current_button_names(payload),
             )
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f"Invalid wrapper-profile payload: {exc}") from exc

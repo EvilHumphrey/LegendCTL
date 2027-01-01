@@ -88,7 +88,10 @@ DEVICE_SETTING_KEYS: frozenset[str] = frozenset({"polling_rate", "step_size"})
 
 # Top-level keys of a valid WrapperProfile payload (mirrors WrapperProfile.to_dict).
 KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
-    {"schema_version", "name", "description", "created_at", "last_modified_at", "snapshot"}
+    {
+        "schema_version", "name", "description", "created_at", "last_modified_at",
+        "button_names", "snapshot",
+    }
 )
 
 # Snapshot keys, in a stable order, derived from the category map so the two can

@@ -56,7 +56,12 @@ from zd_app.storage.last_applied_identity import (
     compare_bindings,
 )
 from zd_app.storage.settings_store import initialize_user_data_dir
-from zd_app.storage.snapshot_codec import snapshot_from_dict, snapshot_to_dict
+from zd_app.storage.snapshot_codec import (
+    BUTTON_NAMES_BEFORE,
+    rename_paddle_targets,
+    snapshot_from_dict,
+    snapshot_to_dict,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -65,16 +70,6 @@ logger = logging.getLogger(__name__)
 LEGACY_SCHEMA_VERSION = 1
 SCHEMA_VERSION = 3
 _SUPPORTED_SCHEMA_VERSIONS = (LEGACY_SCHEMA_VERSION, 2, SCHEMA_VERSION)
-# The name a button had before v3, and the button it really was. Slots and
-# targets were mixed up the same way.
-_BUTTON_NAMES_BEFORE_V3 = {
-    "LT": "BACK",
-    "RT": "START",
-    "BACK": "LS",
-    "START": "RS",
-    "LS": "LT",
-    "RS": "RT",
-}
 _BINDING_LABEL_PREFIX = "binding_"
 FILENAME = "last_applied.json"
 _HEX_64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -109,6 +104,8 @@ class LastAppliedRecord:
     # ``None`` exists only for a decoded legacy-v1 record. Schema-v2 writes
     # reject it, and controller-scoped reads suppress it.
     controller_binding: LastAppliedControllerBinding | None = None
+    # Names of button slots the apply left alone, so not what the profile says.
+    kept_bindings: tuple[str, ...] = ()
 
 
 def record_to_dict(record: LastAppliedRecord) -> dict:
@@ -122,6 +119,7 @@ def record_to_dict(record: LastAppliedRecord) -> dict:
         "applied_at": record.applied_at,
         "include_device": record.include_device,
         "failed_fields": list(record.failed_fields),
+        "kept_bindings": list(record.kept_bindings),
         "snapshot": snapshot_to_dict(record.snapshot),
         "controller_binding": {
             "instance_digest": binding.instance_digest,
@@ -155,13 +153,16 @@ def record_from_dict(payload: dict) -> LastAppliedRecord:
     failed_raw = payload.get("failed_fields", [])
     if not isinstance(failed_raw, list) or not all(isinstance(f, str) for f in failed_raw):
         raise ValueError("last-applied record failed_fields must be a list of strings")
+    kept_raw = payload.get("kept_bindings", [])
+    if not isinstance(kept_raw, list) or not all(isinstance(f, str) for f in kept_raw):
+        raise ValueError("last-applied record kept_bindings must be a list of strings")
     snapshot_payload = payload.get("snapshot")
     if not isinstance(snapshot_payload, dict):
         raise ValueError("last-applied record has no snapshot object")
     binding = None
     if schema_version < 3:
         failed_raw = [_failed_field_since_v3(label) for label in failed_raw]
-        snapshot_payload = _snapshot_since_v3(snapshot_payload)
+        snapshot_payload = rename_paddle_targets(snapshot_payload, BUTTON_NAMES_BEFORE)
     if schema_version != LEGACY_SCHEMA_VERSION:
         binding = _binding_from_dict(payload.get("controller_binding"))
     return LastAppliedRecord(
@@ -171,6 +172,7 @@ def record_from_dict(payload: dict) -> LastAppliedRecord:
         failed_fields=tuple(failed_raw),
         snapshot=snapshot_from_dict(snapshot_payload),
         controller_binding=binding,
+        kept_bindings=tuple(kept_raw),
     )
 
 
@@ -178,22 +180,8 @@ def _failed_field_since_v3(label: str) -> str:
     name = label.removeprefix(_BINDING_LABEL_PREFIX)
     if name == label:
         return label
-    return _BINDING_LABEL_PREFIX + _BUTTON_NAMES_BEFORE_V3.get(name, name)
-
-
-def _snapshot_since_v3(snapshot: dict) -> dict:
-    """Rename extra-button targets. Everything else is stored by number."""
-
-    paddles = snapshot.get("back_paddle_bindings")
-    if not isinstance(paddles, dict):
-        return snapshot
-    renamed = {}
-    for slot, binding in paddles.items():
-        target = binding.get("target") if isinstance(binding, dict) else None
-        if isinstance(target, str):
-            binding = {**binding, "target": _BUTTON_NAMES_BEFORE_V3.get(target, target)}
-        renamed[slot] = binding
-    return {**snapshot, "back_paddle_bindings": renamed}
+    # Slots were mixed up the same way as targets.
+    return _BINDING_LABEL_PREFIX + BUTTON_NAMES_BEFORE.get(name, name)
 
 
 def _binding_from_dict(payload: object) -> LastAppliedControllerBinding:
@@ -311,6 +299,7 @@ class LastAppliedStore:
                 failed_fields=record.failed_fields,
                 snapshot=record.snapshot,
                 controller_binding=binding,
+                kept_bindings=record.kept_bindings,
             )
         )
 

@@ -133,14 +133,20 @@ class HealthReportProfileAttributionTests(unittest.TestCase):
 
         self.assertIsNone(ctx.profile_name)
 
-    def test_profile_with_failed_writes_is_not_named(self) -> None:
+    def test_profile_with_buttons_left_alone_is_not_named(self) -> None:
+        self.test_profile_with_failed_writes_is_not_named(failed_fields=(), kept_bindings=("A",))
+
+    def test_profile_with_failed_writes_is_not_named(
+        self, failed_fields=("vibration",), kept_bindings=()
+    ) -> None:
         stable_id = "HID\\VID_413D&PID_2104\\UNIT_A"
         self.last_applied_store.save_for_controller(
             LastAppliedRecord(
                 profile_name="Never Landed",
                 applied_at="2026-12-15T00:00:00Z",
                 include_device=True,
-                failed_fields=("vibration",),
+                failed_fields=failed_fields,
+                kept_bindings=kept_bindings,
                 snapshot=empty_controller_snapshot(),
             ),
             stable_id,

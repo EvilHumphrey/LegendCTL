@@ -29,7 +29,15 @@ from zd_app.services.restore_points.boundary import (
     CLAIM_BOUNDARY_SHORT_UI,
 )
 from zd_app.services.settings_service import ControllerSnapshot
-from zd_app.storage.snapshot_codec import snapshot_from_dict, snapshot_to_dict
+from zd_app.storage.snapshot_codec import (
+    BUTTON_NAMES_BEFORE,
+    BUTTON_NAMES_VERSION,
+    has_current_button_names,
+    paddles_with_changed_names,
+    rename_paddle_targets,
+    snapshot_from_dict,
+    snapshot_to_dict,
+)
 
 
 SCHEMA_VERSION = 2
@@ -208,8 +216,16 @@ class RestoreResult:
     completed_at: str   # ISO-8601 UTC
     sensitivity_downgrades: tuple[str, ...] = ()
     unverified_writes: tuple[str, ...] = ()
+    # Button slots left alone; see ``ApplyResult.kept_bindings``.
+    kept_bindings: tuple[str, ...] = ()
     # Reuse the restore readback for the caller's cache; not persisted.
     readback_snapshot: ControllerSnapshot | None = None
+
+    @property
+    def nothing_written(self) -> bool:
+        """Every setting was left alone, so there was nothing to fail either."""
+
+        return self.attempted == 0 and bool(self.kept_bindings)
 
 
 @dataclass(frozen=True)
@@ -251,6 +267,8 @@ class RestorePreview:
     fields_changing: int
     fields_unchanged: int
     fields_unreadable: int
+    # Button slots the restore will leave alone. They aren't in ``fields``.
+    kept_bindings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -398,7 +416,7 @@ class RestorePointSchemaError(RestorePointParseError):
 def restore_point_to_dict(rp: RestorePoint) -> dict[str, Any]:
     """Serialize a :class:`RestorePoint` to the JSON-ready dict shape."""
 
-    return {
+    payload = {
         "schema_version": rp.schema_version,
         "kind": rp.kind,
         "id": rp.id,
@@ -436,6 +454,9 @@ def restore_point_to_dict(rp: RestorePoint) -> dict[str, Any]:
         "claim_boundary_paragraph": rp.claim_boundary_paragraph,
         "claim_boundary_short": rp.claim_boundary_short,
     }
+    if paddles_with_changed_names(rp.snapshot):
+        payload["button_names"] = BUTTON_NAMES_VERSION
+    return payload
 
 
 def restore_point_from_dict(payload: dict[str, Any]) -> RestorePoint:
@@ -457,6 +478,14 @@ def restore_point_from_dict(payload: dict[str, Any]) -> RestorePoint:
     raw_schema = payload.get("schema_version")
     if type(raw_schema) is not int or raw_schema not in SUPPORTED_SCHEMA_VERSIONS:
         raise RestorePointSchemaError(f"unsupported schema_version: {raw_schema!r}")
+
+    # Only a file from before the mark has the old names. One that names a
+    # version this app doesn't know would be restored to the wrong buttons.
+    old_button_names = "button_names" not in payload
+    if not old_button_names and not has_current_button_names(payload):
+        raise RestorePointSchemaError(
+            f"unsupported button_names: {payload['button_names']!r}"
+        )
 
     # The id is used verbatim as the export filename stem (``<id>.json``), so it
     # must be the exact canonical shape the generator mints (rp_YYYYMMDD_HHMMSS_
@@ -483,6 +512,10 @@ def restore_point_from_dict(payload: dict[str, Any]) -> RestorePoint:
         identity_payload = _require_object(payload["device_identity"], "device_identity")
         coverage_payload = _require_object(payload["coverage"], "coverage")
         snapshot_payload = _require_object(payload["snapshot"], "snapshot")
+        # A restore puts back what was really sent, so give an older file's extra
+        # buttons the names of that.
+        if old_button_names:
+            snapshot_payload = rename_paddle_targets(snapshot_payload, BUTTON_NAMES_BEFORE)
         coverage_fields = _require_object(coverage_payload.get("fields", {}), "coverage.fields")
         return RestorePoint(
             schema_version=int(raw_schema),

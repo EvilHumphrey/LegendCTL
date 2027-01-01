@@ -30,7 +30,7 @@ from tests.r2_shell_test_helpers import empty_snapshot, make_shell
 from tests.test_live_verify import _FakeXInputService, _live_snap
 from tests.test_restore_points_screen import _acknowledge_identity, _rp as _restore_point_fixture
 from zd_app import i18n
-from zd_app.models import DeviceState
+from zd_app.models import DeviceState, WrapperProfile
 from zd_app.services.device_service import (
     ZD_ULTIMATE_LEGEND_DEVICE_IDS,
     DeviceService,
@@ -312,8 +312,8 @@ class WriteGateAllowsOnZdTests(unittest.TestCase):
         service = _RecordingSettingsService()
         shell = _shell_with_class("zd_ultimate_legend", settings_service=service)
         # No device settings on the snapshot -> applies directly (no modal).
-        shell.wrapper_profile_store.load.return_value = SimpleNamespace(
-            snapshot=SimpleNamespace()
+        shell.wrapper_profile_store.load.return_value = WrapperProfile(
+            "Some Profile", SimpleNamespace()
         )
         with patch(
             "zd_app.ui.app_shell.has_device_settings", return_value=False

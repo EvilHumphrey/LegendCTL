@@ -13,6 +13,7 @@ from unittest.mock import patch
 from zd_app.models import WrapperProfile
 from zd_app.services.settings_service import (
     AxisInversion,
+    BackPaddleBinding,
     ButtonMapping,
     ButtonSlot,
     ControllerButtonTarget,
@@ -20,6 +21,7 @@ from zd_app.services.settings_service import (
     LightingMode,
     LightingSettings,
     LightingZone,
+    MacroSlot,
     MotionMappingMode,
     MotionMappingTarget,
     MotionSettings,
@@ -400,6 +402,48 @@ class WrapperProfileStoreTests(unittest.TestCase):
             loaded = store.load("Motion")
 
             self.assertEqual(loaded.snapshot.motion_settings, motion)
+
+
+class ButtonNamesTests(unittest.TestCase):
+    """Six buttons had each other's names up to 2.6.7, and files don't say so."""
+
+    def test_only_a_file_without_the_mark_may_have_old_names(self) -> None:
+        paddles = {
+            MacroSlot.M1: BackPaddleBinding(target=ControllerButtonTarget.LT),
+            MacroSlot.M2: BackPaddleBinding(target=ControllerButtonTarget.A),
+            MacroSlot.LM: BackPaddleBinding(target=None),
+            MacroSlot.RM: BackPaddleBinding(target=ControllerButtonTarget.START),
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = WrapperProfileStore(temp_dir)
+            path = store.save(
+                WrapperProfile("Race", replace(_full_snapshot(), back_paddle_bindings=paddles))
+            )
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["button_names"], 2)
+            self.assertEqual(store.load("Race").maybe_renamed_paddles, ())
+
+            for mark in (None, 1, 2.0, "2"):
+                old = {**payload, "button_names": mark}
+                if mark is None:
+                    del old["button_names"]
+                path.write_text(json.dumps(old), encoding="utf-8")
+                loaded = store.load("Race")
+                self.assertEqual(loaded.maybe_renamed_paddles, ("M1", "RM"))
+                # The names are left as they are.
+                self.assertEqual(loaded.snapshot.back_paddle_bindings, paddles)
+
+            # Saving one change to it doesn't vouch for the rest.
+            store.save(replace(loaded, snapshot=replace(loaded.snapshot, step_size=10)))
+            self.assertEqual(store.load("Race").maybe_renamed_paddles, ("M1", "RM"))
+
+    def test_the_mark_is_left_out_where_it_says_nothing(self) -> None:
+        for target in (ControllerButtonTarget.A, None):
+            snapshot = replace(
+                _full_snapshot(),
+                back_paddle_bindings={MacroSlot.M1: BackPaddleBinding(target=target)},
+            )
+            self.assertNotIn("button_names", WrapperProfile("Race", snapshot).to_dict())
 
 
 class AtomicSaveTests(unittest.TestCase):

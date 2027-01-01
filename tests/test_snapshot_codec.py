@@ -492,6 +492,23 @@ class SnapshotLoadValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             snapshot_from_dict(payload)
 
+    def test_mappings_this_app_cannot_write_do_not_make_a_file_unreadable(self) -> None:
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.X)
+        payload = snapshot_to_dict(replace(_full_snapshot(), button_bindings={
+            ButtonSlot.A: plain,
+            ButtonSlot.B: ButtonMapping(0x01, 0x16, 0x11),  # Two buttons at once.
+            ButtonSlot.X: ButtonMapping(0x02, 0x00, 0x04),  # A keyboard key.
+            ButtonSlot.Y: ButtonMapping(0x03, 0x00, 0x01),  # A macro.
+        }))
+        self.assertEqual(snapshot_from_dict(payload).button_bindings, {ButtonSlot.A: plain})
+
+    def test_display_keeps_what_a_file_leaves_out(self) -> None:
+        snapshot = replace(
+            _full_snapshot(), button_bindings={ButtonSlot.Y: ButtonMapping(0x03, 0x00, 0x01)}
+        )
+        self.assertEqual(snapshot_to_dict(snapshot)["button_bindings"], {})
+        self.assertEqual(len(snapshot_to_dict(snapshot, for_display=True)["button_bindings"]), 1)
+
     def test_button_mapping_nonzero_target_low_rejected(self) -> None:
         payload = self._payload()
         slot_key = next(iter(payload["button_bindings"]))

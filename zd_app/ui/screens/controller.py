@@ -938,7 +938,7 @@ def _render_buttons_tab(shell) -> None:
     )
     dpg.add_combo(
         items=BUTTON_TARGET_ITEMS,
-        default_value="A",
+        default_value="",  # Filled in once it's known what the button does.
         label=t("controller.buttons.target"),
         width=320,
         tag="binding_target_combo",

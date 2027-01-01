@@ -53,6 +53,7 @@ from zd_app.services.write_verification import (
     mismatched_collection_entries as _mismatched_collection_entries,
     readback_differs as _readback_differs,
     unverified_writes_after_final_read as _unverified_writes_after_final_restore_read,
+    unwritable_slots,
 )
 from zd_app.services.wear_ledger import WearLedgerService
 from zd_app.services.wear_ledger.models import RP_CAPTURE, RP_DELETE, RP_RESTORE
@@ -338,7 +339,8 @@ class RestorePointService:
             )
             return None
         capture_source = CaptureSource.FRESH_READ
-        if not _any_read_succeeded(read_success):
+        read_success = _restorable_reads(snapshot, read_success)
+        if not _any_restorable(read_success):
             if cached_snapshot is None or cached_snapshot_ts is None:
                 logger.warning(
                     "restore-point capture: fresh read returned nothing and no "
@@ -358,7 +360,11 @@ class RestorePointService:
                 )
                 return None
             snapshot = cached_snapshot
-            read_success = _read_success_from_snapshot(snapshot)
+            read_success = _restorable_reads(
+                snapshot, _read_success_from_snapshot(snapshot)
+            )
+            if not _any_restorable(read_success):
+                return None
             capture_source = CaptureSource.CACHED_SNAPSHOT
 
         moment = self._utc_now()
@@ -519,6 +525,18 @@ class RestorePointService:
             target_rp.coverage,
             excluded,
         )
+        # The confirmation said these would be left alone. That holds even if the
+        # check right before the writes can't read them.
+        promised = tuple(prepared.preview.kept_bindings)
+        if promised:
+            filtered = replace(
+                filtered,
+                button_bindings={
+                    slot: mapping
+                    for slot, mapping in (filtered.button_bindings or {}).items()
+                    if slot.name not in promised
+                },
+            )
         actual_paddle_slots = tuple(
             slot.name
             for slot in MacroSlot
@@ -587,9 +605,11 @@ class RestorePointService:
             apply_result = self._apply_coordinator.apply_snapshot(
                 filtered, on_back_paddle_apply=self._on_back_paddle_apply
             )
+        # Not if every button was left alone, or nothing could be sent.
+        may_have_written = apply_result.nothing_sent is not True
         _require_restore_presence(
             presence_guard,
-            writes_may_have_occurred=True,
+            writes_may_have_occurred=may_have_written,
         )
 
         # Quiet interval between the apply burst and the verify read — see
@@ -600,12 +620,12 @@ class RestorePointService:
         # 4. Read controller back via fresh reads.
         _require_restore_presence(
             presence_guard,
-            writes_may_have_occurred=True,
+            writes_may_have_occurred=may_have_written,
         )
         readback, read_success, read_errors = self._do_fresh_read()
         _require_restore_presence(
             presence_guard,
-            writes_may_have_occurred=True,
+            writes_may_have_occurred=may_have_written,
         )
 
         # 5. Build per-field outcomes. An unconfirmed capability may have
@@ -648,6 +668,9 @@ class RestorePointService:
             could_not_verify=could_not_verify,
         )
 
+        kept_bindings = promised + tuple(
+            name for name in apply_result.kept_bindings if name not in promised
+        )
         completed_at = _iso_from_datetime(self._utc_now())
         result = RestoreResult(
             label=label,
@@ -662,6 +685,7 @@ class RestorePointService:
             completed_at=completed_at,
             sensitivity_downgrades=apply_result.sensitivity_downgrades,
             unverified_writes=unverified_writes,
+            kept_bindings=kept_bindings,
             readback_snapshot=(readback if _any_read_succeeded(read_success) else None),
         )
 
@@ -678,7 +702,9 @@ class RestorePointService:
         )
         # Presence loss still takes the public recovery path. Bookkeeping after
         # a committed write is best effort and never rewrites source content.
-        _require_restore_presence(presence_guard, writes_may_have_occurred=True)
+        _require_restore_presence(presence_guard, writes_may_have_occurred=may_have_written)
+        if result.nothing_written:
+            return result  # No attempt to record: every setting was left alone.
         try:
             self._store.record_restore_attempt(target_rp, record)
         except Exception:  # noqa: BLE001 - preserve the committed result/rollback
@@ -689,7 +715,7 @@ class RestorePointService:
         if self._wear_ledger is not None:
             _require_restore_presence(
                 presence_guard,
-                writes_may_have_occurred=True,
+                writes_may_have_occurred=may_have_written,
             )
             self._wear_ledger.append(
                 RP_RESTORE,
@@ -836,6 +862,31 @@ def _any_read_succeeded(read_success: Mapping[str, object]) -> bool:
             if value:
                 return True
     return False
+
+
+def _any_restorable(read_success: Mapping[str, object]) -> bool:
+    """Whether a restore point of these reads could put anything back."""
+
+    return _any_read_succeeded(
+        {k: v for k, v in read_success.items() if k in _STATIC_WRITABLE_FIELDS}
+    )
+
+
+def _restorable_reads(
+    snapshot: ControllerSnapshot, read_success: Mapping[str, object]
+) -> dict[str, object]:
+    """``read_success`` without the buttons this app can't write back.
+
+    They were read, but the saved file leaves them out.
+    """
+
+    reads = dict(read_success)
+    slots = reads.get("button_bindings")
+    if isinstance(slots, set):
+        reads["button_bindings"] = {
+            slot for slot in slots if slot.name not in unwritable_slots(snapshot)
+        }
+    return reads
 
 
 def _read_success_from_snapshot(snapshot: ControllerSnapshot) -> dict[str, object]:
@@ -1139,12 +1190,17 @@ def _build_restore_preview(
     )
 
     deltas: list[RestoreFieldDelta] = []
+    kept: list[str] = []
     for name in attempted_fields:
         if name == "button_bindings":
             target_collection = target_snapshot.button_bindings or {}
             current_collection = current_snapshot.button_bindings or {}
             agg_err = read_errors.get("button_bindings")
             for slot, target_value in target_collection.items():
+                live = current_collection.get(slot)
+                if live is not None and not live.is_writable:
+                    kept.append(slot.name)
+                    continue
                 deltas.append(
                     _collection_field_delta(
                         field_name=f"button_bindings[{slot.name}]",
@@ -1186,6 +1242,7 @@ def _build_restore_preview(
         fields_changing=fields_changing,
         fields_unchanged=fields_unchanged,
         fields_unreadable=fields_unreadable,
+        kept_bindings=tuple(kept),
     )
 
 

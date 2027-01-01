@@ -29,6 +29,7 @@ from zd_app.models import (
     utc_now_iso,
 )
 from zd_app.services._log_entry import ComposedLogEntry
+from zd_app.services.button_binding_formatting import format_slot_names
 from zd_app.services.device_service import DeviceService, LogEntry, render_log_message
 from zd_app.services.diagnostics_service import DiagnosticsService
 from zd_app.services.health_report import (
@@ -71,6 +72,7 @@ from zd_app.services.write_verification import (
     build_field_outcomes,
     fresh_read,
     summarize_field_outcomes,
+    unwritable_slots,
 )
 from zd_app.services.settings_service import (
     AxisInversion,
@@ -994,7 +996,12 @@ def _build_default_health_report_service(
                 record = last_applied_store.load_for_controller(stable_identifier)
                 # A profile with failed writes is only partly on the controller,
                 # or not at all, so the report doesn't name it.
-                if record is not None and not record.failed_fields:
+                # The same goes for one whose buttons were partly left alone.
+                if (
+                    record is not None
+                    and not record.failed_fields
+                    and not record.kept_bindings
+                ):
                     candidate = getattr(record, "profile_name", None)
                     if isinstance(candidate, str) and candidate.strip():
                         profile_name = candidate
@@ -1303,6 +1310,10 @@ class AppShell:
         self._apply_status_success = False
         self._apply_status_text: str | None = None
         self._apply_status_clear_after: float | None = None
+        # A message saying nothing was written, and the last write's result then.
+        self._unwritten_receipt: tuple[object, object] = (None, None)
+        # Restore's "in progress" receipt, and the one it replaced.
+        self._pending_restore_receipt: tuple[object, object] = (None, None)
         self._last_apply_result: ApplyResult | None = None
         self._last_apply_result_presence_key: tuple[str, str, str] | None = None
         self._last_apply_result_presence_generation: int | None = None
@@ -1941,7 +1952,7 @@ class AppShell:
                     callback=lambda *_args: self._open_profile_apply_readback_details_modal(
                         user_request=True
                     ),
-                    show=self._has_profile_apply_readback_verification(),
+                    show=self._has_profile_apply_details(),
                 )
                 dpg.add_spacer(width=SPACE_MD)
                 # The live status readout ("Ready.", apply/read results) is the
@@ -2267,7 +2278,7 @@ class AppShell:
             dpg.configure_item("top_connection_dot", color=dot_color)
 
         recent_events = self.device_service.recent_events(1)
-        last_apply_result = _last_apply_result_text(self.device_service)
+        last_apply_result = self._last_result_text()
         self._set_if_exists("bottom_last_event", recent_events[0] if recent_events else t("shell.no_events"))
         self._set_if_exists("bottom_apply_result", last_apply_result)
         self._set_if_exists("bottom_pending_changes", str(pending))
@@ -3456,6 +3467,7 @@ class AppShell:
         if include_device:
             self._hydrate_step_size(None, [])
             self._hydrate_polling_rate(None, [])
+        self._set_widget("binding_target_combo", "")
         live_verify.sync_deadzone_card(self, None)
 
     def _fold_official_summary(self, summary: OfficialAppSummary | None) -> None:
@@ -3520,6 +3532,8 @@ class AppShell:
         self._set_last_controller_snapshot(None)
         self.last_snapshot_ts = None
         self.last_snapshot_status = ""
+        if self._dpg_context_ready:
+            self._set_widget("binding_target_combo", "")
         self._step_size_hydrated = False
         self._polling_rate_hydrated = False
         self._diag_deadzone_hydrated = False
@@ -3533,6 +3547,10 @@ class AppShell:
         # later refresh/navigation cannot resurrect the previous action. This
         # is pending, not a successful/failed write to record in DeviceService.
         pending_restore = _make_log_entry("restore_points.in_progress.title")
+        self._pending_restore_receipt = (
+            pending_restore,
+            getattr(self.device_service, "last_apply_result", None),
+        )
         self.device_service.last_apply_result = pending_restore
         self._apply_status_message = None
         self._apply_status_success = False
@@ -3910,6 +3928,8 @@ class AppShell:
     ) -> None:
         if not bindings:
             missing.append("button_bindings")
+            # What it showed may be out of date, so don't leave it ready to apply.
+            self._set_widget("binding_target_combo", "")
             return
         slot = ButtonSlot.A if ButtonSlot.A in bindings else next(iter(bindings))
         self._set_widget("binding_source_combo", BUTTON_SLOT_LABEL_BY_ENUM[slot])
@@ -3979,11 +3999,14 @@ class AppShell:
 
     def _record_settings_apply_result(
         self,
-        success: bool,
+        success: bool | None,
         message: str | LogEntry | ComposedLogEntry,
         *,
         no_restore_point: bool = False,
     ) -> None:
+        """Log and show a result. ``success`` is None when nothing was written,
+        so there is no write to call a success or a failure."""
+
         if no_restore_point:
             message = _with_log_note_keys(message, "apply.result.no_restore_point_note")
         rendered = render_log_message(message)
@@ -3993,8 +4016,32 @@ class AppShell:
             or isinstance(message, ComposedLogEntry)
             else rendered
         )
-        self.device_service.record_apply_result(success, record_message)
+        if success is not None:
+            self.device_service.record_apply_result(success, record_message)
+        else:
+            self._note_nothing_written(record_message)
         self._update_apply_status(message, success)
+
+    def _note_nothing_written(self, message: str | LogEntry | ComposedLogEntry) -> None:
+        device_service = self.device_service
+        if isinstance(message, str):
+            device_service.log_event(message)
+        else:
+            device_service.event_log.appendleft(message)
+        # The device service keeps the last write's result, and reports quote it.
+        # A Restore that turned out to write nothing didn't replace that one.
+        pending, before = self._pending_restore_receipt
+        if pending is not None and device_service.last_apply_result is pending:
+            device_service.last_apply_result = before
+        self._unwritten_receipt = (message, device_service.last_apply_result)
+
+    def _last_result_text(self) -> str:
+        """The newest result for the footer, which may be that nothing was written."""
+
+        message, last_write = self._unwritten_receipt
+        if message is not None and last_write is self.device_service.last_apply_result:
+            return render_log_message(message)
+        return _last_apply_result_text(self.device_service)
 
     def _with_sensitivity_downgrade_notice(
         self,
@@ -4005,6 +4052,20 @@ class AppShell:
         note_entries: list[LogEntry] = []
         if getattr(apply_result, "sensitivity_downgrades", ()):
             note_keys.append("apply.result.sens_8point_downgraded")
+        kept = getattr(apply_result, "kept_bindings", ())
+        if kept:
+            note_entries.append(
+                _make_log_entry(
+                    "apply.result.bindings_kept", slots=format_slot_names(kept)
+                )
+            )
+        renamed = getattr(apply_result, "maybe_renamed_paddles", ())
+        if renamed:
+            note_entries.append(
+                _make_log_entry(
+                    "apply.result.old_button_names", slots=format_slot_names(renamed)
+                )
+            )
         verification = getattr(apply_result, "readback_verification", None)
         if verification is None:
             if getattr(apply_result, "unverified_writes", ()):
@@ -4135,8 +4196,19 @@ class AppShell:
             self.refresh_shell()
             return
 
-        message = t("apply.profile.saved", name=name)
-        self._record_settings_apply_result(True, message)
+        saved_message: str | LogEntry | ComposedLogEntry = t("apply.profile.saved", name=name)
+        left_out = unwritable_slots(saved_snapshot)
+        if left_out:
+            saved_message = _with_log_note_keys(
+                saved_message,
+                note_entries=(
+                    _make_log_entry(
+                        "apply.profile.saved_without",
+                        slots=format_slot_names(left_out),
+                    ),
+                ),
+            )
+        self._record_settings_apply_result(True, saved_message)
         self._refresh_footer_profile_combo(selected_name=name)
         if self._dpg_context_ready and dpg.does_item_exist("wrapper_profile_name_input"):
             dpg.set_value("wrapper_profile_name_input", "")
@@ -4203,7 +4275,9 @@ class AppShell:
             self._open_apply_device_confirm(name, profile)
             return
 
-        self._apply_wrapper_profile_snapshot(name, profile.snapshot)
+        self._apply_wrapper_profile_snapshot(
+            name, profile.snapshot, maybe_renamed_paddles=profile.maybe_renamed_paddles
+        )
 
     # -- Restore-Points apply-pipeline helpers ------------------------------
 
@@ -4397,6 +4471,7 @@ class AppShell:
                         failure.setting_label for failure in apply_result.failed
                     ),
                     snapshot=snapshot_as_sent(snapshot, apply_result),
+                    kept_bindings=tuple(getattr(apply_result, "kept_bindings", ())),
                 ),
                 stable_identifier,
             )
@@ -4450,6 +4525,9 @@ class AppShell:
                     record,
                     failed_fields=remaining,
                     snapshot=snapshot_as_sent(record.snapshot, retry_result),
+                    kept_bindings=tuple(
+                        dict.fromkeys(record.kept_bindings + retry_result.kept_bindings)
+                    ),
                 )
             )
         except Exception:
@@ -4704,7 +4782,7 @@ class AppShell:
             self._controller_presence_key(),
             self._controller_presence_generation,
         )
-        self._record_settings_apply_result(False, message)
+        self._record_settings_apply_result(None, message)
 
     def write_timeout_message(
         self,
@@ -4731,6 +4809,23 @@ class AppShell:
             if writes_may_have_occurred
             else "apply.not_responding_nothing_applied"
         )
+
+    def _discard_stale_result(
+        self,
+        result: ApplyResult,
+        presence_key: tuple[str, str, str],
+        presence_generation: int,
+        *,
+        no_restore_point: bool = False,
+    ) -> None:
+        """Discard a finished operation, saying it may have written only if it did."""
+
+        if self._sent_nothing(result):
+            self._discard_stale_controller_operation(presence_key, presence_generation)
+        else:
+            self._discard_stale_controller_operation_after_write(
+                presence_key, presence_generation, no_restore_point=no_restore_point
+            )
 
     def _discard_stale_controller_operation_after_write(
         self,
@@ -4994,6 +5089,7 @@ class AppShell:
                 snapshot,
                 include_device=include_device,
                 no_restore_point=include_device and skip_capture,
+                maybe_renamed_paddles=profile.maybe_renamed_paddles,
                 _presence_key=presence_key,
                 _presence_generation=presence_generation,
             )
@@ -5046,6 +5142,7 @@ class AppShell:
                     name,
                     snapshot,
                     include_device=include_device,
+                    maybe_renamed_paddles=profile.maybe_renamed_paddles,
                     _presence_key=presence_key,
                     _presence_generation=presence_generation,
                 )
@@ -5090,6 +5187,7 @@ class AppShell:
         *,
         include_device: bool = True,
         no_restore_point: bool = False,
+        maybe_renamed_paddles: tuple[str, ...] = (),
         _presence_key: tuple[str, str, str] | None = None,
         _presence_generation: int | None = None,
     ) -> None:
@@ -5149,7 +5247,7 @@ class AppShell:
                 return _ControllerOperationDiscard(
                     apply_presence_key,
                     apply_presence_generation,
-                    True,
+                    not self._sent_nothing(apply_result),
                 )
             if not self._attach_profile_apply_readback_verification(
                 snapshot, apply_result
@@ -5158,6 +5256,7 @@ class AppShell:
                 # disabled or there is no live SettingsService to read.
                 time.sleep(POST_APPLY_READ_SETTLE_S)
             apply_result.no_restore_point = no_restore_point
+            apply_result.maybe_renamed_paddles = maybe_renamed_paddles
             if not self._controller_presence_token_is_current(
                 apply_presence_key,
                 apply_presence_generation,
@@ -5165,7 +5264,7 @@ class AppShell:
                 return _ControllerOperationDiscard(
                     apply_presence_key,
                     apply_presence_generation,
-                    True,
+                    not self._sent_nothing(apply_result),
                 )
 
             # The post-apply read is itself a jobbed flow: inline under the
@@ -5199,7 +5298,8 @@ class AppShell:
                 apply_presence_key,
                 apply_presence_generation,
             ):
-                self._discard_stale_controller_operation_after_write(
+                self._discard_stale_result(
+                    apply_result,
                     apply_presence_key,
                     apply_presence_generation,
                     no_restore_point=no_restore_point,
@@ -5215,24 +5315,28 @@ class AppShell:
                 include_device=include_device,
                 controller_stable_identifier=apply_presence_key[2],
             )
-            self._record_wear_event(
-                PROFILE_APPLY,
-                summary=f"Applied profile: {name}",
-                details={
-                    "profile_name": name,
-                    "device_settings_included": include_device,
-                    "succeeded": apply_result.succeeded,
-                    "total_attempted": apply_result.total_attempted,
-                    "failed_count": len(apply_result.failed),
-                },
-            )
+            wrote_nothing = self._wrote_nothing(apply_result)
+            if not wrote_nothing:
+                self._record_wear_event(
+                    PROFILE_APPLY,
+                    summary=f"Applied profile: {name}",
+                    details={
+                        "profile_name": name,
+                        "device_settings_included": include_device,
+                        "succeeded": apply_result.succeeded,
+                        "total_attempted": apply_result.total_attempted,
+                        "failed_count": len(apply_result.failed),
+                    },
+                )
             self._publish_apply_result_for_presence(
                 apply_result,
                 apply_presence_key,
                 apply_presence_generation,
             )
             self._sync_profile_apply_readback_details_action()
-            if not apply_result.failed:
+            if wrote_nothing:
+                self._record_settings_apply_result(None, self._nothing_written_message(apply_result))
+            elif not apply_result.failed:
                 if apply_result.retry_recoveries:
                     message = _make_log_entry(
                         "apply.profile.success_recovered",
@@ -5266,6 +5370,7 @@ class AppShell:
                     message,
                     no_restore_point=no_restore_point,
                 )
+            if apply_result.failed or apply_result.maybe_renamed_paddles:
                 self._open_profile_apply_readback_details_modal(apply_result)
 
         self._run_hid_job(
@@ -5848,6 +5953,7 @@ class AppShell:
         if apply_result is not self._last_apply_result:
             return
         verification = getattr(apply_result, "readback_verification", None)
+        renamed = getattr(apply_result, "maybe_renamed_paddles", ())
         retry_origin_key = (
             self._last_apply_result_presence_key
             if apply_result is self._last_apply_result
@@ -5860,7 +5966,7 @@ class AppShell:
         )
         if (
             not self._dpg_context_ready
-            or (not apply_result.failed and verification is None)
+            or (not apply_result.failed and verification is None and not renamed)
         ):
             return
         if dpg.does_item_exist("apply_failure_modal"):
@@ -5871,36 +5977,43 @@ class AppShell:
         if verification is None:
             with dpg.window(
                 tag="apply_failure_modal",
-                label=t("apply.partial_failure_title"),
+                label=(
+                    t("apply.partial_failure_title")
+                    if apply_result.failed
+                    else t("apply.old_button_names.title")
+                ),
                 modal=True,
                 no_close=False,
                 no_resize=True,
                 width=520,
-                height=300,
+                height=(300 if apply_result.failed else 80) + (100 if renamed else 0),
             ):
-                subtitle = t("apply.partial_failure_subtitle").format(
-                    count=len(apply_result.failed),
-                )
-                dpg.add_text(subtitle, wrap=480)
-                dpg.add_spacer(height=8)
-                with dpg.child_window(height=150, border=True):
-                    for failure in apply_result.failed:
-                        dpg.add_text(
-                            f"- {_format_apply_failure_row(failure)}",
-                            wrap=460,
-                        )
-                dpg.add_spacer(height=8)
-                with dpg.group(horizontal=True):
-                    dpg.add_button(
-                        label=t("apply.retry_failed_button"),
-                        width=150,
-                        callback=lambda *args: self._retry_failed_settings(
-                            list(apply_result.failed),
-                            originating_result=apply_result,
-                            _origin_presence_key=retry_origin_key,
-                            _origin_presence_generation=retry_origin_generation,
-                        ),
+                self._render_old_button_names(renamed, wrap=480)
+                if apply_result.failed:
+                    subtitle = t("apply.partial_failure_subtitle").format(
+                        count=len(apply_result.failed),
                     )
+                    dpg.add_text(subtitle, wrap=480)
+                    dpg.add_spacer(height=8)
+                    with dpg.child_window(height=150, border=True):
+                        for failure in apply_result.failed:
+                            dpg.add_text(
+                                f"- {_format_apply_failure_row(failure)}",
+                                wrap=460,
+                            )
+                    dpg.add_spacer(height=8)
+                with dpg.group(horizontal=True):
+                    if apply_result.failed:
+                        dpg.add_button(
+                            label=t("apply.retry_failed_button"),
+                            width=150,
+                            callback=lambda *args: self._retry_failed_settings(
+                                list(apply_result.failed),
+                                originating_result=apply_result,
+                                _origin_presence_key=retry_origin_key,
+                                _origin_presence_generation=retry_origin_generation,
+                            ),
+                        )
                     dpg.add_button(
                         label=t("apply.dismiss_button"),
                         width=110,
@@ -5915,6 +6028,8 @@ class AppShell:
             label=(
                 t("apply.partial_failure_title")
                 if apply_result.failed
+                else t("apply.old_button_names.title")
+                if renamed
                 else t("apply.readback.details_action")
             ),
             modal=True,
@@ -5923,6 +6038,7 @@ class AppShell:
             width=720,
             height=680,
         ):
+            self._render_old_button_names(renamed, wrap=680)
             if apply_result.failed:
                 subtitle = t("apply.partial_failure_subtitle").format(
                     count=len(apply_result.failed),
@@ -5962,12 +6078,19 @@ class AppShell:
     def _has_profile_apply_readback_verification(self) -> bool:
         return getattr(self._last_apply_result, "readback_verification", None) is not None
 
+    def _has_profile_apply_details(self) -> bool:
+        # A window that was due while another was open may not have shown, so
+        # the button stays for the names warning too.
+        return self._has_profile_apply_readback_verification() or bool(
+            getattr(self._last_apply_result, "maybe_renamed_paddles", ())
+        )
+
     def _sync_profile_apply_readback_details_action(self) -> None:
         if not self._dpg_context_ready:
             return
         self._set_widget_shown(
             "footer_apply_readback_details_button",
-            self._has_profile_apply_readback_verification(),
+            self._has_profile_apply_details(),
         )
 
     def _open_profile_apply_readback_details_modal(
@@ -5981,7 +6104,11 @@ class AppShell:
         apply_result = apply_result or self._last_apply_result
         if apply_result is None:
             return
-        if not apply_result.failed and getattr(apply_result, "readback_verification", None) is None:
+        if (
+            not apply_result.failed
+            and getattr(apply_result, "readback_verification", None) is None
+            and not getattr(apply_result, "maybe_renamed_paddles", ())
+        ):
             return
         # There is no modal to render in headless/synchronous test paths. Keep
         # their direct callback contract while live DPG uses the frame-gap seam.
@@ -5996,6 +6123,16 @@ class AppShell:
             # just written their own result line and must not be covered.
             notify_if_dropped=user_request,
         )
+
+    def _render_old_button_names(self, slots: tuple[str, ...], *, wrap: int) -> None:
+        # The footer cuts a long result off, so this says it where it all fits.
+        if slots:
+            dpg.add_text(
+                t("apply.result.old_button_names", slots=format_slot_names(slots)),
+                color=self.COLORS["warn"],
+                wrap=wrap,
+            )
+            dpg.add_spacer(height=SPACE_MD)
 
     def _render_profile_apply_readback_details(self, verification) -> None:
         """Render the Phase-1 per-field sweep with Restore's result idioms."""
@@ -6141,7 +6278,7 @@ class AppShell:
                 return _ControllerOperationDiscard(
                     retry_presence_key,
                     retry_presence_generation,
-                    True,
+                    not self._sent_nothing(retry_result),
                 )
             # Same post-write-burst quiet interval as
             # _apply_wrapper_profile_snapshot (see POST_APPLY_READ_SETTLE_S);
@@ -6154,7 +6291,7 @@ class AppShell:
                 return _ControllerOperationDiscard(
                     retry_presence_key,
                     retry_presence_generation,
-                    True,
+                    not self._sent_nothing(retry_result),
                 )
             return retry_result
 
@@ -6182,7 +6319,8 @@ class AppShell:
                 # The retry burst completed under A, but its render-side result
                 # arrived after B became current. Do not claim the recovery for
                 # B or let late write-only callbacks survive into B hydration.
-                self._discard_stale_controller_operation_after_write(
+                self._discard_stale_result(
+                    outcome,
                     retry_presence_key,
                     retry_presence_generation,
                 )
@@ -6202,7 +6340,9 @@ class AppShell:
                 retry_presence_generation,
             )
             self._sync_profile_apply_readback_details_action()
-            if retry_result.failed:
+            if self._wrote_nothing(retry_result):
+                self._record_settings_apply_result(None, self._nothing_written_message(retry_result))
+            elif retry_result.failed:
                 message = _make_log_entry(
                     "apply.retry.partial",
                     m=retry_result.succeeded,
@@ -6215,11 +6355,6 @@ class AppShell:
                     message,
                     no_restore_point=retry_result.no_restore_point,
                 )
-                # Through the seam, like the first apply's failure modal: this
-                # completion drains in a tick where a user click may already
-                # hold the create slot, and an inline build here would stand
-                # when that transition's create lands.
-                self._open_profile_apply_readback_details_modal(retry_result)
             else:
                 message = _make_log_entry(
                     "apply.retry.success",
@@ -6231,6 +6366,12 @@ class AppShell:
                     message,
                     no_restore_point=retry_result.no_restore_point,
                 )
+            if retry_result.failed or retry_result.maybe_renamed_paddles:
+                # Through the seam, like the first apply's failure modal: this
+                # completion drains in a tick where a user click may already
+                # hold the create slot, and an inline build here would stand
+                # when that transition's create lands.
+                self._open_profile_apply_readback_details_modal(retry_result)
             # Chained post-retry refresh, itself a jobbed read: the drain
             # clears the busy flag before invoking on_done, so this starts
             # its own job instead of being refused by its predecessor.
@@ -6498,10 +6639,20 @@ class AppShell:
             self._render_settings_snapshot_status()
 
     def _update_target_combo_for_slot(self, slot: ButtonSlot) -> None:
-        if self.last_controller_snapshot is None:
-            return
-        mapping = self.last_controller_snapshot.button_bindings.get(slot)
-        if mapping is None or mapping.target_kind != 0x01:
+        # Only what the settings on screen have. The last good read of a button
+        # can be from before one that failed, so it isn't a suggestion.
+        snapshot = self.last_controller_snapshot
+        mapping = snapshot.button_bindings.get(slot) if snapshot is not None else None
+        if mapping is not None:
+            # A read made for something else, like a restore point, can be newer.
+            seen = getattr(
+                self.settings_service, "last_seen_button_binding", lambda _slot: None
+            )(slot)
+            if isinstance(seen, ButtonMapping):
+                mapping = seen
+        if mapping is None or not mapping.is_writable:
+            # None of the choices is known to be what it does, so don't suggest one.
+            self._set_widget("binding_target_combo", "")
             return
         try:
             target = ControllerButtonTarget(mapping.target_value)
@@ -7583,6 +7734,21 @@ class AppShell:
         self._clear_step_size_save_nudge()
         self.refresh_shell()
 
+    def _wrote_nothing(self, apply_result) -> bool:
+        """Nothing was there to write, or every button was left alone."""
+
+        return self._sent_nothing(apply_result) and not apply_result.failed
+
+    def _nothing_written_message(self, apply_result) -> ComposedLogEntry:
+        # Only the buttons: a Retry also carries what the Apply before it disclosed.
+        return self._with_sensitivity_downgrade_notice(
+            _make_log_entry("apply.result.nothing_written"),
+            ApplyResult(
+                kept_bindings=apply_result.kept_bindings,
+                maybe_renamed_paddles=getattr(apply_result, "maybe_renamed_paddles", ()),
+            ),
+        )
+
     @staticmethod
     def _sent_nothing(apply_result) -> bool:
         return getattr(apply_result, "nothing_sent", False) is True
@@ -8550,6 +8716,11 @@ class AppShell:
             self.refresh_shell()
             return None
 
+        if not target_label:
+            self._record_settings_apply_result(None, _make_log_entry("apply.binding.no_target"))
+            self.refresh_shell()
+            return None
+
         target = BUTTON_TARGET_BY_LABEL.get(target_label)
         if target is None:
             message = t("apply.binding.unknown_target", target=target_label)
@@ -8812,7 +8983,7 @@ class AppShell:
             or self.last_snapshot_identity != self._manual_write_stable_identifier()
         ):
             return
-        current = snapshot_to_dict(self.last_controller_snapshot)
+        current = snapshot_to_dict(self.last_controller_snapshot, for_display=True)
         for changes in result.categories.values():
             for change in changes:
                 change.current_value = current_field_value(current, change.key)
@@ -9024,7 +9195,12 @@ class AppShell:
         if not (apply_to_controller and self.settings_service is not None):
             try:
                 name = self._safe_import_unique_name_for_save(requested_name)
-                profile = WrapperProfile(name=name, snapshot=snapshot)
+                profile = WrapperProfile(
+                    name=name,
+                    snapshot=snapshot,
+                    current_button_names=result.profile.current_button_names,
+                )
+                audit.maybe_renamed_paddles = profile.maybe_renamed_paddles
                 self.wrapper_profile_store.save_new(profile)
                 name = profile.name
             except WrapperProfileError as exc:
@@ -9131,7 +9307,11 @@ class AppShell:
                 return "device_changed_before_write", None, None
             try:
                 name = self._safe_import_unique_name_for_save(requested_name)
-                profile = WrapperProfile(name=name, snapshot=snapshot)
+                profile = WrapperProfile(
+                    name=name,
+                    snapshot=snapshot,
+                    current_button_names=result.profile.current_button_names,
+                )
                 self.wrapper_profile_store.save_new(profile)
                 name = profile.name
             except WrapperProfileError as exc:
@@ -9145,11 +9325,15 @@ class AppShell:
             # Audit writes are plain Python state and stay worker-owned. The
             # identity-less live ApplyResult publishes only in on_done.
             apply_result = self._apply_snapshot_to_controller(snapshot)
+            # Of what was saved, so not a category that was left out.
+            apply_result.maybe_renamed_paddles = profile.maybe_renamed_paddles
             if not presence_guard():
-                return "device_changed_after_write", None, None
+                return "device_changed_after_write", None, apply_result
+            audit.maybe_renamed_paddles = apply_result.maybe_renamed_paddles
             audit.sensitivity_downgrades = tuple(
                 getattr(apply_result, "sensitivity_downgrades", ())
             )
+            audit.kept_bindings = tuple(getattr(apply_result, "kept_bindings", ()))
             audit.unverified_writes = tuple(
                 getattr(apply_result, "unverified_writes", ())
             )
@@ -9168,10 +9352,10 @@ class AppShell:
                     presence_guard=presence_guard,
                     on_readback=readbacks.append,
                 ):
-                    return "device_changed_after_write", None, None
+                    return "device_changed_after_write", None, apply_result
 
             if not presence_guard():
-                return "device_changed_after_write", None, None
+                return "device_changed_after_write", None, apply_result
             return "applied", None, apply_result
 
         def on_done(outcome) -> None:
@@ -9192,18 +9376,24 @@ class AppShell:
                 )
                 return
             if state == "device_changed_after_write":
-                audit.controller_write = "sent"
+                audit.controller_write = (
+                    "not_performed" if self._sent_nothing(apply_result) else "sent"
+                )
                 audit.verified = False
-                self._discard_stale_controller_operation_after_write(
+                self._discard_stale_result(
+                    apply_result,
                     import_presence_key,
                     import_presence_generation,
                 )
                 return
             if not presence_guard():
                 if state == "applied":
-                    audit.controller_write = "sent"
+                    audit.controller_write = (
+                        "not_performed" if self._sent_nothing(apply_result) else "sent"
+                    )
                     audit.verified = False
-                    self._discard_stale_controller_operation_after_write(
+                    self._discard_stale_result(
+                        apply_result,
                         import_presence_key,
                         import_presence_generation,
                     )
@@ -9278,7 +9468,12 @@ class AppShell:
             message = self._with_sensitivity_downgrade_notice(
                 message, apply_result
             )
-        self._record_settings_apply_result(True, message)
+        wrote_nothing = (
+            apply_to_controller
+            and apply_result is not None
+            and self._wrote_nothing(apply_result)
+        )
+        self._record_settings_apply_result(None if wrote_nothing else True, message)
         self._refresh_footer_profile_combo(selected_name=name)
         self.rebuild_current_screen()
         apply_failed = (

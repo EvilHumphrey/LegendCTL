@@ -19,12 +19,15 @@ from zd_app.models import WrapperProfile
 from zd_app.services.settings_apply_coordinator import ApplyFailure, ApplyResult
 from zd_app.ui import app_shell as app_shell_module
 from zd_app.services.settings_service import (
+    BackPaddleBinding,
     ButtonMapping,
     ButtonSlot,
+    ControllerButtonTarget,
     ControllerSnapshot,
     LightingMode,
     LightingSettings,
     LightingZone,
+    MacroSlot,
     MotionMappingMode,
     MotionMappingTarget,
     MotionSettings,
@@ -37,6 +40,7 @@ from zd_app.services.settings_service import (
     TriggerVibrationMode,
     VibrationSettings,
 )
+from zd_app.services.write_verification import all_unverified_outcomes, summarize_field_outcomes
 from zd_app.storage.wrapper_profile_store import WrapperProfileStore, slugify
 from zd_app.ui import safe_import_badges
 from zd_app.ui.safe_import_badges import BadgeKind
@@ -598,6 +602,36 @@ class _DpgTestCase(unittest.TestCase):
             shell.safe_import_scan_path()
 
 
+class OldButtonNamesWindowTests(_DpgTestCase):
+    def test_the_window_shows_what_to_check_with_or_without_failures(self) -> None:
+        failure = ApplyFailure(setting_label="vibration", error="write failed", is_transient=True)
+        checked = all_unverified_outcomes(
+            ["vibration"], _snapshot(), ApplyResult(), reason="not read"
+        )
+        for failed in ([], [failure]):
+            for verification in (None, summarize_field_outcomes(checked)):
+                for slots in ((), ("LM", "M1")):
+                    with self.subTest(failed=failed, read=verification is not None, slots=slots):
+                        shell = make_shell(settings_service=MagicMock())
+                        shell._dpg_context_ready = True
+                        shell._last_apply_result = ApplyResult(
+                            failed=list(failed),
+                            readback_verification=verification,
+                            maybe_renamed_paddles=slots,
+                        )
+                        shell._show_apply_failure_modal(shell._last_apply_result)
+                        shown = bool(failed or verification or slots)
+                        self.assertEqual(dpg.does_item_exist("apply_failure_modal"), shown)
+                        if not shown:
+                            continue
+                        labels = self._labels("apply_failure_modal")
+                        note = i18n.t("apply.result.old_button_names", slots="LM, M1")
+                        self.assertEqual(note in labels, bool(slots))
+                        self.assertEqual(i18n.t("apply.retry_failed_button") in labels, bool(failed))
+                        self.assertIn(i18n.t("apply.dismiss_button"), labels)
+                        dpg.delete_item("apply_failure_modal")
+
+
 class PreviewRenderTests(_DpgTestCase):
     def test_file_select_modal_renders_without_placeholders(self) -> None:
         shell = make_shell(settings_service=MagicMock())
@@ -714,6 +748,51 @@ class PreviewRenderTests(_DpgTestCase):
         self.assertEqual(shell._safe_import_result.audit.controller_write, "not_performed")
         self.assertTrue(dpg.does_item_exist(safe_import.RESULT_MODAL))
         self._assert_no_placeholders(safe_import.RESULT_MODAL)
+
+    def test_an_import_with_old_button_names_warns_and_stays_marked_old(self) -> None:
+        for apply, layout in ((False, True), (True, True), (True, False)):
+            for old in (True, False):
+                raw = _export_dict(
+                    back_paddle_bindings={
+                        MacroSlot.LM: BackPaddleBinding(target=ControllerButtonTarget.LT)
+                    }
+                )
+                self.assertEqual(raw["button_names"], 2)
+                if old:
+                    del raw["button_names"]
+                warning = i18n.t("safe_import.summary.old_button_names", slots="LM")
+                with self.subTest(apply=apply, layout=layout, old=old):
+                    shell = make_shell(settings_service=MagicMock())
+                    shell.last_controller_snapshot = _snapshot()
+                    shell._apply_snapshot_to_controller = MagicMock(
+                        return_value=SimpleNamespace(failed=[])
+                    )
+                    shell.restore_point_service.read_current_state_with_provenance = MagicMock(
+                        return_value=(_snapshot(), {}, {})
+                    )
+                    self._full_ui(shell)
+                    self._scan(shell, raw)
+                    self.assertEqual(shell._safe_import_result.unknown_fields, [])
+                    self.assertEqual(warning in self._labels(safe_import.PREVIEW_MODAL), old)
+                    if not layout:
+                        shell._safe_import_selected = {RiskCategory.FEEL}
+                    with patch("zd_app.ui.app_shell.time.sleep"):
+                        shell.safe_import_apply(apply_to_controller=apply)
+                    saved = shell.wrapper_profile_store.save_new.call_args.args[0]
+                    slots = ("LM",) if old and layout else ()
+                    self.assertEqual(saved.maybe_renamed_paddles, slots)
+                    # The result says it too, and a Retry starts from this one.
+                    labels = self._labels(safe_import.RESULT_MODAL)
+                    applied = i18n.t("apply.result.old_button_names", slots="LM")
+                    self.assertEqual(
+                        (warning in labels, applied in labels),
+                        (bool(slots and not apply), bool(slots and apply)),
+                    )
+                    if apply:
+                        self.assertEqual(shell._last_apply_result.maybe_renamed_paddles, slots)
+                # A fresh window for the next one.
+                self.tearDown()
+                self.setUp()
 
     def test_save_only_omits_whole_trigger_when_layout_is_excluded(self) -> None:
         shell = make_shell(settings_service=MagicMock())
@@ -1595,6 +1674,7 @@ class ApplyVerifyTests(_DpgTestCase):
             return SimpleNamespace(
                 failed=[],
                 sensitivity_downgrades=("sens_left",),
+                kept_bindings=("START",),
             )
 
         shell._apply_snapshot_to_controller = MagicMock(side_effect=fake_apply)
@@ -1627,6 +1707,7 @@ class ApplyVerifyTests(_DpgTestCase):
         self.assertEqual(audit.verify_unverifiable, [])
         joined = "\n".join(self._labels(safe_import.RESULT_MODAL))
         self.assertIn(i18n.t("apply.result.sens_8point_downgraded"), joined)
+        self.assertIn("Left as they are: Start.", joined)
 
     def test_matching_final_read_supersedes_inconclusive_verified_write(self) -> None:
         shell, applied = self._apply_shell()
@@ -1788,6 +1869,32 @@ class ApplyVerifyTests(_DpgTestCase):
         self.assertFalse(audit.verified)
         readback.assert_not_called()
         self.assertEqual(shell.last_controller_snapshot, before)
+        # The save is logged, but not as a write to the controller.
+        shell.device_service.record_apply_result.assert_not_called()
+
+    def _swap_after(self, result: ApplyResult):
+        shell, _applied = self._apply_shell()
+
+        def swap(_snapshot):
+            shell._controller_presence_generation += 1
+            return result
+
+        shell._apply_snapshot_to_controller = swap
+        with patch("zd_app.ui.app_shell.time.sleep"):
+            shell.safe_import_apply(apply_to_controller=True)
+        return shell._safe_import_result.audit, shell.device_service.record_apply_result
+
+    def test_a_swap_after_an_import_that_sent_nothing_does_not_claim_a_write(self) -> None:
+        audit, record = self._swap_after(ApplyResult(kept_bindings=("A",)))
+        self.assertEqual(audit.controller_write, "not_performed")
+        record.assert_not_called()
+
+    def test_a_swap_after_an_import_that_sent_something_says_it_may_have(self) -> None:
+        audit, record = self._swap_after(
+            ApplyResult(total_attempted=1, attempted_labels=("vibration",))
+        )
+        self.assertEqual(audit.controller_write, "sent")
+        record.assert_called_once()
 
     def test_import_refused_before_the_first_write_keeps_everything(self) -> None:
         # Skipped fields still count as attempted, but no setter was called.

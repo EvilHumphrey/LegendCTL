@@ -440,6 +440,15 @@ def attempted_fields_from_snapshot(snapshot: ControllerSnapshot) -> list[str]:
     return attempted
 
 
+def unwritable_slots(snapshot: object) -> tuple[str, ...]:
+    """Names of the buttons in ``snapshot`` this app can't write back."""
+
+    bindings = getattr(snapshot, "button_bindings", None)
+    if not isinstance(bindings, dict):
+        return ()
+    return tuple(slot.name for slot, mapping in bindings.items() if not mapping.is_writable)
+
+
 def attempted_fields_as_sent(
     attempted_fields: list[str],
     sent_snapshot: ControllerSnapshot,
@@ -457,6 +466,9 @@ def attempted_fields_as_sent(
         # An 8-point rider without a 3-point fallback is not a write after an
         # unsupported-capability downgrade, so do not invent a host outcome.
         if sent_name != name and getattr(sent_snapshot, sent_name) is None:
+            continue
+        # Every slot in it was left alone.
+        if sent_name == "button_bindings" and not sent_snapshot.button_bindings:
             continue
         fields_as_sent.append(sent_name)
     return fields_as_sent

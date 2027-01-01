@@ -57,7 +57,7 @@ from tests.test_restore_points_screen import (
     _shell_with as _rp_screen_shell_with,
 )
 from zd_app import i18n
-from zd_app.models import AppSettings, DeviceState
+from zd_app.models import AppSettings, DeviceState, WrapperProfile
 from zd_app.services.settings_service import MacroSlot, PollingRate, StickDeadzones
 from zd_app.ui.app_shell import (
     _HID_FLOW_BUTTON_TAGS,
@@ -536,7 +536,7 @@ class EntryPointBusyRefusalTests(_BusyWindowTestCase):
         )
         audit = SimpleNamespace()
         shell._safe_import_result = SimpleNamespace(
-            profile=SimpleNamespace(snapshot=empty_snapshot()),
+            profile=WrapperProfile("Import", empty_snapshot()),
             generated_name="Imported Profile",
             audit=audit,
             categories={},
@@ -581,7 +581,7 @@ class EntryPointBusyRefusalTests(_BusyWindowTestCase):
         shell, service = self._busy_shell()
         shell._apply_snapshot_to_controller = MagicMock()
         shell._safe_import_result = SimpleNamespace(
-            profile=SimpleNamespace(snapshot=empty_snapshot()),
+            profile=WrapperProfile("Import", empty_snapshot()),
             generated_name="Imported Profile",
             audit=SimpleNamespace(),
             categories={},
@@ -935,7 +935,7 @@ class SafeImportApplyJobbingTests(unittest.TestCase):
 
         audit = SimpleNamespace()
         shell._safe_import_result = SimpleNamespace(
-            profile=SimpleNamespace(snapshot=empty_snapshot()),
+            profile=WrapperProfile("Import", empty_snapshot()),
             generated_name="Imported Profile",
             audit=audit,
             categories={},
@@ -1182,8 +1182,9 @@ class SafeImportApplyJobbingTests(unittest.TestCase):
         self.assertIn(safe_import_screen.PREVIEW_MODAL, deleted)
         self.assertIn(safe_import_screen.CONFIRM_MODAL, deleted)
         self.assertFalse(config["footer_apply_readback_details_button"]["show"])
-        recorded = shell.device_service.record_apply_result.call_args
-        self.assertEqual(recorded.args[1], i18n.t("apply.device_changed"))
+        # Logged, but there was no write to record.
+        shell.device_service.record_apply_result.assert_not_called()
+        shell.device_service.log_event.assert_called_with(i18n.t("apply.device_changed"))
 
     def test_safe_import_publication_waits_for_render_completion(self) -> None:
         queued_jobs = []
