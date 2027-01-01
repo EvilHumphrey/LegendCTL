@@ -24,6 +24,8 @@ const EXTRA = { M1: 'Back, lower', M2: 'Back, lower', M3: 'Front, beside the sti
 
 let pad = null, device = null, state = 'start', problem = '', page = 'prof', side = 'right';
 let editing = null, inUse = null, cards = []; // Profiles on the controller, counted from 0.
+let opening = null; // The one being read, to be edited next.
+let parked = {}; // Edits waiting in the other profiles: { settings, draft } for each.
 let settings = null; // What the controller last told us.
 let draft = null; // The same, plus the edits on screen.
 let busy = '', progress = '', notes = [], switched = null, previous = null, checked = '', installer = null;
@@ -31,6 +33,7 @@ let renaming = null, undoable = null, allPoints = false; // On the Profiles page
 
 const nth = p => `Profile ${p + 1}`;
 const edited = () => draft ? changes(settings, draft) : [];
+const waiting = () => Object.keys(parked).map(p => nth(+p));
 
 function label(key) {
   const [kind, which] = key.split('.'), s = which === 'left' ? 'Left' : 'Right';
@@ -131,6 +134,17 @@ const MESSAGES = {
 };
 
 let scene = null;
+// Draws the page around the profile cards. They stay, or a click or the keyboard's place on one would be lost.
+function fill(html) {
+  const t = document.createElement('template'), old = $('page').querySelector('.cards');
+  t.innerHTML = html;
+  const parts = [...t.content.childNodes], i = parts.findIndex(n => n.matches?.('.cards'));
+  if (!old || i < 0) return $('page').replaceChildren(...parts);
+  for (const n of [...$('page').childNodes]) if (n !== old) n.remove();
+  old.before(...parts.slice(0, i));
+  old.after(...parts.slice(i + 1));
+}
+
 function render(focus = false) {
   const ready = state === 'ready';
   for (const b of $('nav').querySelectorAll('button')) {
@@ -139,7 +153,7 @@ function render(focus = false) {
   }
   const [title, body] = ready ? [PAGES[page], VIEWS[page]()] : MESSAGES[state]();
   $('title').textContent = title;
-  $('page').innerHTML = ready ? body : `<div class="intro">${body}</div>`;
+  fill(ready ? body : `<div class="intro">${body}</div>`);
   if ($('why')) $('why').textContent = problem;
   $('side').hidden = !(ready && (page === 'sticks' || page === 'trig'));
   $('which').hidden = !ready || page === 'prof';
@@ -186,8 +200,10 @@ function sync() {
   }
   const n = edited().length, working = !!busy;
   $('page').inert = busy === 'apply' || busy === 'check';
-  $('note').replaceChildren(...(busy === 'apply' ? [progress] : n && !notes.length ? [`${n} ${n === 1 ? 'change' : 'changes'} not applied yet.`] :
-    notes.length ? notes : [ready ? `This is what ${nth(editing)} has now.` : 'Your settings only change when you press Apply.']).map(t => Object.assign(document.createElement('div'), { textContent: t })));
+  // While another profile is being read, everything but the cards is still about the last one.
+  for (const el of $('page').children) el.inert = opening !== null && !el.matches('.cards');
+  $('note').replaceChildren(...(busy === 'apply' ? [progress] : opening !== null ? [`Reading ${nth(opening)}`] : n && !notes.length ? [`${n} ${n === 1 ? 'change' : 'changes'} not applied yet.`] :
+    notes.length ? notes : ready ? [`This is what ${nth(editing)} has now.`, waiting().length ? `Not applied yet: your changes to ${words(waiting())}.` : ''].filter(Boolean) : ['Your settings only change when you press Apply.']).map(t => Object.assign(document.createElement('div'), { textContent: t })));
   $('again').hidden = !ready || !!n || busy === 'apply';
   $('back').hidden = !ready || !!n || !previous || busy === 'apply';
   $('undo').hidden = $('apply').hidden = !ready || !(n || busy === 'apply');
@@ -199,12 +215,14 @@ function sync() {
 function profilesOnController() {
   const which = $('which');
   which.innerHTML = Array.from({ length: PROFILES }, (_, i) => `<option value="${i}">${nth(i)}${i === inUse ? ' (in use)' : ''}</option>`).join('');
-  which.value = editing;
-  which.disabled = !!busy;
+  which.value = opening ?? editing;
+  which.disabled = !!busy && opening === null;
   for (const b of $('page').querySelectorAll('.card')) {
     const i = +b.dataset.id, { step, deadzones: d, polling } = i === editing ? settings : cards[i] ?? {}, [tag, , ...lines] = b.children;
-    b.setAttribute('aria-pressed', i === editing);
-    tag.textContent = i === inUse ? 'In use now' : '';
+    b.setAttribute('aria-pressed', i === (opening ?? editing));
+    b.setAttribute('aria-busy', i === opening);
+    const mine = i === editing ? edited().length : parked[i];
+    tag.textContent = i === inUse ? `In use now${mine ? ', edited' : ''}` : mine ? 'Edited' : '';
     tag.classList.toggle('on', i === inUse);
     const zone = z => `${z.center}% and ${z.outer}%`;
     [step ? `Step size ${step}` : 'Couldn’t read this', d ? `Deadzones ${zone(d.left)}${same(d.left, d.right) ? '' : ` left, ${zone(d.right)} right`}` : '', polling ? `${polling.usb} Hz` : ''].forEach((t, n) => { lines[n].textContent = t; });
@@ -271,6 +289,7 @@ async function load(d, keep = [], which = null) {
   if (busy) return;
   busy = 'read';
   previous = null;
+  if (d !== device || which === null) parked = {};
   device = d;
   settings = draft = null;
   checked = '';
@@ -321,18 +340,31 @@ async function connect() {
 
 // Shows another of the controller's profiles, for editing. The controller keeps using the same one.
 async function choose(p) {
+  if (opening !== null) { opening = p; return sync(); } // Still reading. The last one picked is the one to open.
   if (busy || p === editing) return sync();
-  if (edited().length) { notes = [`Apply or undo your changes to ${nth(editing)} first.`]; return sync(); }
-  const glance = ({ step, deadzones, polling }) => ({ step, deadzones, polling }), from = editing, old = glance(settings);
+  opening = p;
+  let q, next;
   await quietly(async pad => {
-    const s = await pad.readAll(undefined, {}, p);
+    let s;
+    do { q = opening; s = q === editing ? settings : await pad.readAll(undefined, {}, q); } while (q !== opening);
     return () => {
-      if (!s) { notes = [`Couldn’t read ${nth(p)}.`]; return; }
-      cards[from] = old;
-      inUse = s.info?.profile ?? inUse;
-      [editing, settings, draft, previous, undoable, checked] = [p, s, structuredClone(s), null, null, ''];
+      [next, opening] = [opening, null];
+      if (q === editing) return;
+      if (!s) { notes = [`Couldn’t read ${nth(q)}.`]; return; }
+      const { step, deadzones, polling } = settings, kept = parked[q];
+      cards[editing] = { step, deadzones, polling };
+      if (edited().length) parked[editing] = { settings, draft };
+      delete parked[q];
+      [editing, previous, undoable, checked] = [q, null, null, ''];
+      if (kept) { ({ settings, draft } = kept); refresh(s); } else {
+        inUse = s.info?.profile ?? inUse;
+        [settings, draft] = [s, structuredClone(s)];
+      }
     };
   });
+  opening = null;
+  sync();
+  if (next !== undefined && next !== q) choose(next); // Picked just as the reading ended.
 }
 
 // Switches the controller itself to the profile on screen.
@@ -393,18 +425,18 @@ async function apply() {
   replaced();
 }
 
-// `to` as far as it can still be asked for, given what the controller has now.
+// `to` as far as it can still be asked for, given what the controller has now, or nothing if it can't be.
 function again(key, from, to, now) {
-  if (Array.isArray(to) && to.length !== now?.length) return now; // A different kind of curve.
-  if (now === null) return now;
+  if (now === null || Array.isArray(to) && to.length !== now.length) return; // Unread, or a different kind of curve.
   const v = putBackField(key, to, from, now);
-  try { FIELDS.get(key).write(v); return v; } catch { return now; }
+  try { FIELDS.get(key).write(v); return v; } catch {}
 }
 
 // Puts an edit back on top of newer settings, or says that it's gone.
 function keepEdit(k, from, to) {
-  draft[k] = again(k, from, to, settings[k]);
-  if (same(draft[k], settings[k]) && !same(to, settings[k])) notes.push(`Your change to ${label(k)} doesn’t fit what the controller has now, so it’s gone.`);
+  const v = again(k, from, to, settings[k]);
+  draft[k] = structuredClone(v ?? settings[k]); // Its own copy, so the next edit doesn't change `settings` too.
+  if (v === undefined) notes.push(`Your change to ${label(k)} doesn’t fit what the controller has now, so it’s gone.`);
 }
 
 async function applyEdits() {
