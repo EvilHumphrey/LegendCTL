@@ -106,6 +106,28 @@ class ClassifierTests(unittest.TestCase):
         self.assertIn("vibration", cats["cosmetic"])
         self.assertIn("button_bindings", cats["layout"])
 
+    def test_macros_keys_and_combos_are_really_left_out(self) -> None:
+        raw = _export_dict(
+            back_paddle_bindings={
+                MacroSlot.M1: BackPaddleBinding.from_steps((PaddleStep(0x04, 9, 9, keyboard=True),)),
+                MacroSlot.M2: BackPaddleBinding(ControllerButtonTarget.A),
+            },
+            button_bindings={
+                ButtonSlot.A: ButtonMapping(0x02, 0x00, 0x04),
+                ButtonSlot.B: ButtonMapping(0x01, 0x16, 0x11),
+                ButtonSlot.X: ButtonMapping(0x01, 0x00, 0x10),
+            },
+        )
+        result = model.classify_import(raw, existing_names=set())
+        self.assertTrue(result.ok)
+        self.assertEqual(len(result.unknown_fields), 3)
+        for snapshot in (
+            result.profile.snapshot,
+            model.filtered_snapshot(result.profile.snapshot, set(RiskCategory)),
+        ):
+            self.assertEqual(set(snapshot.button_bindings), {ButtonSlot.X})
+            self.assertEqual(set(snapshot.back_paddle_bindings), {MacroSlot.M2})
+
     def test_automation_fields_blocked_and_discarded(self) -> None:
         raw = _export_dict()
         raw["turbo_enabled"] = True
@@ -742,7 +764,7 @@ class PreviewRenderTests(_DpgTestCase):
                 shell._safe_import_selected = selected
                 safe_import.open_apply_confirm(shell)
                 said = " ".join(self._labels(safe_import.CONFIRM_MODAL))
-                self.assertEqual("This replaces the macro on M1." in said, named)
+                self.assertEqual(i18n.t("apply.macros.replaced", slots="M1") in said, named)
                 self.assertEqual(i18n.t("apply.macros.undo") in said, named)
 
     def test_device_category_unchecked_by_default(self) -> None:
@@ -964,7 +986,7 @@ class PreviewRenderTests(_DpgTestCase):
         )
         with patch("zd_app.ui.app_shell.time.sleep"):
             shell.safe_import_apply(apply_to_controller=True)
-        self.assertEqual(shell._apply_snapshot_to_controller.call_args.args[1], ("M1",))
+        self.assertEqual(shell._apply_snapshot_to_controller.call_args.args[1], {"M1": macro})
         said = "\n".join(self._labels(safe_import.RESULT_MODAL))
         self.assertIn(i18n.t("apply.result.macros_kept", slots="M2"), said)
 

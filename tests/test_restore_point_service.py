@@ -746,14 +746,18 @@ class CaptureFreshReadTests(unittest.TestCase):
                 **stub.button_bindings,
                 ButtonSlot.B: ButtonMapping(0x01, 0x16, 0x11),
                 ButtonSlot.X: ButtonMapping(0x02, 0x00, 0x04),
+                ButtonSlot.Y: ButtonMapping(0x03, 0x00, 0x01),  # A macro.
             }
             service, _stub, store = _make_service(tmpdir=tmp, settings_stub=stub)
             rp = service.capture(_basic_trigger(), device_identity=_identity())
             assert rp is not None
             coverage = rp.coverage.fields["button_bindings"]
             self.assertEqual(coverage.state, CoverageState.PARTIAL)
-            self.assertIn("Captured 1 of 16", coverage.note or "")
-            self.assertEqual(set(store.load(rp.id).snapshot.button_bindings), {ButtonSlot.A})
+            self.assertIn("Captured 3 of 16", coverage.note or "")
+            self.assertEqual(
+                set(store.load(rp.id).snapshot.button_bindings),
+                {ButtonSlot.A, ButtonSlot.B, ButtonSlot.X},
+            )
 
     def test_capture_default_title_when_none_provided(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1251,6 +1255,61 @@ class RestoreKeepsWhatItCannotPutBackTests(unittest.TestCase):
             self.assertEqual(result.kept_bindings, ("A",))
             self.assertEqual(result.mismatched, 0)
             self.assertNotIn("button_bindings", [f.field_name for f in result.fields])
+
+    def test_a_keyboard_key_is_put_back(self) -> None:
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.B)
+        key = ButtonMapping(0x02, 0xE0, 0x06)
+        for saved, now in ((key, plain), (plain, key), (key, ButtonMapping(0x01, 0x16, 0x11))):
+            with self.subTest(saved=saved), tempfile.TemporaryDirectory() as tmp:
+                service, stub, store = _make_service(tmpdir=tmp)
+                stub.button_bindings = {ButtonSlot.A: saved}
+                target = service.capture(_basic_trigger(), device_identity=_identity())
+                stub.button_bindings = {ButtonSlot.A: now}
+                preview = service.compute_restore_preview(target.id)
+                self.assertEqual(
+                    [d.field_name for d in preview.fields], ["button_bindings[A]"]
+                )
+                result = _prepare_and_restore(service, target.id)
+                self.assertEqual(stub.write_calls, ["binding_A"])
+                self.assertEqual(result.kept_bindings, ())
+                before = store.load(result.before_restore_point_id).snapshot
+                self.assertEqual(before.button_bindings, {ButtonSlot.A: now})
+
+    def test_a_keyboard_key_the_confirmation_did_not_show_stops_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, _store = _make_service(tmpdir=tmp)
+            stub.button_bindings = {
+                ButtonSlot.A: ButtonMapping.controller_button(ControllerButtonTarget.B)
+            }
+            target = service.capture(_basic_trigger(), device_identity=_identity())
+            stub.button_bindings = {}
+            prepared = service.prepare_restore(target.id)
+            stub.button_bindings = {ButtonSlot.A: ButtonMapping(0x02, 0x00, 0x04)}
+            with self.assertRaises(RestorePreviewOutdatedError):
+                service.restore(prepared, acknowledge_identity_unknown=True)
+            self.assertEqual(stub.write_calls, [])
+
+    def test_a_macro_set_after_the_safety_copy_is_left_alone(self) -> None:
+        for shown in (True, False):  # Or the button couldn't be read until then.
+            with self.subTest(shown=shown), tempfile.TemporaryDirectory() as tmp:
+                service, stub, _store = _make_service(
+                    tmpdir=tmp, settings_stub=_full_populated_stub()
+                )
+                target = service.capture(_basic_trigger(), device_identity=_identity())
+                stub.button_bindings = {ButtonSlot.A: ButtonMapping(0x02, 0x00, 0x04)} if shown else {}
+                prepared = service.prepare_restore(target.id)
+                capture = service.capture
+
+                def then_a_macro(*args, **kwargs):
+                    saved = capture(*args, **kwargs)
+                    stub.button_bindings = {ButtonSlot.A: ButtonMapping(0x03, 0x00, 0x01)}
+                    return saved
+
+                with patch.object(service, "capture", then_a_macro):
+                    result = service.restore(prepared, acknowledge_identity_unknown=True)
+                self.assertIn("vibration", stub.write_calls)
+                self.assertNotIn("binding_A", stub.write_calls)
+                self.assertEqual(result.kept_bindings, ("A",))
 
     def test_what_the_confirmation_promised_holds_if_the_later_reads_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2139,6 +2198,28 @@ class OutdatedPreviewTests(unittest.TestCase):
                 result = _prepare_and_restore(service, target.id)
                 self.assertEqual(result.kept_bindings, ())
                 self.assertIn("back_paddle_M1", stub.write_calls)
+
+    def test_a_macro_that_was_shown_is_replaced_if_only_the_safety_copy_missed_it(self) -> None:
+        macro = BackPaddleBinding.from_steps((PaddleStep(0x0F, 300, 600), PaddleStep(0x10, 9, 9)))
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = _full_populated_stub()
+            stub.back_paddles = {MacroSlot.M1: BackPaddleBinding(ControllerButtonTarget.A)}
+            service, _stub, _store = _make_service(tmpdir=tmp, settings_stub=stub)
+            target = service.capture(_basic_trigger(), device_identity=_identity())
+            stub.back_paddles = {MacroSlot.M1: macro}
+            prepared = service.prepare_restore(target.id)
+            capture = service.capture
+
+            def missed(*args, **kwargs):
+                stub.back_paddles = {}
+                saved = capture(*args, **kwargs)
+                stub.back_paddles = {MacroSlot.M1: macro}
+                return saved
+
+            with patch.object(service, "capture", missed):
+                result = service.restore(prepared, acknowledge_identity_unknown=True)
+            self.assertEqual(result.kept_bindings, ())
+            self.assertIn("back_paddle_M1", stub.write_calls)
 
     def test_it_names_what_the_safety_copy_has_not_got(self) -> None:
         def missed(stub):

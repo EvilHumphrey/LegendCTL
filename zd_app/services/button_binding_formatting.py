@@ -11,11 +11,11 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from zd_app.i18n import listed, t
+from zd_app.services.restore_field_formatting import format_field_value
 from zd_app.services.settings_service import (
     ButtonMapping,
     ButtonSlot,
     ControllerButtonTarget,
-    MacroSlot,
 )
 
 
@@ -44,14 +44,15 @@ def kept_notes(names: Iterable[str]) -> list[tuple[str, str]]:
     """What to say about buttons that were left alone: text keys and the buttons."""
 
     names = list(names)
-    return [
-        (key, format_slot_names(some))
-        for key, some in (
-            ("apply.result.bindings_kept", [n for n in names if n not in MacroSlot.__members__]),
-            ("apply.result.macros_kept", [n for n in names if n in MacroSlot.__members__]),
-        )
-        if some
-    ]
+    return [("apply.result.macros_kept", format_slot_names(names))] if names else []
+
+
+def button_says(mapping: ButtonMapping) -> str:
+    """What a front button does, when it isn't one controller button."""
+
+    if mapping.is_writable or (mapping.target_kind, mapping.target_low) == (0x01, 0x00):
+        return format_field_value("", mapping)
+    return t("controller.back_paddles.macro" if mapping.target_kind == 0x03 else "page.buttons.other")
 
 
 def slot_identity_target(slot: ButtonSlot) -> ControllerButtonTarget | None:

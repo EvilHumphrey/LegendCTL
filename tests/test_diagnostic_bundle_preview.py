@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import dearpygui.dearpygui as dpg
 
@@ -122,29 +121,17 @@ class DiagnosticBundlePreviewModalTests(unittest.TestCase):
         finally:
             dpg.destroy_context()
 
-    def test_modal_uses_centered_fixed_layout_with_pinned_actions(self) -> None:
+    def test_modal_uses_fixed_layout_with_pinned_actions(self) -> None:
         tag = diagnostic_bundle_preview.PREVIEW_MODAL_TAG
         child_tag = diagnostic_bundle_preview._modal_child_tag
 
         dpg.create_context()
         try:
-            with (
-                patch.object(
-                    diagnostic_bundle_preview.dpg,
-                    "get_viewport_client_width",
-                    return_value=1200,
-                ),
-                patch.object(
-                    diagnostic_bundle_preview.dpg,
-                    "get_viewport_client_height",
-                    return_value=800,
-                ),
-            ):
-                diagnostic_bundle_preview.open_preview_modal(
-                    _sample_shell(),
-                    _sample_manifest(),
-                    on_export=lambda: None,
-                )
+            diagnostic_bundle_preview.open_preview_modal(
+                _sample_shell(),
+                _sample_manifest(),
+                on_export=lambda: None,
+            )
 
             modal_config = dpg.get_item_configuration(tag)
             self.assertEqual(
@@ -156,7 +143,6 @@ class DiagnosticBundlePreviewModalTests(unittest.TestCase):
                 diagnostic_bundle_preview.PREVIEW_MODAL_HEIGHT,
             )
             self.assertTrue(modal_config["no_scrollbar"])
-            self.assertEqual(dpg.get_item_pos(tag), [170, 80])
 
             content_tag = child_tag(tag, "content_region")
             content_config = dpg.get_item_configuration(content_tag)

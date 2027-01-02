@@ -49,8 +49,8 @@ def snapshot_to_dict(
 ) -> dict[str, Any]:
     """Serialize a :class:`ControllerSnapshot` using the explicit field table.
 
-    Buttons this app can't write back are left out, unless it's ``for_display``.
-    Then the extra buttons are all in one place too.
+    Macros on the front buttons are left out, unless it's ``for_display``. Then
+    everything a button can do is in one place too.
     """
 
     payload = {
@@ -71,13 +71,20 @@ def snapshot_to_dict(
             }
             for slot, binding in (snapshot.back_paddle_bindings or {}).items()
         }
-    elif extra := {
+        return payload
+    extra = {
         slot.name: _paddle_steps_to_dict(binding)
         for slot, binding in (snapshot.back_paddle_bindings or {}).items()
         if not _is_plain(binding)
-    }:
+    }
+    buttons = {
+        str(slot.value): [m.target_kind, m.target_low, m.target_value]
+        for slot, m in (snapshot.button_bindings or {}).items()
+        if m.is_writable and not m.is_plain
+    }
+    if extra or buttons:
         # The website's name for it, from when only the website could use these.
-        payload[WEB_ONLY_KEY] = {"buttons": {}, "extra_buttons": extra}
+        payload[WEB_ONLY_KEY] = {"buttons": buttons, "extra_buttons": extra}
     return payload
 
 
@@ -121,6 +128,10 @@ def _build_snapshot(payload: dict[str, Any]) -> ControllerSnapshot:
         field_name: decoder(payload.get(field_name))
         for field_name, _encoder, decoder in _SNAPSHOT_FIELD_SPECS
     }
+    special = _special_buttons_from_dict(payload.get(WEB_ONLY_KEY))
+    if both := set(special) & set(decoded["button_bindings"]):
+        raise ValueError(f"buttons set twice: {sorted(slot.name for slot in both)}")
+    decoded["button_bindings"].update(special)
     with_steps = _paddle_steps_from_dict(payload.get(WEB_ONLY_KEY))
     if both := set(with_steps) & set(decoded["back_paddle_bindings"]):
         raise ValueError(f"extra buttons set twice: {sorted(slot.name for slot in both)}")
@@ -399,10 +410,10 @@ def _button_mapping_to_dict(mapping: ButtonMapping) -> dict[str, Any]:
 def _button_bindings_to_dict(
     bindings: dict[ButtonSlot, ButtonMapping] | None,
 ) -> dict[str, Any]:
-    # A combo, keyboard key or macro set in the ZD app is left out. This app
-    # can't write one back, and the decoder below would refuse the whole file.
+    # Older versions refuse a file with anything else in here. Combos and keyboard
+    # keys go under ``WEB_ONLY_KEY``, and macros can't be written back.
     return _enum_map_to_dict(
-        {slot: m for slot, m in (bindings or {}).items() if m.is_writable},
+        {slot: m for slot, m in (bindings or {}).items() if m.is_plain},
         _button_mapping_to_dict,
     )
 
@@ -518,6 +529,25 @@ def _paddle_steps_to_dict(binding: BackPaddleBinding) -> dict[str, Any]:
         "click": sequence.click,
         "loop": sequence.loop,
     }
+
+
+def _special_buttons_from_dict(payload: Any) -> dict[ButtonSlot, ButtonMapping]:
+    """The front buttons with a combo or a keyboard key.
+
+    The website also saves what this app can't write, like a macro. That's left out.
+    """
+
+    if payload is None:
+        return {}
+    found = {}
+    for name, numbers in (payload.get("buttons") or {}).items():
+        slot = ButtonSlot(_int_key(name))
+        if not isinstance(numbers, list) or len(numbers) != 3:
+            raise ValueError(f"button {slot.name} must have three numbers")
+        mapping = ButtonMapping(*(_byte(one, f"button {slot.name}") for one in numbers))
+        if mapping.is_writable:
+            found[slot] = mapping
+    return found
 
 
 def _paddle_steps_from_dict(payload: Any) -> dict[MacroSlot, BackPaddleBinding]:

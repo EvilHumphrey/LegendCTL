@@ -384,7 +384,10 @@ class ExtraButtonTests(_PagesTestCase):
 
 
 class FrontButtonKeyTests(_PagesTestCase):
-    """A keyboard key on a front button: it's shown, but couldn't be put back."""
+    """A keyboard key on a front button: it's shown, and can be put back."""
+
+    HELD = A_KEY
+    SHOWN = "A key"
 
     def setUp(self) -> None:
         super().setUp()
@@ -392,12 +395,12 @@ class FrontButtonKeyTests(_PagesTestCase):
 
         def with_a_key(category, profile, selector, part=0):
             r = answer(category, profile, selector, part)
-            return r[:8] + bytes((2, 0, 4)) + r[11:] if (category, selector) == (2, ButtonSlot.A.value) else r
+            return r[:8] + bytes((self.HELD.target_kind, 0, self.HELD.target_value)) + r[11:] if (category, selector) == (2, ButtonSlot.A.value) else r
 
         self.controller._answer = with_a_key
         self.shell._drafts.clear()
         self.read()
-        self.assertEqual(self.draft.was("button_bindings", ButtonSlot.A), A_KEY)
+        self.assertEqual(self.draft.was("button_bindings", ButtonSlot.A), self.HELD)
         self.open_page("buttons")
         self.which = self.items("mvCombo", "page_scroll")[list(ButtonSlot).index(ButtonSlot.A)]
 
@@ -405,12 +408,12 @@ class FrontButtonKeyTests(_PagesTestCase):
         return [payload[7:11] for payload in self.sent_writes() if payload[5] == 0x02]
 
     def test_it_asks_before_replacing_it(self) -> None:
-        other = t("page.buttons.other")
+        other = self.SHOWN
         self.assertEqual(dpg.get_value(self.which), other)
         self.do(self.which, t("controller.back_paddles.target.B"))
         self.shell.apply_changes()
         self.assertEqual(self.sent_writes(), [])
-        self.assertIn(t("apply.front.replaced", slots="A"), self.texts(APPLY_NO_RESTORE_POINT_MODAL))
+        self.assertEqual(self.asked(), self.ASKS)
         self.do(APPLY_NO_RESTORE_POINT_CANCEL_BUTTON)
         self.assertEqual(self.sent_writes(), [])
         self.assertEqual(len(self.draft.changes()), 1)
@@ -422,12 +425,65 @@ class FrontButtonKeyTests(_PagesTestCase):
         self.do(APPLY_NO_RESTORE_POINT_CONTINUE_BUTTON)
         self.assertEqual(self.buttons_sent()[:1], [bytes((ButtonSlot.A.value, 1, 0, B.target_value))])
 
-    def test_a_saved_profile_leaves_it_alone_and_says_so(self) -> None:
+    ASKS = ["apply.macros.replaced", "apply.macros.undo"]
+
+    def asked(self) -> list[str]:
+        said = self.texts(APPLY_NO_RESTORE_POINT_MODAL)
+        said = said if isinstance(said, str) else "\n".join(said)
+        keys = ("apply.macros.replaced", "apply.macros.undo", "apply.front.replaced")
+        return [key for key in keys if t(key, slots="A") in said]
+
+    def load(self) -> None:
         saved = empty_snapshot(step_size=5, button_bindings={ButtonSlot.A: B})
         self.shell.wrapper_profile_store.load.return_value = WrapperProfile("Mine", saved)
         self.shell.load_saved_profile("Mine")
+
+    def test_a_saved_profile_can_replace_it(self) -> None:
+        self.load()
+        self.assertIn(Change("button_bindings", ButtonSlot.A), self.draft.changes())
+        self.shell.apply_changes()
+        self.assertEqual(self.sent_writes(), [])
+        self.assertEqual(self.asked(), self.ASKS)
+
+
+class LoadedKeyTests(_PagesTestCase):
+    def test_a_key_from_a_saved_profile_is_shown_and_can_be_picked_again(self) -> None:
+        self.shell._drafts.clear()
+        self.read()
+        self.open_page("buttons")
+        saved = empty_snapshot(button_bindings={ButtonSlot.A: A_KEY})
+        self.shell.wrapper_profile_store.load.return_value = WrapperProfile("Mine", saved)
+        self.shell.load_saved_profile("Mine")
+        self.open_page("buttons")
+        which = self.items("mvCombo", "page_scroll")[list(ButtonSlot).index(ButtonSlot.A)]
+        self.assertEqual(dpg.get_value(which), "A key")
+        self.do(which, t("controller.back_paddles.target.B"))
+        self.assertEqual(self.draft.get("button_bindings", ButtonSlot.A), B)
+        self.do(which, "A key")
+        self.shell.apply_changes()
+        sent = [payload[7:11] for payload in self.sent_writes() if payload[5] == 0x02]
+        self.assertEqual(sent, [bytes((ButtonSlot.A.value, 2, 0, 4))])
+
+
+class FrontButtonMacroTests(FrontButtonKeyTests):
+    """A macro on a front button: it's shown, but couldn't be put back."""
+
+    HELD = ButtonMapping(0x03, 0x00, 0x04)
+    SHOWN = "Macro"
+    ASKS = ["apply.front.replaced"]
+
+    def test_a_saved_profile_can_replace_it(self) -> None:
+        # It can't. The macro is left alone, and it says so.
+        self.load()
         self.assertEqual(self.draft.changes(), [Change("step_size")])
         self.assertIn("A", self.shell.note()[0].split(":")[-1])
+
+
+class FrontButtonStickTests(FrontButtonMacroTests):
+    """A stick direction on a front button, which this app can't set yet."""
+
+    HELD = ButtonMapping(0x01, 0x00, 4)
+    SHOWN = "Left stick down"
 
 
 class ProfilesPageTests(_PagesTestCase):

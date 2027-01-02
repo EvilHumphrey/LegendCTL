@@ -341,12 +341,12 @@ SUPPORTED_MACRO_SLOTS = frozenset(MacroSlot)
 
 @dataclass(frozen=True)
 class ButtonMapping:
-    """Button mapping target bytes.
+    """What one front button does, in the three numbers the controller keeps.
 
-    Supports capture-confirmed controller-button mappings only:
-    ``01 00 TT`` where ``TT`` is a confirmed
-    :class:`ControllerButtonTarget` value. Keyboard/macro target kinds require
-    additional captures.
+    ``01 00 TT`` is one controller button, a :class:`ControllerButtonTarget`, or
+    another code, like a stick direction (1 to 8). Only the first is set here. The ZD
+    app also makes combos (``01``, with a second button in ``target_low``), keyboard
+    keys (``02``, alone or two together) and macros (``03``).
     """
 
     target_kind: int = 0x01
@@ -360,17 +360,31 @@ class ButtonMapping:
         return cls(target_kind=0x01, target_low=0x00, target_value=target.value)
 
     @property
-    def is_writable(self) -> bool:
-        """Whether this app can write, and so restore, this mapping.
-
-        Button combos, keyboard keys and macros can be read but not written.
-        """
+    def is_plain(self) -> bool:
+        """Whether it's one controller button, the only kind that's made here."""
 
         return (
             self.target_kind == 0x01
             and self.target_low == 0x00
             and self.target_value in {t.value for t in SUPPORTED_CONTROLLER_BUTTON_TARGETS}
         )
+
+    @property
+    def is_writable(self) -> bool:
+        """Whether this app can write, and so restore, this mapping.
+
+        The numbers are all there is to a combo or a keyboard key. (Written and read
+        back on firmware 1.24, 2026-12-31.) They don't say what a macro does.
+        """
+
+        if self.is_plain:
+            return True
+        low, value = self.target_low, self.target_value
+        if not (0 <= low <= 0xFF and 0 <= value <= 0xFF):
+            return False
+        if self.target_kind == 0x01:
+            return bool(low and value)
+        return self.target_kind == 0x02 and bool(low or value)
 
 
 CAPTURED_A_TO_B_MAPPING = ButtonMapping.controller_button(ControllerButtonTarget.B)
@@ -1575,18 +1589,14 @@ def build_read_query_payload(category: int, sub_cmd: int = 0x00, selector: int =
 
 
 def build_button_binding_payload(slot: ButtonSlot, mapping: ButtonMapping) -> bytes:
-    """Build a 65-byte feature-report frame for confirmed button remaps."""
+    """Build a 65-byte feature-report frame for what a front button does."""
 
     if not isinstance(slot, ButtonSlot) or slot not in SUPPORTED_BUTTON_SLOTS:
         raise NotImplementedError(f"Unsupported button slot: {slot!r}")
     if not isinstance(mapping, ButtonMapping):
         raise NotImplementedError(f"Unsupported button mapping: {mapping!r}")
-    if mapping.target_kind != 0x01:
-        raise NotImplementedError(f"Unsupported button mapping target kind: {mapping!r}")
-    if mapping.target_low != 0x00:
-        raise NotImplementedError(f"Unsupported button mapping target low byte: {mapping!r}")
-    if mapping.target_value not in {target.value for target in SUPPORTED_CONTROLLER_BUTTON_TARGETS}:
-        raise NotImplementedError(f"Unsupported button mapping target value: {mapping!r}")
+    if not mapping.is_writable:
+        raise NotImplementedError(f"Unsupported button mapping: {mapping!r}")
 
     return bytes(
         _new_feature_frame(
@@ -3460,10 +3470,8 @@ class SettingsService:
 
         Returns ``None`` when the response is unusable in a way that is worth
         re-reading rather than trusting: a slot/selector mismatch (a stale or
-        interleaved response) or an unknown controller-button target (which a
-        garbled partial read can fabricate). ``get_button_binding`` retries on a
-        ``None`` within a bounded attempt budget, so a persistently unknown
-        target still resolves to ``None`` instead of looping forever.
+        interleaved response). ``get_button_binding`` also reads again if it's a
+        code this app can't set, which a garbled partial read can fabricate.
         """
 
         if response[7] != slot.value:
@@ -3479,17 +3487,6 @@ class SettingsService:
         target_value = response[10]
         # A nonzero low byte is a second button: both are pressed together. That
         # stays raw, so it's never mistaken for the one in target_value.
-        if target_kind == 0x01 and target_low == 0x00:
-            try:
-                target = ControllerButtonTarget(target_value)
-            except ValueError:
-                logger.warning(
-                    "unknown controller-button target: 0x%02x",
-                    target_value,
-                )
-                return None
-            return ButtonMapping.controller_button(target)
-
         return ButtonMapping(
             target_kind=target_kind,
             target_low=target_low,
@@ -3518,6 +3515,7 @@ class SettingsService:
         if read_session is None:
             return None
         last_error: Optional[str] = None
+        doubtful: list[ButtonMapping] = []
         for attempt in range(BUTTON_BINDING_READ_ATTEMPTS):
             if attempt:
                 # Only sleep after a failure -- no added latency on the happy
@@ -3551,6 +3549,17 @@ class SettingsService:
             if not self.session_admission_is_current(read_session):
                 return None
             mapping = self._decode_button_binding_response(response, slot)
+            if (
+                mapping is not None
+                and (mapping.target_kind, mapping.target_low) == (0x01, 0x00)
+                and not mapping.is_plain
+            ):
+                # A stick direction, another code this app doesn't set, or a garbled
+                # answer. That's unlikely to be the same each time.
+                logger.warning("unknown controller-button target: 0x%02x", mapping.target_value)
+                doubtful.append(mapping)
+                if doubtful != [mapping] * BUTTON_BINDING_READ_ATTEMPTS:
+                    mapping = None
             if mapping is not None:
                 with self._handle_lock:
                     if (
@@ -3559,8 +3568,8 @@ class SettingsService:
                     ):
                         self._button_bindings_seen[slot] = mapping
                 return mapping
-            # Slot/selector mismatch or unknown target: the helper logged the
-            # specific reason; re-read within budget before giving up.
+            # Slot/selector mismatch or unknown target: the specific reason was
+            # logged; re-read within budget before giving up.
             last_error = "unusable button-binding response"
 
         if BUTTON_BINDING_READ_ATTEMPTS > 1 and last_error is not None:
@@ -3589,8 +3598,8 @@ class SettingsService:
     ) -> SetButtonBindingResult:
         """Write the captured button-binding frame.
 
-        Supports the 16x16 capture-confirmed controller-button matrix. Unknown
-        slots/targets raise ``NotImplementedError`` before any Win32 seam.
+        Supports controller buttons, combos of two, and keyboard keys. Anything else
+        raises ``NotImplementedError`` before any Win32 seam.
         """
 
         with self._handle_lock:

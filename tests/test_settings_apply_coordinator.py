@@ -553,6 +553,30 @@ class CoordinatorKeptBindingsTests(unittest.TestCase):
             min(i for i, n in enumerate(names) if n.startswith("set_")),
         )
 
+    def test_what_is_there_already_is_not_left_alone_and_what_was_asked_about_is_replaced(self) -> None:
+        key, other = ButtonMapping(0x02, 0x00, 0x04), ButtonMapping(0x02, 0xE0, 0x06)
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.A)
+        service = mock.Mock()
+        service.get_button_binding.side_effect = {ButtonSlot.A: key, ButtonSlot.B: key, ButtonSlot.X: key}.get
+        service.last_seen_button_binding.return_value = None
+        service.set_button_binding.return_value = _polling_result(SetPollingRateOutcome.OK)
+        seen = []
+        result = SettingsApplyCoordinator(
+            service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
+        ).apply_snapshot(
+            _empty_snapshot(
+                button_bindings={ButtonSlot.A: key, ButtonSlot.B: other, ButtonSlot.X: plain}
+            ),
+            lambda slot, mapping: seen.append((slot, mapping)),
+            replacing={"X": key},
+        )
+        self.assertEqual(result.kept_bindings, ("B",))
+        self.assertEqual(
+            [call.args for call in service.set_button_binding.call_args_list],
+            [(ButtonSlot.A, key), (ButtonSlot.X, plain)],
+        )
+        self.assertEqual(seen, [(slot, key) for slot in (ButtonSlot.A, ButtonSlot.B, ButtonSlot.X)])
+
     def test_a_slot_that_cannot_be_read_is_written_as_before(self) -> None:
         _service, _snapshot, result, written = self._apply(
             {ButtonSlot.B: ButtonMapping(0x03, 0x00, 0x01)}, ButtonSlot.A, ButtonSlot.B
@@ -579,7 +603,7 @@ class CoordinatorKeptBindingsTests(unittest.TestCase):
         macro = ButtonMapping(0x03, 0x00, 0x01)
         service.last_seen_button_binding.side_effect = {
             ButtonSlot.A: macro,
-            ButtonSlot.B: macro,
+            ButtonSlot.B: ButtonMapping(0x02, 0x00, 0x04),
             ButtonSlot.X: plain,
             ButtonSlot.LB: macro,
         }.get
@@ -594,6 +618,20 @@ class CoordinatorKeptBindingsTests(unittest.TestCase):
         written = [call.args[0] for call in service.set_button_binding.call_args_list]
         self.assertEqual(written, [ButtonSlot.B, ButtonSlot.X, ButtonSlot.Y])
 
+    def test_one_plain_answer_does_not_undo_what_cannot_be_put_back(self) -> None:
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.A)
+        for seen in (ButtonMapping(0x03, 0x00, 0x01), ButtonMapping(0x01, 0x00, 0x04)):
+            for agreed, kept in (({}, ("A",)), ({"A": seen}, ())):
+                with self.subTest(seen=seen, agreed=agreed):
+                    service = mock.Mock()
+                    service.last_seen_button_binding.return_value = seen
+                    service.get_button_binding.return_value = ButtonMapping.controller_button(
+                        ControllerButtonTarget.X
+                    )
+                    self.assertEqual(
+                        _bindings_to_keep(service, {ButtonSlot.A: plain}, agreed=agreed), kept
+                    )
+
     def test_the_check_runs_out_of_time(self) -> None:
         service = mock.Mock()
         service.get_button_binding.return_value = ButtonMapping.controller_button(
@@ -603,7 +641,7 @@ class CoordinatorKeptBindingsTests(unittest.TestCase):
             "zd_app.services.settings_apply_coordinator.time.monotonic",
             side_effect=[0.0, 1.0, 2.9, 3.1],
         ):
-            _bindings_to_keep(service, list(ButtonSlot))
+            _bindings_to_keep(service, dict.fromkeys(ButtonSlot), agreed={})
         self.assertEqual(service.get_button_binding.call_count, 2)
 
     def test_retry_goes_by_the_last_read_when_it_cannot_read_a_button(self) -> None:
@@ -666,13 +704,91 @@ class CoordinatorKeptBindingsTests(unittest.TestCase):
         )
         first = coordinator.apply_snapshot(
             _empty_snapshot(button_bindings={ButtonSlot.A: plain, ButtonSlot.B: plain}),
-            replacing=("A",),
+            replacing={"A": ButtonMapping(0x02, 0x00, 0x04)},
         )
         service.set_button_binding.assert_called_once_with(ButtonSlot.A, plain)
         self.assertEqual(first.kept_bindings, ("B",))
         service.set_button_binding.return_value = _polling_result(SetPollingRateOutcome.OK)
         retry = coordinator.retry_failures(first.failed, originating_result=first)
         self.assertEqual((retry.succeeded_labels, retry.kept_bindings), (("binding_A",), ("B",)))
+
+    def test_agreeing_to_lose_one_thing_is_not_agreeing_to_lose_another(self) -> None:
+        key, macro = ButtonMapping(0x02, 0x00, 0x04), ButtonMapping(0x03, 0x00, 0x01)
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.A)
+        snapshot = _empty_snapshot(button_bindings={ButtonSlot.A: plain})
+        for earlier in (False, True):  # Whether it was only seen, and can't be read now.
+            with self.subTest(earlier=earlier):
+                service = mock.Mock()
+                service.get_button_binding.return_value = None if earlier else macro
+                service.last_seen_button_binding.return_value = macro if earlier else None
+                result = SettingsApplyCoordinator(
+                    service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
+                ).apply_snapshot(snapshot, replacing={"A": key})
+                service.set_button_binding.assert_not_called()
+                self.assertEqual(result.kept_bindings, ("A",))
+
+    def test_a_retry_replaces_only_what_the_user_agreed_to_lose(self) -> None:
+        key, macro = ButtonMapping(0x02, 0x00, 0x04), ButtonMapping(0x03, 0x00, 0x01)
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.A)
+        service = mock.Mock()
+        service.get_button_binding.return_value = key
+        service.last_seen_button_binding.return_value = None
+        service.set_button_binding.return_value = _polling_result(
+            SetPollingRateOutcome.WRITE_FAILED
+        )
+        coordinator = SettingsApplyCoordinator(
+            service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
+        )
+        first = coordinator.apply_snapshot(
+            _empty_snapshot(button_bindings={ButtonSlot.A: plain}), replacing={"A": key}
+        )
+        again = coordinator.retry_failures(first.failed, originating_result=first)
+        self.assertEqual(service.set_button_binding.call_count, 2)
+        service.get_button_binding.return_value = macro
+        last = coordinator.retry_failures(again.failed, originating_result=again)
+        self.assertEqual(service.set_button_binding.call_count, 2)
+        self.assertEqual((last.total_attempted, last.kept_bindings), (0, ("A",)))
+
+    def test_a_retry_replaces_the_macro_that_was_agreed_to_and_no_other(self) -> None:
+        old = tuple(PaddleStep(key, 30, 60) for key in (0x0F, 0x10, 0x11))
+        new = tuple(PaddleStep(key, 50, 90) for key in (0x12, 0x13, 0x14))
+        held = BackPaddleBinding.from_steps(old)
+        for now, kept in (
+            (held, ()),
+            (BackPaddleBinding.from_steps(new), ()),
+            (BackPaddleBinding.from_steps(new[:1]), ()),  # One plain button.
+            (None, ()),
+            # Its own first steps too: another app can have put those there.
+            (BackPaddleBinding.from_steps(new[:2]), ("M1",)),
+            (BackPaddleBinding.from_steps(new[:1], click=True), ("M1",)),
+            (BackPaddleBinding.from_steps(old, loop=True), ("M1",)),
+            (BackPaddleBinding.from_steps(new, loop=True), ("M1",)),
+            (BackPaddleBinding.from_steps(old[::-1]), ("M1",)),
+        ):
+            with self.subTest(now=now):
+                service = mock.Mock()
+                service.last_seen_back_paddle_binding.return_value = None
+                service.get_back_paddle_binding.return_value = held
+                service.set_back_paddle_binding.return_value = _polling_result(
+                    SetPollingRateOutcome.WRITE_FAILED
+                )
+                coordinator = SettingsApplyCoordinator(
+                    service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
+                )
+                first = coordinator.apply_snapshot(
+                    _empty_snapshot(
+                        back_paddle_bindings={MacroSlot.M1: BackPaddleBinding.from_steps(new)}
+                    ),
+                    replacing={"M1": held},
+                )
+                self.assertEqual(len(first.failed), 1)
+                service.get_back_paddle_binding.return_value = now
+                for origin in (first, None):  # Without it, nothing is known to be agreed to.
+                    service.set_back_paddle_binding.reset_mock()
+                    retry = coordinator.retry_failures(first.failed, originating_result=origin)
+                    left = ("M1",) if origin is None and now and now.macro else kept
+                    self.assertEqual(retry.kept_bindings, left)
+                    self.assertEqual(service.set_back_paddle_binding.called, not left)
 
     def test_a_macro_is_only_replaced_if_the_user_agreed(self) -> None:
         step = PaddleStep(0x0F, 30, 60)
@@ -684,11 +800,12 @@ class CoordinatorKeptBindingsTests(unittest.TestCase):
             service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
         )
         for held, wanted, replacing, kept in (
-            (macro, plain, (), True),
-            (macro, plain, ("M1",), False),
-            (macro, macro, (), False),
-            (plain, macro, (), False),
-            (None, plain, (), False),  # It didn't say.
+            (macro, plain, {}, True),
+            (macro, plain, {"M1": macro}, False),
+            (macro, plain, {"M1": BackPaddleBinding.from_steps((step,), loop=True)}, True),
+            (macro, macro, {}, False),
+            (plain, macro, {}, False),
+            (None, plain, {}, False),  # It didn't say.
         ):
             with self.subTest(held=held, wanted=wanted, replacing=replacing):
                 service.get_back_paddle_binding.return_value = held
@@ -721,62 +838,6 @@ class CoordinatorKeptBindingsTests(unittest.TestCase):
         self.assertEqual(service.get_back_paddle_binding.call_count, 2)
         self.assertEqual(result.kept_bindings, ("M4",))
         self.assertEqual(dict(looked), known)
-
-    def test_a_retry_of_what_was_never_sent_has_no_first_steps_there(self) -> None:
-        steps = (PaddleStep(0x0F, 30, 60), PaddleStep(0x10, 30, 60))
-        service = mock.Mock()
-        service.get_back_paddle_binding.return_value = None
-        coordinator = SettingsApplyCoordinator(
-            service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
-        )
-        for outcome, kept in (("NOT_SENT", ("M1",)), ("WRITE_FAILED", ())):
-            with self.subTest(outcome):
-                service.get_back_paddle_binding.return_value = None
-                service.set_back_paddle_binding.return_value = _polling_result(
-                    SetPollingRateOutcome[outcome]
-                )
-                first = coordinator.apply_snapshot(
-                    _empty_snapshot(
-                        back_paddle_bindings={MacroSlot.M1: BackPaddleBinding.from_steps(steps)}
-                    )
-                )
-                service.get_back_paddle_binding.return_value = BackPaddleBinding.from_steps(
-                    steps[:1], click=True
-                )
-                retry = coordinator.retry_failures(first.failed, originating_result=first)
-                self.assertEqual(retry.kept_bindings, kept)
-
-    def test_a_retry_knows_its_own_first_steps_from_another_macro(self) -> None:
-        steps = (PaddleStep(0x0F, 30, 60), PaddleStep(0x10, 30, 60))
-        macro = BackPaddleBinding.from_steps(steps)
-        plain = BackPaddleBinding(ControllerButtonTarget.A)
-        for wanted, held, kept in (
-            (macro, BackPaddleBinding.from_steps(steps[:1], click=True), False),
-            (macro, BackPaddleBinding.from_steps(steps[::-1]), True),
-            # Its one step is there, with how the macro before it started.
-            (plain, BackPaddleBinding.from_steps(plain.sequence.steps, click=True), False),
-            (BackPaddleBinding(None), macro, True),
-        ):
-            with self.subTest(wanted=wanted, held=held):
-                service = mock.Mock()
-                service.get_back_paddle_binding.return_value = None
-                service.set_back_paddle_binding.return_value = _polling_result(
-                    SetPollingRateOutcome.WRITE_FAILED
-                )
-                coordinator = SettingsApplyCoordinator(
-                    service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
-                )
-                first = coordinator.apply_snapshot(
-                    _empty_snapshot(back_paddle_bindings={MacroSlot.M1: wanted})
-                )
-                service.get_back_paddle_binding.return_value = held
-                service.set_back_paddle_binding.return_value = _polling_result(
-                    SetPollingRateOutcome.OK
-                )
-                service.set_back_paddle_binding.reset_mock()
-                retry = coordinator.retry_failures(first.failed, originating_result=first)
-                self.assertEqual(retry.kept_bindings, ("M1",) if kept else ())
-                self.assertEqual(service.set_back_paddle_binding.called, not kept)
 
     def test_retry_still_says_which_were_left_alone(self) -> None:
         retry = SettingsApplyCoordinator(mock.Mock()).retry_failures(

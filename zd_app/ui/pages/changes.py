@@ -9,6 +9,7 @@ from typing import Any, NamedTuple
 import dearpygui.dearpygui as dpg
 
 from zd_app.i18n import t
+from zd_app.services.button_binding_formatting import button_says
 from zd_app.services.restore_field_formatting import describe_macro, format_field_value
 from zd_app.services.settings_service import (
     BackPaddleBinding,
@@ -148,8 +149,8 @@ def _effects(was: LightingSettings, now: LightingSettings) -> tuple[str, str]:
 
 def _says(value: Any) -> str:
     if isinstance(value, ButtonMapping):
-        if not value.is_writable:
-            return t("page.buttons.other")
+        if not value.is_plain:
+            return button_says(value)
         return t(f"controller.back_paddles.target.{ControllerButtonTarget(value.target_value).name}")
     if isinstance(value, BackPaddleBinding) and value.macro is not None:
         return describe_macro(value.macro)
@@ -162,17 +163,13 @@ def _says(value: Any) -> str:
     return format_field_value("", value).removeprefix("→")
 
 
-def open_changes(
-    draft: Draft, number: int, close: Callable[[], None], window: tuple[int, int]
-) -> None:
+def open_changes(draft: Draft, number: int, close: Callable[[], None], high: int) -> None:
     """The window with the list. It doesn't change along, so nothing else can be done meanwhile."""
 
-    wide, high = window
     top = 40
     with dpg.window(
         tag=CHANGES_MODAL, label=t("changes.title", number=number), modal=True, no_resize=True,
         width=_WIDTH, autosize=True, on_close=close,
-        pos=(max(0, (wide - _WIDTH) // 2), top),
     ):
         helper_text(t("changes.about"), wrap=_WIDTH - 40)
         dpg.add_spacer(height=6)

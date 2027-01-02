@@ -468,24 +468,34 @@ def _inventory_unknown(
 
 
 def _without_macros(profile: WrapperProfile, result: ImportResult) -> WrapperProfile:
-    """Leave the macros on extra buttons out: a file from elsewhere can't bring any."""
+    """Leave macros, keyboard keys and combos out: a file from elsewhere can't bring any."""
 
     paddles = profile.snapshot.back_paddle_bindings or {}
     macros = [slot for slot, binding in paddles.items() if binding.macro is not None]
-    if not macros:
+    buttons = profile.snapshot.button_bindings or {}
+    special = [slot for slot, mapping in buttons.items() if not mapping.is_plain]
+    if not (macros or special):
         return profile
-    for slot in macros:
-        result.unknown_fields.append(f"snapshot.{WEB_ONLY_KEY}.extra_buttons.{slot.name}")
-        result.warnings.append(f"Leaving out a macro: {slot.name}")
-    kept = {slot: binding for slot, binding in paddles.items() if slot not in macros}
-    return replace(profile, snapshot=replace(profile.snapshot, back_paddle_bindings=kept))
+    for group, slots in (("buttons", special), ("extra_buttons", macros)):
+        for slot in slots:
+            result.unknown_fields.append(f"snapshot.{WEB_ONLY_KEY}.{group}.{slot.name}")
+            result.warnings.append(f"Leaving out a macro, keyboard key or combo: {slot.name}")
+    return replace(
+        profile,
+        snapshot=replace(
+            profile.snapshot,
+            back_paddle_bindings={s: b for s, b in paddles.items() if s not in macros},
+            button_bindings={s: m for s, m in buttons.items() if s not in special},
+        ),
+    )
 
 
-def _has_buttons(snapshot: dict[str, Any]) -> bool:
-    """Whether a file from the website has buttons that only the website can set."""
+def _has_more(snapshot: dict[str, Any], result: ImportResult) -> bool:
+    """Whether a file from the website has buttons that aren't listed yet, like a macro."""
 
     web_only = snapshot.get(WEB_ONLY_KEY)
-    return isinstance(web_only, dict) and bool(web_only.get("buttons"))
+    listed = [f for f in result.unknown_fields if f.startswith(f"snapshot.{WEB_ONLY_KEY}.buttons.")]
+    return isinstance(web_only, dict) and len(web_only.get("buttons") or ()) > len(listed)
 
 
 def classify_import(
@@ -537,8 +547,8 @@ def classify_import(
     snapshot = raw_payload.get("snapshot")
     if isinstance(snapshot, dict):
         for key in snapshot:
-            if key == WEB_ONLY_KEY and result.profile is not None and not _has_buttons(snapshot):
-                continue  # Extra buttons. What was left out of those is listed already.
+            if key == WEB_ONLY_KEY and result.profile is not None and not _has_more(snapshot, result):
+                continue  # What was left out of it is listed already.
             if key not in KNOWN_SNAPSHOT_KEYS:
                 _inventory_unknown(result, f"snapshot.{key}", policy, blocked=blocked)
 

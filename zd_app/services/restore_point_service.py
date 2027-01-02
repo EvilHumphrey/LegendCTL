@@ -63,6 +63,7 @@ from zd_app.services.settings_service import (
     MacroSlot,
     SettingsService,
     profile_number,
+    empty_controller_snapshot,
 )
 from zd_app.storage.restore_point_models import (
     KIND,
@@ -582,17 +583,31 @@ class RestorePointService:
         shown = {delta.field_name: delta.current_value for delta in prepared.preview.fields}
 
         def macro_not_shown(slot, binding) -> bool:
-            # The preview couldn't read it, so nobody was told there's a macro.
-            return (
-                isinstance(slot, MacroSlot)
-                and binding.macro is not None
-                and shown.get(f"back_paddle_bindings[{slot.name}]") is None
-            )
+            # The preview couldn't read it, so nobody was told there's a macro, keyboard
+            # key or combo.
+            if isinstance(slot, MacroSlot):
+                return (
+                    binding.macro is not None
+                    and shown.get(f"back_paddle_bindings[{slot.name}]") is None
+                )
+            return not binding.is_plain and shown.get(f"button_bindings[{slot.name}]") is None
 
+        before = before_rp.snapshot if before_rp is not None else empty_controller_snapshot()
+        # Front buttons whose combo or key was shown, and can be put back.
+        replacing = [
+            slot for slot, mapping in (before.button_bindings or {}).items()
+            if slot in (filtered.button_bindings or {})
+            and mapping.is_writable and not mapping.is_plain
+        ]
         writing = filtered.back_paddle_bindings or {}
-        if before_rp is not None and any(
-            slot in writing and macro_not_shown(slot, binding)
-            for slot, binding in (before_rp.snapshot.back_paddle_bindings or {}).items()
+        if any(
+            macro_not_shown(slot, held[slot])
+            for held, slots in (
+                (before.back_paddle_bindings or {}, writing),
+                (before.button_bindings or {}, replacing),
+            )
+            for slot in slots
+            if slot in held
         ):
             raise RestorePreviewOutdatedError("there's a macro the preview didn't show")
 
@@ -621,7 +636,18 @@ class RestorePointService:
             presence_guard,
             writes_may_have_occurred=False,
         )
-        # Before it sends anything, the coordinator reads the buttons once more.
+        # Before it sends anything, the coordinator reads the buttons once more. It
+        # leaves one alone that has another macro, key or combo by then.
+        agreed = {
+            slot.name: held[slot]
+            for held, slots in (
+                (before.back_paddle_bindings or {}, writing),
+                (before.button_bindings or {}, replacing),
+            )
+            for slot in slots
+            if slot in held
+        }
+
         def button_read(slot, mapping) -> None:
             field = "back_paddle_bindings" if isinstance(slot, MacroSlot) else "button_bindings"
             name = f"{field}[{slot.name}]"
@@ -631,9 +657,13 @@ class RestorePointService:
                 None, format_field_value(name, mapping)
             ):
                 raise RestorePreviewOutdatedError("a button changed since the preview")
+            if isinstance(slot, MacroSlot):
+                # Nothing could be read right before this, but it's what the preview showed.
+                agreed.setdefault(slot.name, mapping)
 
         apply_result = self._apply_coordinator.apply_snapshot(
-            filtered, on_binding_read=button_read, replacing=tuple(slot.name for slot in writing)
+            filtered, on_binding_read=button_read,
+            replacing=agreed,
         )
         # Not if every button was left alone, or nothing could be sent.
         may_have_written = apply_result.nothing_sent is not True
