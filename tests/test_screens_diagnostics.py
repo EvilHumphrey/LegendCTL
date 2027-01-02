@@ -845,8 +845,8 @@ class DiagnosticsDeveloperCardFitTests(unittest.TestCase):
     """Phase-2: Developer-tab cards fit their content (auto_resize_y) so they
     never grow an inner scrollbar; the old fixed dev-card heights are gone."""
 
-    # Old fixed dev-card heights (pre-content-fit). No shipped dev card should
-    # use these; the guard catches a regression back to a fixed height.
+    # Old fixed dev-card heights: captured-replay (210), priority-7 + probe
+    # (160), raw-hid (150), hidden-transport (220).
     _OLD_DEV_FIXED_HEIGHTS = {210, 160, 150, 220}
 
     def setUp(self) -> None:

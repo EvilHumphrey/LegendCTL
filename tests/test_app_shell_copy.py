@@ -230,3 +230,6 @@ class AppShellCopyTests(unittest.TestCase):
         finally:
             dpg.destroy_context()
 
+
+if __name__ == "__main__":
+    unittest.main()

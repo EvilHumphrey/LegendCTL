@@ -151,6 +151,12 @@ _REVIEWED_AMBIGUOUS: dict[str, frozenset[str]] = {
             "trust_self_check.generated_label",
         }
     ),
+    "Hidden Transport State": frozenset(
+        {
+            "diagnostics.cards.hidden_transport_state",
+            "ui.hidden_transport_state_1fb80f0f",
+        }
+    ),
     "No diagnostics events yet.": frozenset(
         {
             "diagnostics.event_log.empty",

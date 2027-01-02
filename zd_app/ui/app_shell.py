@@ -2376,14 +2376,14 @@ class AppShell:
             # job, defer the DPG work to the render thread.
             self._hid_job_completions.put((on_done, self._call_hid_job(job), False))
             return True
+        if self._hid_job_in_flight:
+            self._refuse_hid_job()
+            return False
         if self._hid_executor is None:
             if before_start is not None:
                 before_start()
             on_done(self._call_hid_job(job))
             return True
-        if self._hid_job_in_flight:
-            self._refuse_hid_job()
-            return False
         if before_start is not None:
             before_start()
         self._hid_job_in_flight = True
@@ -2425,7 +2425,20 @@ class AppShell:
         self._update_apply_status(t("apply.busy"), False)
 
     def _device_write_supported(self) -> bool:
-        """True when the connected controller is an allowlisted ZD Ultimate Legend."""
+        """True when the connected controller is an allowlisted ZD Ultimate Legend.
+
+        The load-bearing honesty gate: HID writes (settings apply, deadzone,
+        profiles, restore points) are only ever attempted on the verified ZD.
+        A generic XInput pad — or no controller — returns False, so the write
+        surfaces refuse and label themselves "unverified on this device". The
+        read-only XInput live tester is gated separately (it works for any pad).
+
+        Reads ``device_service.state.write_supported`` and fails OPEN (True) only
+        for stub states that lack the flag, so sync/headless test paths that
+        drive an apply against a bare device_service stub are unaffected;
+        production always carries a real ``DeviceState`` whose ``device_class``
+        ``refresh_state`` has set, and the HID transport is itself ZD-scoped.
+        """
 
         state = getattr(self.device_service, "state", None)
         return bool(getattr(state, "write_supported", True))
@@ -2433,12 +2446,16 @@ class AppShell:
     def _refuse_hid_write_unverified_device(self) -> None:
         logger.info(
             "HID write refused: connected controller is not an allowlisted "
-            "ZD Ultimate Legend"
+            "ZD Ultimate Legend (read-only on this device)"
         )
         self._update_apply_status(t("apply.device_unverified"), False)
 
     def _zd_write_allowed_or_refuse(self) -> bool:
-        """Gate HID write bursts that do not enter through _hid_available_or_refuse."""
+        """Device-identity gate for write bursts that DON'T funnel through
+        :meth:`_hid_available_or_refuse` (profile apply + restore run on the
+        jobbed seam). Surfaces the unverified-device status and returns False
+        when the controller isn't an allowlisted ZD; True otherwise.
+        """
 
         if self._device_write_supported():
             return True
@@ -2505,10 +2522,16 @@ class AppShell:
         interleaved writes can trip the firmware's in-burst rejection quirk,
         and concurrent ``_read_response`` loops consume each other's frames.
 
-        Returns True when the connected controller is write-capable and no job
-        is in flight (always, in sync mode). Otherwise surfaces a localized
-        refusal and returns False — callers early-return and must NOT queue the
-        refused action.
+        Returns True when no job is in flight (always, in sync mode).
+        Otherwise surfaces the localized busy status via
+        :meth:`_refuse_hid_job` and returns False — callers early-return and
+        must NOT queue the refused action.
+
+        First, the device-identity gate: if the connected controller is not an
+        allowlisted ZD Ultimate Legend, refuse with the unverified-device status
+        and return False BEFORE any widget read or service call — so no HID write
+        is attempted on a non-ZD pad. Every synchronous device-touching UI entry
+        point already funnels through here, so this one check covers them all.
         """
 
         if not self._device_write_supported():
@@ -4231,6 +4254,9 @@ class AppShell:
         self.apply_named_wrapper_profile(name)
 
     def apply_named_wrapper_profile(self, name: str) -> None:
+        # Honesty gate: a profile apply is a HID write burst. Refuse on a
+        # non-allowlisted controller before opening the Device-confirm modal or
+        # touching the store, so nothing is read or written on a non-ZD pad.
         if not self._zd_write_allowed_or_refuse():
             self.refresh_shell()
             return
@@ -5191,6 +5217,10 @@ class AppShell:
         _presence_key: tuple[str, str, str] | None = None,
         _presence_generation: int | None = None,
     ) -> None:
+        # Defense-in-depth honesty gate at the actual write-burst chokepoint:
+        # both profile-apply sub-paths (direct + post-Device-confirm) reach here,
+        # so even a caller that skipped the entry gate can never enqueue a write
+        # burst against a non-allowlisted controller.
         if not self._zd_write_allowed_or_refuse():
             self.refresh_shell()
             return
@@ -7106,6 +7136,8 @@ class AppShell:
         # left. Cancel it before the screen id changes.
         self._cancel_screen_owned_modal_swap()
         self.current_screen = self._canonical_screen_id(screen)
+        # Navigation consumes cached transport status. Only explicit admitted
+        # probe actions may open hidden controller handles.
         self._refresh_nav_selection()
         self.rebuild_current_screen()
 
@@ -7142,6 +7174,12 @@ class AppShell:
         self.device_service.restore_safe_defaults()
         self.refresh_shell()
         self.rebuild_current_screen()
+
+    def identify_controller(self) -> None:
+        success, message = self.device_service.identify_controller()
+        if not success:
+            self.device_service.record_apply_result(False, message)
+        self.refresh_shell()
 
     def selected_button_mapping(self):
         if self.selected_button_input is None:
@@ -7241,6 +7279,18 @@ class AppShell:
     def select_onboard_slot(self, slot_id: int) -> None:
         self.profile_service.select_onboard_target(slot_id)
         self.rebuild_current_screen()
+
+    # ----- Captured-replay debug actions (Diagnostics screen only) -----
+    #
+    # These three methods replay the vendor-authored captured snippets
+    # through DraftToSlotWriteTransport. They are intentionally exposed
+    # only on the Diagnostics screen until cross-session synthesis lands
+    # via Priority 2e/2d. The user-facing per-screen `Write Binding` /
+    # `Write Polling Rate` / `Write Joystick Settings` actions defined
+    # by the Priority 5 wording spec are NOT wired here — wiring those
+    # would mislead users (clicking "Write Binding" on the Buttons
+    # screen would replay the captured M1=A bytes regardless of the
+    # user's selected binding). Diagnostics is the honest surface.
 
     def apply_polling_rate(
         self,

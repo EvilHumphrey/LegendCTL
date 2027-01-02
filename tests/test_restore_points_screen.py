@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -371,6 +372,19 @@ class _FakeContextManager:
         return False
 
 
+class _FakePopupContextManager:
+    def __init__(self, owner: "_PatchedScreen") -> None:
+        self._owner = owner
+
+    def __enter__(self):
+        self._owner._popup_depth += 1
+        return self
+
+    def __exit__(self, *_args):
+        self._owner._popup_depth -= 1
+        return False
+
+
 def _FakeChildWindow(*_args, **_kw):
     return _FakeContextManager()
 
@@ -392,7 +406,9 @@ class _PatchedScreen:
         self.tables: list[dict] = []
         self.table_columns: list[dict] = []
         self.windows: list[dict] = []
+        self.popups: list[dict] = []
         self.deleted_items: list[object] = []
+        self._popup_depth = 0
         self._cm = None
 
     def __enter__(self) -> "_PatchedScreen":
@@ -400,6 +416,7 @@ class _PatchedScreen:
             def _fn(*args, **kw):
                 self.calls.append((name, args, kw))
                 if name == "add_button":
+                    kw["_in_popup"] = self._popup_depth > 0
                     self.buttons.append(kw)
                 elif name == "add_checkbox":
                     self.checkboxes.append(kw)
@@ -426,6 +443,16 @@ class _PatchedScreen:
             self.calls.append(("window", args, kw))
             self.windows.append(kw)
             return _FakeContextManager()
+
+        def record_popup(*args, **kw):
+            self.calls.append(("popup", args, kw))
+            self.popups.append(
+                {
+                    "parent": args[0] if args else kw.get("parent"),
+                    **kw,
+                }
+            )
+            return _FakePopupContextManager(self)
 
         def record_delete_item(item, **kw):
             self.calls.append(("delete_item", (item,), kw))
@@ -454,6 +481,7 @@ class _PatchedScreen:
             table_row=record_table_row,
             group=_FakeGroup,
             window=record_window,
+            popup=record_popup,
             delete_item=record_delete_item,
             set_value=set_value,
             bind_item_theme=lambda *_a, **_kw: None,
@@ -538,8 +566,35 @@ class ListViewTests(unittest.TestCase):
         self.assertIn(rp.title, all_text)
         self.assertIn(rp.created_at, all_text)
         self.assertIn("ZD Ultimate Legend", all_text)
-        self.assertIn("Captured 8 of 13", all_text)
+        self.assertIn("8 / 13 fields", all_text)
         self.assertIn("Never restored", all_text)
+
+    def test_list_row_coverage_chip_preserves_counts_and_color_cues(self) -> None:
+        partial = _rp(id="rp_partial", title="Partial coverage")
+        full = replace(
+            _rp(id="rp_full", title="Full coverage"),
+            coverage=replace(
+                _coverage(),
+                captured_supported_count=13,
+                total_supported_count=13,
+            ),
+        )
+        service = _FakeService(valid=[partial, full])
+        shell = _shell_with(service)
+        with _PatchedScreen(shell) as ps:
+            ps.build()
+        coverage_calls = {}
+        for fn, args, kw in ps.calls:
+            if fn == "add_text" and args and " / " in str(args[0]):
+                coverage_calls[str(args[0])] = kw
+        self.assertEqual(
+            coverage_calls["8 / 13 fields"].get("color"),
+            shell.COLORS["warn"],
+        )
+        self.assertEqual(
+            coverage_calls["13 / 13 fields"].get("color"),
+            shell.COLORS["good"],
+        )
 
     def test_list_hides_routine_auto_captures_by_default_and_shows_count(self) -> None:
         routine_1 = _rp(
@@ -2452,7 +2507,7 @@ class ListTableStructureTests(unittest.TestCase):
             ps.build()
         labels = [kw.get("label") for kw in ps.table_columns]
         # English literals (the suite runs in the default en locale, like the
-        # "Captured 8 of 13" assertion above) — pins the column set + order.
+        # "8 / 13 fields" assertion above) — pins the column set + order.
         self.assertEqual(
             labels,
             ["Restore point", "Created", "Coverage", "Last restored", "Actions"],
@@ -2465,20 +2520,30 @@ class ListTableStructureTests(unittest.TestCase):
             "Actions column must be fixed-width to guarantee button reachability.",
         )
 
-    def test_list_row_renders_all_four_action_buttons(self) -> None:
-        # A refactor that drops View / Restore / Export / Delete must fail a test.
+    def test_list_row_demotes_delete_into_overflow_actions(self) -> None:
+        # View / Restore / Export stay primary; Delete is still present, but one
+        # level down inside the row overflow menu.
         rp = _rp()
         service = _FakeService(valid=[rp])
         shell = _shell_with(service)
         with _PatchedScreen(shell) as ps:
             ps.build()
-        labels = [kw.get("label", "").lower() for kw in ps.buttons]
-        for action in ("view", "restore", "export", "delete"):
-            self.assertTrue(
-                any(lbl.startswith(action) for lbl in labels),
-                f"List row is missing the {action!r} action button; "
-                f"button labels rendered: {labels}",
-            )
+        primary_labels = [
+            kw.get("label", "") for kw in ps.buttons if not kw.get("_in_popup")
+        ]
+        overflow_labels = [
+            kw.get("label", "") for kw in ps.buttons if kw.get("_in_popup")
+        ]
+        for label in ("View", "Restore", "Export JSON"):
+            self.assertIn(label, primary_labels)
+        self.assertIn("More", primary_labels)
+        self.assertNotIn("Delete", primary_labels)
+        self.assertIn("Delete", overflow_labels)
+        self.assertEqual(
+            len(ps.popups),
+            1,
+            f"Delete should live in one row overflow popup; got {ps.popups!r}",
+        )
 
 
 class ListRowDeleteFlowTests(unittest.TestCase):
@@ -2486,7 +2551,7 @@ class ListRowDeleteFlowTests(unittest.TestCase):
     way to remove an individual restore point from the UI even though
     ``RestorePointStore.delete`` existed).
 
-    The Delete button opens a localized confirm modal; Confirm calls
+    The overflow Delete button opens a localized confirm modal; Confirm calls
     ``service.delete(rp_id)`` and refreshes the list with a success / warn
     status, Cancel just closes the modal. The row + modal confirm callbacks
     use the same load-bearing ``lambda *args, ...=...`` idiom as the other
@@ -2500,13 +2565,18 @@ class ListRowDeleteFlowTests(unittest.TestCase):
         ps.build()
         return ps
 
-    def _click_delete_row_button(self, ps: _PatchedScreen) -> None:
+    def _click_delete_overflow_button(self, ps: _PatchedScreen) -> None:
         delete_cb = None
         for kw in ps.buttons:
-            if kw.get("label", "").lower().startswith("delete"):
+            if kw.get("_in_popup") and kw.get("label", "").lower().startswith(
+                "delete"
+            ):
                 delete_cb = kw["callback"]
                 break
-        self.assertIsNotNone(delete_cb, "Delete button not rendered for saved RP")
+        self.assertIsNotNone(
+            delete_cb,
+            "Overflow Delete button not rendered for saved RP",
+        )
         # DPG-style invocation with four positional args — the *args idiom
         # must let the closure-captured rp_id/title survive (cf. the
         # signature-regression tests above).
@@ -2523,7 +2593,7 @@ class ListRowDeleteFlowTests(unittest.TestCase):
         service = _FakeService(valid=[rp])
         ps = self._open_list(service)
         try:
-            self._click_delete_row_button(ps)
+            self._click_delete_overflow_button(ps)
             all_text = " ".join(ps.text_strings())
         finally:
             ps.__exit__(None, None, None)
@@ -2548,7 +2618,7 @@ class ListRowDeleteFlowTests(unittest.TestCase):
         service = _FakeService(valid=[rp])
         ps = self._open_list(service)
         try:
-            self._click_delete_row_button(ps)
+            self._click_delete_overflow_button(ps)
             deletes_before_confirm = len(ps.deleted_items)
             confirm_kw = self._modal_button(
                 ps, screen.TAG_DELETE_CONFIRM_CONFIRM_BUTTON
@@ -2572,7 +2642,7 @@ class ListRowDeleteFlowTests(unittest.TestCase):
         service = _FakeService(valid=[rp])
         ps = self._open_list(service)
         try:
-            self._click_delete_row_button(ps)
+            self._click_delete_overflow_button(ps)
             deletes_before_cancel = len(ps.deleted_items)
             cancel_kw = self._modal_button(
                 ps, screen.TAG_DELETE_CONFIRM_CANCEL_BUTTON
@@ -2596,7 +2666,7 @@ class ListRowDeleteFlowTests(unittest.TestCase):
         service = _FakeService(valid=[rp], delete_returns=False)
         ps = self._open_list(service)
         try:
-            self._click_delete_row_button(ps)
+            self._click_delete_overflow_button(ps)
             confirm_kw = self._modal_button(
                 ps, screen.TAG_DELETE_CONFIRM_CONFIRM_BUTTON
             )

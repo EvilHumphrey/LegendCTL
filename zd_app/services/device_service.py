@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from ctypes import wintypes as w
 from typing import Any, NamedTuple
 
-from zd_app.services.xinput import describe_battery_level, get_connected_controllers
+from src.xinput import describe_battery_level, get_connected_controllers, set_vibration
 from zd_app.system_dll import load_system_dll
 from zd_app.i18n import t
 from zd_app.models import DeviceClass, DeviceState, utc_now_iso
@@ -426,6 +426,9 @@ class DeviceService:
         was_connected = self.state.connection_state == "connected"
         previous_stable_identifier = self.state.stable_identifier
         if pnp_entries:
+            # pnp_entries come from _find_zd_entries, which already allowlist-
+            # filters to a verified ZD Ultimate Legend — so this branch is the
+            # only one that grants the write-capable device class.
             chosen = pnp_entries[0]
             product_name = "ZD Ultimate Legend"
             device_class: DeviceClass = "zd_ultimate_legend"
@@ -434,6 +437,8 @@ class DeviceService:
             connection_state = "connected"
             sync_status = self.state.sync_status if was_connected and self.state.last_read_time else "Connected"
         elif xinput_slots:
+            # A connected XInput pad that is NOT an allowlisted ZD: the read-only
+            # live tester works for it, but writes stay gated + labeled.
             product_name = "Xbox-compatible controller"
             device_class = "generic_xinput"
             stable_identifier = f"xinput-slot-{slot}"
@@ -547,6 +552,23 @@ class DeviceService:
             state.sync_status = "Disconnected"
         self.last_read_duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
         return state
+
+    def identify_controller(self) -> tuple[bool, str]:
+        slot = self.state.xinput_slot
+        if slot is None:
+            message = "No XInput slot available for identify."
+            self.log_event(message)
+            return False, message
+
+        def pulse() -> None:
+            set_vibration(slot, 45000, 30000)
+            time.sleep(0.35)
+            set_vibration(slot, 0, 0)
+
+        threading.Thread(target=pulse, daemon=True).start()
+        message = f"Identify pulse sent to XInput slot {slot}."
+        self.log_event(message)
+        return True, message
 
     def restore_safe_defaults(self) -> str:
         message = "Restored local safe defaults. Device write remains explicit."
@@ -836,6 +858,8 @@ class DeviceService:
                     "status": entry.get("status", "Unknown"),
                 }
             )
+        # USB is the primary ZD transport; sort allowlisted USB entries ahead of
+        # a Bluetooth duplicate so the chosen entry's transport reads as "USB".
         normalized.sort(
             key=lambda item: (
                 not item["instance_id"].lower().startswith("usb\\"),

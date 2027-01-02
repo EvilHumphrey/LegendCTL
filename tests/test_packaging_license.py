@@ -25,6 +25,7 @@ _NOTO_SANS_KR_LICENSE = _REPO_ROOT / "assets" / "licenses" / "noto-sans-kr.txt"
 _REQ_FILES = (
     _REPO_ROOT / "requirements.txt",
     _REPO_ROOT / "requirements-build.txt",
+    _REPO_ROOT / "requirements-dev.txt",
 )
 
 

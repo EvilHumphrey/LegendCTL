@@ -406,9 +406,9 @@ def _build_list_table(
     The native table gives aligned columns, a header row, and alternating row
     backgrounds, and collapses the whole list to one widget — honoring the
     roadmap's "keep widget counts lean" guardrail so the overhaul doesn't undo
-    the nav-responsiveness work. Per-row View / Restore / Export / Delete
-    actions stay on each row in a fixed-width Actions column (see
-    :func:`_build_list_row`).
+    the nav-responsiveness work. Per-row View / Restore / Export actions plus
+    a Delete overflow menu stay on each row in a fixed-width Actions column
+    (see :func:`_build_list_row`).
 
     ``height`` / ``fit`` forward to :func:`card`: the LIST view passes
     ``height=-FOOTER_RESERVE_PX`` so the card fills the space below the top
@@ -420,8 +420,8 @@ def _build_list_table(
     with card(height=height, fit=fit):
         # Text columns stretch to fill the card width (kills the empty
         # horizontal space the screenshot review flagged); the Actions column
-        # is fixed-width so the four action buttons can never be clipped — the
-        # local testing showed Restore becoming unreachable when its
+        # is fixed-width so the primary actions plus overflow can never clip.
+        # The local testing showed Restore becoming unreachable when its
         # container under-sized, so button reachability is pinned, not
         # stretched. 370 fits the en labels (the wide locale: ~291px of
         # auto-width buttons + 3×8 ItemSpacing + 2×10 cell padding ≈ 335)
@@ -446,7 +446,7 @@ def _build_list_table(
 def _build_list_row(shell, rp: RestorePoint) -> None:
     """One table row for a restore point. Stacks title + trigger/identity in
     the first cell, then created_at / coverage / last-restore-status cells, and
-    the View / Restore / Export / Delete action group in the final cell.
+    the View / Restore / Export actions plus Delete overflow in the final cell.
     """
 
     with dpg.table_row():
@@ -467,14 +467,9 @@ def _build_list_row(shell, rp: RestorePoint) -> None:
                 sub = f"{sub}  {identity_text}"
             dpg.add_text(sub, color=shell.COLORS["muted"])
         dpg.add_text(rp.created_at, color=shell.COLORS["muted"])
-        dpg.add_text(
-            t(
-                "restore_points.list.row.coverage",
-                captured=rp.coverage.captured_supported_count,
-                total=rp.coverage.total_supported_count,
-            ),
-            color=shell.COLORS["muted"],
-        )
+        # Coverage chip: color only cues hierarchy; the real captured/total
+        # counts stay visible so partial coverage cannot read as complete.
+        dpg.add_text(_coverage_label(rp), color=_coverage_color(shell, rp))
         # Last-restore status, color-cued as a light status chip (verified =
         # good, mismatch/failed = warn, otherwise muted).
         dpg.add_text(_last_restore_label(rp), color=_last_restore_color(shell, rp))
@@ -499,13 +494,23 @@ def _build_list_row(shell, rp: RestorePoint) -> None:
                 label=t("restore_points.list.row.export"),
                 callback=lambda *args, rp_id=rp_id: _on_export_rp(shell, rp_id),
             )
-            action_button(
-                t("restore_points.list.row.delete"),
-                destructive=True,
-                callback=lambda *args, rp_id=rp_id, rp_title=rp_title: (
-                    _on_open_delete_confirm(shell, rp_id, rp_title)
-                ),
+            more_button = dpg.add_button(
+                label=t("restore_points.list.row.more"),
+                width=64,
             )
+            with dpg.popup(
+                more_button,
+                mousebutton=dpg.mvMouseButton_Left,
+                min_size=(120, 44),
+            ):
+                action_button(
+                    t("restore_points.list.row.delete"),
+                    destructive=True,
+                    width=120,
+                    callback=lambda *args, rp_id=rp_id, rp_title=rp_title: (
+                        _on_open_delete_confirm(shell, rp_id, rp_title)
+                    ),
+                )
 
 
 def _build_skipped_card(shell, state: RestorePointsScreenState, skipped) -> None:
@@ -1930,6 +1935,23 @@ def _identity_summary(rp: RestorePoint) -> str:
     if rp.device_identity.vid and rp.device_identity.pid:
         parts.append(f"{rp.device_identity.vid}:{rp.device_identity.pid}")
     return "  ".join(parts) or "-"
+
+
+def _coverage_label(rp: RestorePoint) -> str:
+    return t(
+        "restore_points.list.row.coverage",
+        captured=rp.coverage.captured_supported_count,
+        total=rp.coverage.total_supported_count,
+    )
+
+
+def _coverage_color(shell, rp: RestorePoint):
+    """Color cue for the coverage chip while the exact counts stay visible."""
+
+    muted = shell.COLORS["muted"]
+    if rp.coverage.captured_supported_count == rp.coverage.total_supported_count:
+        return shell.COLORS.get("good", muted)
+    return shell.COLORS.get("warn", muted)
 
 
 def _last_restore_label(rp: RestorePoint) -> str:
