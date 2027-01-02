@@ -643,10 +643,10 @@ class ReportedResultTests(unittest.TestCase):
         self.assertEqual(self._report()[0], "not_tried")
         key, generation = self.shell._controller_presence_key(), self.shell._controller_presence_generation
         for outcome, said in (
-            (app_shell._RefreshReadResult(self.controller.held, None, 0, key, generation), "read_ok"),
+            (app_shell._RefreshReadResult(self.controller.held, 0, key, generation), "read_ok"),
             (app_shell._RefreshReadFailure(TimeoutError("no answer"), key, generation), "failed"),
-            (app_shell._RefreshReadResult(empty_snapshot(), None, 0, key, generation), "failed"),
-            (app_shell._RefreshReadResult(self.controller.held, None, 0, key, generation), "read_ok"),
+            (app_shell._RefreshReadResult(empty_snapshot(), 0, key, generation), "failed"),
+            (app_shell._RefreshReadResult(self.controller.held, 0, key, generation), "read_ok"),
         ):
             with self.subTest(said):
                 self.shell._refresh_read_on_done(outcome)

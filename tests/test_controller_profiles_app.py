@@ -454,11 +454,15 @@ class NoticingASwitchTests(_ProfilesInTheAppTestCase):
     def test_it_is_asked_again_after_no_answer_then_too(self) -> None:
         self.in_front.return_value = False
         self.look()
+        # It wasn't asked, so the page doesn't say that it didn't answer.
+        self.assertIn("while this window is in front", self.texts())
+        self.assertNotIn("didn't say which one", self.texts())
         self.in_front.return_value = True
         self.controller.silent_about_itself = 1
         self.assertTrue(self.look())
         self.finish()
         self.shell._drain_hid_job_completions()
+        self.assertIn("didn't say which one", self.texts())
         self.assertFalse(self.look())
         self.assertTrue(self.look(after=QUIET_LOOK_AFTER_A_MISS_S))
 

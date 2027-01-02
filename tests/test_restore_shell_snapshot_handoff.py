@@ -409,7 +409,7 @@ class RestoreShellSnapshotHandoffTests(unittest.TestCase):
         self.assertEqual(self.footer_later(shell), expected)
         self.assertEqual(shell.draft.get("step_size"), 146)
         # A read that left something out says so, and a whole one brings this back.
-        shell._refresh_read_on_done((self.new, None))
+        shell._refresh_read_on_done((self.new, 0))
         self.assertIn("Read failed for", self.footer_later(shell))
         full = _full_snapshot()
         (binding,), (light,) = full.button_bindings.values(), full.lighting_zones.values()
@@ -418,7 +418,7 @@ class RestoreShellSnapshotHandoffTests(unittest.TestCase):
             button_bindings=dict.fromkeys(ButtonSlot, binding),
             lighting_zones=dict.fromkeys(LightingZone, light),
             back_paddle_bindings=dict.fromkeys(MacroSlot, BackPaddleBinding(None)),
-        ), None))
+        ), 0))
         self.assertEqual(self.footer_later(shell), expected)
         self.assertNotIn("147", shell.note()[0])
         service.restore.assert_called_once()

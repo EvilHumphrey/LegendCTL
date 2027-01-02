@@ -1,8 +1,8 @@
-# LegendCTL v3.0.0
+# LegendCTL v3.0.1
 
 A new app around the same controller settings: it looks like the web version now,
 works with all four profiles on the controller, and sends nothing until you press
-Apply.
+Apply. A v3.0.0 build was prepared but never published.
 
 ## New
 
@@ -49,6 +49,7 @@ more than they could know:
 - Health Report, Readiness Check and Modules, replaced by Stick Check. Modules you
   named are still there, with their notes, and so are their old test results
 - The Wear Ledger page and the Developer tab
+- The "Controller verified" card that came up after every start
 
 Your saved profiles and restore points still work, and the files of the old pages stay on
 your PC.
