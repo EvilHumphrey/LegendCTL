@@ -204,7 +204,7 @@ class I18nTests(unittest.TestCase):
         expected = {
             "en": {
                 "apply.changes.success": (
-                    "OK: Changes sent ({n} writes)."
+                    "OK: Changes sent ({n})."
                 ),
                 "apply.changes.partial": (
                     "Partial: Not every change went through ({m} of {n} writes; {k} failed). "

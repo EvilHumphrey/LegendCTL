@@ -36,7 +36,7 @@ from typing import Optional
 
 import dearpygui.dearpygui as dpg
 
-from zd_app.i18n import t
+from zd_app.i18n import listed, t
 from zd_app.services._log_entry import LogEntry, in_profile
 from zd_app.services.button_binding_formatting import kept_notes
 from zd_app.services.restore_points import (
@@ -207,6 +207,8 @@ class RestorePointsScreenState:
     # To tell whether that read is outdated.
     prepared_as_of: object = None
     prepare_failed: bool = False
+    # What each row's "More" menu is made of. It outlives the list.
+    menus: list[int | str] = field(default_factory=list)
     # The connection to the controller ended or changed after the result shown.
     result_is_from_before: bool = False
 
@@ -268,6 +270,10 @@ def build(shell, parent: str) -> None:
 
 
 def _build_list(shell, service, state: RestorePointsScreenState) -> None:
+    for menu in state.menus:
+        if menu and dpg.does_item_exist(menu):
+            dpg.delete_item(menu)
+    state.menus.clear()
     screen_title(t("restore_points.title"))
     helper_text(t("restore_points.subtitle"), wrap=900)
     dpg.add_text(
@@ -486,7 +492,9 @@ def _build_list_row(shell, rp: RestorePoint) -> None:
                 more_button,
                 mousebutton=dpg.mvMouseButton_Left,
                 min_size=(120, 44),
-            ):
+            ) as menu:
+                # With what opens it, which popup() makes for the button.
+                _ensure_state(shell).menus += [menu, dpg.get_item_info(more_button)["handlers"]]
                 action_button(
                     t("restore_points.list.row.delete"),
                     destructive=True,
@@ -1080,7 +1088,7 @@ def _build_result(shell, service, state: RestorePointsScreenState) -> None:
             dpg.add_text(
                 t(
                     "restore_points.result.before_restore_missing",
-                    names=", ".join(map(verification_field_label, result.missing_before)),
+                    names=listed(map(verification_field_label, result.missing_before)),
                 ),
                 color=shell.COLORS["warn"],
                 wrap=900,

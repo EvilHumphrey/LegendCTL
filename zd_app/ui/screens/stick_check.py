@@ -18,7 +18,7 @@ from typing import Callable, Optional
 
 import dearpygui.dearpygui as dpg
 
-from zd_app.i18n import t
+from zd_app.i18n import listed, t
 from zd_app.services.settings_service import POLLING_RATE_HZ
 from zd_app.services.stick_check.check import SIDES, STEPS, Phase, SettingsAsk, StickCheck
 from zd_app.services.write_verification import read_setting
@@ -534,7 +534,7 @@ def _notes(record: StickRecord, other: Optional[StickRecord]) -> list[str]:
             for name, (mine, theirs) in both.items() if None not in (mine, theirs) and mine != theirs
         ]
         if different:
-            notes.append(t("stick_check.note.settings_differ", settings=", ".join(different)))
+            notes.append(t("stick_check.note.settings_differ", settings=listed(different)))
         if any(None in pair for pair in both.values()):
             notes.append(t("stick_check.note.settings_unknown"))
     return notes

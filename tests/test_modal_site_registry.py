@@ -76,6 +76,7 @@ from tests.modal_site_walker import (
 APP_SHELL = "zd_app/ui/app_shell.py"
 ABOUT = "zd_app/ui/screens/about.py"
 PROFILES_PAGE = "zd_app/ui/pages/profiles.py"
+CHANGES_WINDOW = "zd_app/ui/pages/changes.py"
 BUNDLE_PREVIEW = "zd_app/ui/diagnostic_bundle_preview.py"
 RESTORE_POINTS = "zd_app/ui/screens/restore_points.py"
 SAFE_IMPORT = "zd_app/ui/screens/safe_import.py"
@@ -210,6 +211,16 @@ MODAL_SITE_REGISTRY: tuple[RegistryEntry, ...] = (
             "there, so there is no pass for the law to bite in."
         ),
         seam_via=(f"{APP_SHELL}::AppShell._reoffer_first_run_gate",),
+    ),
+    RegistryEntry(
+        relpath=CHANGES_WINDOW,
+        owner="open_changes",
+        tag="changes_modal",
+        modality=Modality.MODAL,
+        tag_source=TagSource.MODULE_CONST,
+        bucket=CALLER_SEAM,
+        reason="Its only caller opens it through the seam, and its on_close deletes it.",
+        seam_via=(f"{APP_SHELL}::AppShell.show_changes",),
     ),
     RegistryEntry(
         relpath=APP_SHELL,
@@ -544,6 +555,7 @@ MODAL_SWAP_NOTIFY_FLAGS: dict[str, str] = {
     "zd_app/ui/app_shell.py::AppShell.clear_diagnostic_logs::clear_diagnostic_logs_confirm": "True",
     "zd_app/ui/app_shell.py::AppShell.export_rich_diagnostic_bundle::<swap_key>": "True",
     "zd_app/ui/app_shell.py::AppShell.safe_import_apply::safe_import_open_result": "-",
+    "zd_app/ui/app_shell.py::AppShell.show_changes::changes": "True",
     "zd_app/ui/app_shell.py::AppShell.safe_import_cancel_apply_confirm::safe_import_cancel_confirm": "True",
     "zd_app/ui/app_shell.py::AppShell.safe_import_request_apply_to_controller::safe_import_open_confirm": "True",
     "zd_app/ui/app_shell.py::AppShell.safe_import_scan_path::safe_import_open_preview": "True",
