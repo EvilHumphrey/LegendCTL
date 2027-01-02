@@ -3,8 +3,7 @@
 State-pure layout dispatcher per the "Restore UX" design. The screen reads
 ``shell.restore_points_screen_state.view`` and renders only the layout for
 that state; on each transition the shell calls
-:func:`build` again to render the new layout (mirroring the health-report screen's pattern in
-:mod:`zd_app.ui.screens.health_report`).
+:func:`build` again to render the new layout.
 
 State machine (the "Restore UX" design):
 
@@ -38,19 +37,19 @@ from typing import Optional
 import dearpygui.dearpygui as dpg
 
 from zd_app.i18n import t
-from zd_app.services._log_entry import LogEntry
-from zd_app.services.button_binding_formatting import format_slot_names
-from zd_app.services.restore_field_formatting import format_field_value
+from zd_app.services._log_entry import LogEntry, in_profile
+from zd_app.services.button_binding_formatting import kept_notes
 from zd_app.services.restore_points import (
     CLAIM_BOUNDARY_PARAGRAPH,
     CLAIM_BOUNDARY_SHORT_UI,
 )
 from zd_app.services.restore_point_service import (
     ControllerPresenceChangedError,
+    RestorePreviewOutdatedError,
     RestorePointService,
     restorable_field_names,
-    restored_field_names,
 )
+from zd_app.services.settings_service import profile_number
 from zd_app.storage.restore_point_models import (
     CaptureSource,
     CoverageCategory,
@@ -64,16 +63,21 @@ from zd_app.storage.restore_point_models import (
     restore_point_to_dict,
 )
 from zd_app.ui.components import (
-    FOOTER_RESERVE_PX,
     Column,
     action_button,
     card,
     table,
     table_empty_state,
 )
+from zd_app.ui.page_reads import as_of, last_sent, read_for_page, writes_begun
 from zd_app.ui.themes import COLORS, SPACE_LG, SPACE_MD
+from zd_app.ui.trust_labels import local_time
 from zd_app.ui.typography import helper_text, screen_title, section_title
-from zd_app.ui.verification_details import format_verification_outcome
+from zd_app.ui.verification_details import (
+    add_write_problem_counts,
+    format_verification_outcome,
+    verification_field_label,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -100,7 +104,7 @@ TAG_LIST_MANUAL_SAVE_BUTTON = "restore_points_list_manual_save_button"
 TAG_LIST_TABLE = "restore_points_list_table"
 TAG_LIST_ROUTINE_SUMMARY = "restore_points_list_routine_summary"
 TAG_LIST_ROUTINE_TOGGLE = "restore_points_list_routine_toggle"
-TAG_LIST_FOOTER_CAVEAT = "restore_points_list_footer_caveat"
+TAG_LIST_CAVEAT = "restore_points_list_caveat"
 TAG_LIST_SKIPPED_FOOTER = "restore_points_list_skipped_footer"
 TAG_LIST_SKIPPED_TOGGLE = "restore_points_list_skipped_toggle"
 TAG_DETAIL_BACK_BUTTON = "restore_points_detail_back_button"
@@ -108,11 +112,12 @@ TAG_DETAIL_EXPORT_BUTTON = "restore_points_detail_export_button"
 TAG_DETAIL_RESTORE_BUTTON = "restore_points_detail_restore_button"
 TAG_CONFIRM_RESTORE_BUTTON = "restore_points_confirm_restore_button"
 TAG_CONFIRM_IDENTITY_ACK = "restore_points_confirm_identity_ack"
-TAG_CONFIRM_PADDLE_ACK = "restore_points_confirm_paddle_ack"
 TAG_CONFIRM_CONTROLS_THEME = "restore_points_confirm_controls_theme"
 TAG_CONFIRM_VIEW_BUTTON = "restore_points_confirm_view_button"
 TAG_CONFIRM_CANCEL_BUTTON = "restore_points_confirm_cancel_button"
 TAG_RESULT_CLOSE_BUTTON = "restore_points_result_close_button"
+TAG_RESULT_FROM_BEFORE = "restore_points_result_from_before"
+TAG_RESULT_PROFILE = "restore_points_result_profile"
 TAG_RESULT_SAVE_DIAG_BUTTON = "restore_points_result_save_diag_button"
 TAG_DELETE_CONFIRM_MODAL = "restore_points_delete_confirm_modal"
 TAG_DELETE_CONFIRM_CONFIRM_BUTTON = "restore_points_delete_confirm_confirm"
@@ -125,6 +130,8 @@ _ROUTINE_TRIGGER_TYPES = {"first_readable_connect"}
 _TRIGGER_LABEL_KEYS = {
     "first_readable_connect": "restore_points.trigger.first_readable_connect",
     "before_safe_import_apply": "restore_points.trigger.before_safe_import_apply",
+    "before_profile_apply": "restore_points.trigger.before_profile_apply",
+    # Only in restore points from before every profile apply made one.
     "before_profile_apply_with_device_settings": (
         "restore_points.trigger.before_profile_apply_with_device_settings"
     ),
@@ -186,7 +193,6 @@ class RestorePointsScreenState:
     status_text: str = ""
     status_kind: str = "info"
     prepared_restore: Optional[PreparedRestore] = None
-    write_only_paddles_acknowledged: bool = False
     identity_unknown_acknowledged: bool = False
     _identity_ack_prepared: Optional[PreparedRestore] = field(default=None, repr=False)
     _identity_ack_presence: object = field(default=None, repr=False)
@@ -194,6 +200,15 @@ class RestorePointsScreenState:
     # A preview must never recapture a fresh B token when Restore is clicked.
     presence_key: Optional[tuple[str, str, str]] = None
     presence_generation: Optional[int] = None
+    # The preview is being read, or couldn't be. It isn't tried again by itself.
+    preparing: bool = False
+    # Something else is using the controller, so that read has to wait.
+    waiting_to_prepare: bool = False
+    # To tell whether that read is outdated.
+    prepared_as_of: object = None
+    prepare_failed: bool = False
+    # The connection to the controller ended or changed after the result shown.
+    result_is_from_before: bool = False
 
 
 def _ensure_state(shell) -> RestorePointsScreenState:
@@ -255,6 +270,12 @@ def build(shell, parent: str) -> None:
 def _build_list(shell, service, state: RestorePointsScreenState) -> None:
     screen_title(t("restore_points.title"))
     helper_text(t("restore_points.subtitle"), wrap=900)
+    dpg.add_text(
+        t("restore_points.list.footer_caveat"),
+        tag=TAG_LIST_CAVEAT,
+        color=shell.COLORS["muted"],
+        wrap=900,
+    )
     dpg.add_spacer(height=SPACE_MD)
     # Manual capture lives here (next to Refresh), not on Diagnostics: Restore
     # Points are a trust/recovery feature, and the empty-state copy already
@@ -274,11 +295,6 @@ def _build_list(shell, service, state: RestorePointsScreenState) -> None:
             width=180,
             callback=lambda: _on_manual_save(shell),
         )
-    dpg.add_text(
-        t("restore_points.manual.helper"),
-        color=shell.COLORS["muted"],
-        wrap=900,
-    )
     dpg.add_spacer(height=SPACE_MD)
 
     if state.status_text:
@@ -305,7 +321,6 @@ def _build_list(shell, service, state: RestorePointsScreenState) -> None:
 
     if not valid and not skipped:
         table_empty_state(t("restore_points.list.empty_state"))
-        _build_footer_caveat(shell)
         return
 
     non_routine, routine = _partition_routine_captures(valid)
@@ -315,23 +330,11 @@ def _build_list(shell, service, state: RestorePointsScreenState) -> None:
     if routine:
         _build_routine_toggle(shell, state, hidden_routine_count)
 
-    # Scroll discipline: the saved-points table is the ONE scroll surface. In the
-    # common case (valid points, no skipped files) the table card fills the height
-    # remaining BELOW the top controls MINUS a reserve for the pinned footer
-    # caveat (card height=-FOOTER_RESERVE_PX), so it scrolls INTERNALLY on
-    # overflow while the page (the autosize_y screen root) does NOT scroll and the
-    # caveat stays visible — no second far-right scrollbar. (Before this, the
-    # card used the legacy autosize_y fill and the caveat sat BELOW it, pushing
-    # the page past the window: a page scrollbar PLUS the card's own.)
-    #
-    # When skipped files are present (a rare, degraded state: corrupt/unreadable
-    # RP files) the bottom carries a variable-height disclosure card too, so a
-    # fixed footer reserve can't keep everything on one page. There the table
-    # card is content-fit instead and the whole page scrolls as a single bar —
-    # still one scrollbar, just the page's, with the disclosure + caveat below.
+    # One scrollbar: the table card fills what is left of the page and scrolls
+    # inside. With unreadable files there is a card of any height below it, so
+    # then the table is as tall as its rows and the whole page scrolls.
     if visible and not skipped:
-        _build_list_table(shell, visible, height=-FOOTER_RESERVE_PX)
-        _build_footer_caveat(shell)
+        _build_list_table(shell, visible)
         return
 
     if visible:
@@ -340,8 +343,6 @@ def _build_list(shell, service, state: RestorePointsScreenState) -> None:
     if skipped:
         dpg.add_spacer(height=SPACE_MD)
         _build_skipped_card(shell, state, skipped)
-
-    _build_footer_caveat(shell)
 
 
 def _partition_routine_captures(
@@ -384,20 +385,8 @@ def _build_routine_toggle(
     dpg.add_spacer(height=SPACE_MD)
 
 
-def _build_footer_caveat(shell) -> None:
-    """The muted claim-boundary caveat pinned at the bottom of the LIST view."""
-
-    dpg.add_spacer(height=SPACE_LG)
-    dpg.add_text(
-        t("restore_points.list.footer_caveat"),
-        tag=TAG_LIST_FOOTER_CAVEAT,
-        color=shell.COLORS["muted"],
-        wrap=900,
-    )
-
-
 def _build_list_table(
-    shell, valid: list[RestorePoint], *, height: int = 0, fit: bool = False
+    shell, valid: list[RestorePoint], *, fit: bool = False
 ) -> None:
     """Render the saved restore points as one native ``dpg.table``.
 
@@ -406,32 +395,29 @@ def _build_list_table(
     The native table gives aligned columns, a header row, and alternating row
     backgrounds, and collapses the whole list to one widget — honoring the
     roadmap's "keep widget counts lean" guardrail so the overhaul doesn't undo
-    the nav-responsiveness work. Per-row View / Restore / Export / Delete
-    actions stay on each row in a fixed-width Actions column (see
-    :func:`_build_list_row`).
+    the nav-responsiveness work. Per-row View / Restore / Export actions plus
+    a Delete overflow menu stay on each row in a fixed-width Actions column
+    (see :func:`_build_list_row`).
 
-    ``height`` / ``fit`` forward to :func:`card`: the LIST view passes
-    ``height=-FOOTER_RESERVE_PX`` so the card fills the space below the top
-    controls minus the pinned-footer reserve and scrolls internally (one
-    scrollbar, page does not scroll), or ``fit=True`` in the skipped-files path
-    so the card grows to content and the page scrolls as one bar instead.
+    Without ``fit`` the card fills the rest of the page and scrolls inside; with
+    it the card is as tall as its rows, for when something comes below it.
     """
 
-    with card(height=height, fit=fit):
+    with card(fit=fit):
         # Text columns stretch to fill the card width (kills the empty
         # horizontal space the screenshot review flagged); the Actions column
-        # is fixed-width so the four action buttons can never be clipped — the
-        # local testing showed Restore becoming unreachable when its
+        # is fixed-width so the primary actions plus overflow can never clip.
+        # The local testing showed Restore becoming unreachable when its
         # container under-sized, so button reachability is pinned, not
         # stretched. 370 fits the en labels (the wide locale: ~291px of
         # auto-width buttons + 3×8 ItemSpacing + 2×10 cell padding ≈ 335)
         # with headroom; zh-CN labels are narrower.
         with table(
             [
-                Column(t("restore_points.list.col.name"), weight=0.34),
-                Column(t("restore_points.list.col.created"), weight=0.22),
+                Column(t("restore_points.list.col.name"), weight=0.5),
+                Column(t("restore_points.list.col.created"), width=136),
                 Column(t("restore_points.list.col.coverage"), weight=0.22),
-                Column(t("restore_points.list.col.last_restored"), weight=0.22),
+                Column(t("restore_points.list.col.last_restored"), weight=0.28),
                 Column(
                     t("restore_points.list.col.actions"), width=370, no_resize=True
                 ),
@@ -443,10 +429,16 @@ def _build_list_table(
                 _build_list_row(shell, rp)
 
 
+def _profile_label(rp: RestorePoint) -> str:
+    """Which of the controller's profiles it's from."""
+
+    return t("status.config.slot", slot=rp.controller_profile)
+
+
 def _build_list_row(shell, rp: RestorePoint) -> None:
     """One table row for a restore point. Stacks title + trigger/identity in
     the first cell, then created_at / coverage / last-restore-status cells, and
-    the View / Restore / Export / Delete action group in the final cell.
+    the View / Restore / Export actions plus Delete overflow in the final cell.
     """
 
     with dpg.table_row():
@@ -454,30 +446,17 @@ def _build_list_row(shell, rp: RestorePoint) -> None:
         # Title is text.primary (not accent) — Phase 0/2 reserves accent for
         # actionable/active elements, so size + weight carry the hierarchy.
         with dpg.group():
-            dpg.add_text(rp.title)
-            identity = rp.device_identity.product_string or ""
-            firmware = rp.device_identity.firmware_version or ""
-            identity_text = (
-                f"{identity}  fw {firmware}"
-                if identity and firmware
-                else identity or firmware
-            )
-            sub = f"[{_trigger_label(rp.trigger.type)}]"
-            if identity_text:
-                sub = f"{sub}  {identity_text}"
-            dpg.add_text(sub, color=shell.COLORS["muted"])
-        dpg.add_text(rp.created_at, color=shell.COLORS["muted"])
-        dpg.add_text(
-            t(
-                "restore_points.list.row.coverage",
-                captured=rp.coverage.captured_supported_count,
-                total=rp.coverage.total_supported_count,
-            ),
-            color=shell.COLORS["muted"],
-        )
+            dpg.add_text(rp.title, wrap=0)
+            helper_text(f"{_profile_label(rp)}  {_trigger_label(rp.trigger.type)}")
+        dpg.add_text(local_time(rp.created_at), color=shell.COLORS["muted"])
+        # Coverage chip: color only cues hierarchy; the real captured/total
+        # counts stay visible so partial coverage cannot read as complete.
+        dpg.add_text(_coverage_label(rp), color=_coverage_color(shell, rp), wrap=0)
         # Last-restore status, color-cued as a light status chip (verified =
         # good, mismatch/failed = warn, otherwise muted).
-        dpg.add_text(_last_restore_label(rp), color=_last_restore_color(shell, rp))
+        dpg.add_text(
+            _last_restore_label(rp), color=_last_restore_color(shell, rp), wrap=0
+        )
         # Actions cell. The ``lambda *args, rp_id=rp_id`` idiom is load-bearing:
         # DPG passes one positional per POSITIONAL_OR_KEYWORD param, so *args
         # (VAR_POSITIONAL) makes it pass zero positionals and the closure-
@@ -499,13 +478,23 @@ def _build_list_row(shell, rp: RestorePoint) -> None:
                 label=t("restore_points.list.row.export"),
                 callback=lambda *args, rp_id=rp_id: _on_export_rp(shell, rp_id),
             )
-            action_button(
-                t("restore_points.list.row.delete"),
-                destructive=True,
-                callback=lambda *args, rp_id=rp_id, rp_title=rp_title: (
-                    _on_open_delete_confirm(shell, rp_id, rp_title)
-                ),
+            more_button = dpg.add_button(
+                label=t("restore_points.list.row.more"),
+                width=64,
             )
+            with dpg.popup(
+                more_button,
+                mousebutton=dpg.mvMouseButton_Left,
+                min_size=(120, 44),
+            ):
+                action_button(
+                    t("restore_points.list.row.delete"),
+                    destructive=True,
+                    width=120,
+                    callback=lambda *args, rp_id=rp_id, rp_title=rp_title: (
+                        _on_open_delete_confirm(shell, rp_id, rp_title)
+                    ),
+                )
 
 
 def _build_skipped_card(shell, state: RestorePointsScreenState, skipped) -> None:
@@ -568,7 +557,9 @@ def _build_detail(shell, service, state: RestorePointsScreenState) -> None:
     )
     dpg.add_spacer(height=SPACE_MD)
     dpg.add_text(rp.title, color=shell.COLORS["text"])
-    dpg.add_text(rp.created_at, color=shell.COLORS["muted"])
+    dpg.add_text(
+        f"{_profile_label(rp)}  {local_time(rp.created_at)}", color=shell.COLORS["muted"]
+    )
     dpg.add_spacer(height=SPACE_MD)
 
     # Explain an expired confirmation before the detail cards push recovery
@@ -671,7 +662,9 @@ def _build_detail_field_groups(shell, rp: RestorePoint) -> None:
 
 def _build_will_restore_lists(shell, rp: RestorePoint) -> None:
     will = restorable_field_names(rp)
-    wont = [name for name in rp.coverage.fields if name not in will]
+    wont = [
+        name for name in rp.coverage.fields if name not in will and f"{name}_8point" not in will
+    ]
 
     # Heading + N items (or "-" placeholder) per side, in autosizing card()
     # panels laid out as two columns. The fixed width=440 is real layout (two
@@ -748,7 +741,8 @@ def invalidate_if_session_changed(shell) -> bool:
     """Withdraw a confirmation when its cached endpoint session has expired.
 
     This display-only check never admits a session or performs device I/O.
-    Reopening Restore is required to read a new preview and acknowledge it.
+    Reopening Restore is required to read a new preview and acknowledge it. A
+    preview that's only outdated, because something was sent or changed since, is read again.
     """
 
     state = getattr(shell, "restore_points_screen_state", None)
@@ -756,12 +750,65 @@ def invalidate_if_session_changed(shell) -> bool:
         return False
     service = getattr(shell, "restore_point_service", None)
     if _prepared_session_matches_cached(service, state.prepared_restore):
-        return False
+        if state.prepared_as_of == as_of(shell) or getattr(shell, "hid_busy", False):
+            return False
+        _invalidate_prepared_restore(state)
+        return True
     _invalidate_prepared_restore(state)
     state.view = VIEW_DETAIL
     state.status_text = session_ended_text(shell, state)
     state.status_kind = "warn"
     return True
+
+
+def can_prepare_now(shell) -> bool:
+    """Whether the preview waited for the controller, and it's free now."""
+
+    state = getattr(shell, "restore_points_screen_state", None)
+    return (
+        state is not None
+        and state.view == VIEW_CONFIRM
+        and state.waiting_to_prepare
+        and not getattr(shell, "hid_busy", False)
+    )
+
+
+def _prepare_restore(shell, service, state: RestorePointsScreenState) -> None:
+    """Read the controller and work out what the restore would change.
+
+    With a worker thread the page says it's reading, and is built again after.
+    """
+
+    rp_id = state.selected_rp_id
+    token = (state.presence_key, state.presence_generation)
+    state.preparing = True
+    sent = last_sent(shell)
+
+    def done(outcome) -> None:
+        state.preparing = False
+        if (
+            state.view != VIEW_CONFIRM
+            or state.selected_rp_id != rp_id
+            or token != (state.presence_key, state.presence_generation)
+        ):
+            return  # Left meanwhile. A page that needs another one asks for it.
+        _invalidate_prepared_restore(state)
+        if isinstance(outcome, ControllerPresenceChangedError):
+            state.view = VIEW_DETAIL
+            state.status_text = session_ended_text(shell, state)
+            state.status_kind = "warn"
+        elif isinstance(outcome, BaseException):
+            logger.error("Preparing restore confirmation failed", exc_info=outcome)
+            state.prepare_failed = True
+            state.status_text = t("restore_points.confirm.prepare_failed")
+            state.status_kind = "warn"
+        else:
+            state.prepared_restore = outcome
+            state.prepared_as_of = as_of(shell, sent)
+
+    if read_for_page(shell, lambda: service.prepare_restore(rp_id), done) is None:
+        state.preparing = False
+        state.waiting_to_prepare = True
 
 
 def _build_confirm(shell, service, state: RestorePointsScreenState) -> None:
@@ -784,28 +831,31 @@ def _build_confirm(shell, service, state: RestorePointsScreenState) -> None:
         return
     prepared = state.prepared_restore
     _identity_acknowledgement_is_current(state)
-    if (
+    unprepared = (
         prepared is None
         and state.selected_rp_id is not None
-        and not getattr(shell, "hid_busy", False)
-        and preview_token_current
-    ):
-        try:
-            prepared = service.prepare_restore(state.selected_rp_id)
-        except ControllerPresenceChangedError:
-            _invalidate_prepared_restore(state)
-            state.view = VIEW_DETAIL
-            state.status_text = session_ended_text(shell, state)
-            state.status_kind = "warn"
+        and not state.prepare_failed
+        and not state.preparing
+    )
+    state.waiting_to_prepare = unprepared and getattr(shell, "hid_busy", False)
+    if unprepared and not state.waiting_to_prepare:
+        _prepare_restore(shell, service, state)
+        prepared = state.prepared_restore
+        if state.view != VIEW_CONFIRM:
             _build_detail(shell, service, state)
             return
-        except Exception:  # noqa: BLE001
-            logger.exception("Preparing restore confirmation failed")
-            state.status_text = t("restore_points.confirm.prepare_failed")
-            state.status_kind = "warn"
-        else:
-            _invalidate_prepared_restore(state)
-            state.prepared_restore = prepared
+    if state.preparing:
+        screen_title(t("restore_points.confirm.title"))
+        dpg.add_spacer(height=SPACE_MD)
+        dpg.add_text(t("controller.loading"), tag=TAG_STATUS_TEXT, color=shell.COLORS["muted"])
+        dpg.add_spacer(height=SPACE_LG)
+        dpg.add_button(
+            label=t("restore_points.confirm.cancel"),
+            tag=TAG_CONFIRM_CANCEL_BUTTON,
+            width=120,
+            callback=lambda: _on_back_to_detail(shell),
+        )
+        return
 
     rp: Optional[RestorePoint] = None
     if prepared is not None:
@@ -828,9 +878,11 @@ def _build_confirm(shell, service, state: RestorePointsScreenState) -> None:
     screen_title(t("restore_points.confirm.title"))
     dpg.add_spacer(height=SPACE_MD)
     dpg.add_text(rp.title)
-    dpg.add_text(rp.created_at, color=shell.COLORS["muted"])
+    dpg.add_text(
+        f"{_profile_label(rp)}  {local_time(rp.created_at)}", color=shell.COLORS["muted"]
+    )
     dpg.add_spacer(height=SPACE_MD)
-    dpg.add_text(t("restore_points.confirm.body"), wrap=900)
+    dpg.add_text(t("restore_points.confirm.body", number=rp.controller_profile), wrap=900)
     dpg.add_spacer(height=SPACE_MD)
     dpg.add_text(CLAIM_BOUNDARY_SHORT_UI, color=shell.COLORS["muted"], wrap=900)
 
@@ -845,10 +897,7 @@ def _build_confirm(shell, service, state: RestorePointsScreenState) -> None:
     preview = prepared.preview if prepared is not None else None
     if preview is not None:
         dpg.add_spacer(height=SPACE_MD)
-        _build_confirm_preview(
-            shell, preview,
-            has_write_only_writes=bool(prepared.write_only_paddle_slots),
-        )
+        _build_confirm_preview(shell, preview)
     dpg.add_spacer(height=SPACE_MD)
     dpg.add_text(t("restore_points.confirm.identity_unknown_warning"), wrap=900)
     dpg.add_checkbox(
@@ -861,9 +910,6 @@ def _build_confirm(shell, service, state: RestorePointsScreenState) -> None:
         ),
     )
     _bind_confirm_control_theme(TAG_CONFIRM_IDENTITY_ACK)
-    if prepared is not None and prepared.write_only_paddle_slots:
-        dpg.add_spacer(height=SPACE_MD)
-        _build_write_only_paddle_acknowledgement(shell, state, prepared, rp)
     if state.status_text:
         dpg.add_spacer(height=SPACE_MD)
         dpg.add_text(state.status_text, tag=TAG_STATUS_TEXT,
@@ -876,14 +922,7 @@ def _build_confirm(shell, service, state: RestorePointsScreenState) -> None:
             tag=TAG_CONFIRM_RESTORE_BUTTON,
             width=220,
             callback=lambda: _on_confirm_restore(shell),
-            enabled=(
-                prepared is not None
-                and _identity_acknowledgement_is_current(state)
-                and (
-                    not prepared.write_only_paddle_slots
-                    or state.write_only_paddles_acknowledged is True
-                )
-            ),
+            enabled=is_confirmed(shell),
         )
         _bind_confirm_control_theme(TAG_CONFIRM_RESTORE_BUTTON)
         dpg.add_button(
@@ -903,20 +942,11 @@ def _build_confirm(shell, service, state: RestorePointsScreenState) -> None:
 def _render_kept_bindings(shell, names: tuple[str, ...]) -> None:
     """Name the buttons a restore leaves alone, before and after it runs."""
 
-    if names:
-        dpg.add_text(
-            t("apply.result.bindings_kept", slots=format_slot_names(names)),
-            color=shell.COLORS["warn"],
-            wrap=900,
-        )
+    for key, slots in kept_notes(names):
+        dpg.add_text(t(key, slots=slots), color=shell.COLORS["warn"], wrap=900)
 
 
-def _build_confirm_preview(
-    shell,
-    preview: RestorePreview,
-    *,
-    has_write_only_writes: bool = False,
-) -> None:
+def _build_confirm_preview(shell, preview: RestorePreview) -> None:
     """Render the "What this restore will change" section under the
     claim-boundary text in CONFIRM. Shows only the changing-fields list
     (preview, not status report). Appends an unreadable-count note when
@@ -928,11 +958,7 @@ def _build_confirm_preview(
         t("restore_points.confirm.preview_heading"),
     )
     _render_kept_bindings(shell, preview.kept_bindings)
-    if (
-        preview.fields_changing == 0
-        and preview.fields_unreadable == 0
-        and not has_write_only_writes
-    ):
+    if preview.fields_changing == 0 and preview.fields_unreadable == 0:
         dpg.add_text(
             t("restore_points.confirm.preview_no_op"),
             color=shell.COLORS["muted"],
@@ -956,48 +982,6 @@ def _build_confirm_preview(
             color=shell.COLORS["muted"],
             wrap=900,
         )
-
-
-def _build_write_only_paddle_acknowledgement(
-    shell,
-    state: RestorePointsScreenState,
-    prepared: PreparedRestore,
-    rp: RestorePoint,
-) -> None:
-    """Disclose every write-only paddle target and require acknowledgement."""
-
-    section_title(t("restore_points.confirm.paddle_heading"))
-    bindings_by_name = {
-        slot.name: binding
-        for slot, binding in (rp.snapshot.back_paddle_bindings or {}).items()
-    }
-    for slot_name in prepared.write_only_paddle_slots:
-        binding = bindings_by_name.get(slot_name)
-        if binding is None:
-            # restore() independently validates this invariant before any
-            # capture or write. Keep the visible action disabled as well.
-            state.status_text = t("restore_points.confirm.prepare_failed")
-            state.status_kind = "warn"
-            continue
-        dpg.add_text(
-            f"  {slot_name}: {format_field_value('back_paddle_bindings', binding)}",
-            color=shell.COLORS["muted"],
-            wrap=900,
-        )
-    dpg.add_text(
-        t("restore_points.confirm.paddle_warning"),
-        color=shell.COLORS["warn"],
-        wrap=900,
-    )
-    dpg.add_checkbox(
-        label=t("restore_points.confirm.paddle_ack"),
-        tag=TAG_CONFIRM_PADDLE_ACK,
-        default_value=state.write_only_paddles_acknowledged,
-        callback=lambda _sender, value, _user_data=None, *, prepared=prepared, token=(state.presence_key, state.presence_generation): (
-            _on_paddle_ack_changed(shell, value, prepared, token)
-        ),
-    )
-    _bind_confirm_control_theme(TAG_CONFIRM_PADDLE_ACK)
 
 
 # ---------------------------------------------------------------------------
@@ -1055,6 +1039,17 @@ def _build_result(shell, service, state: RestorePointsScreenState) -> None:
         return
 
     screen_title(t(_result_header_key(result)))
+    if result.controller_profile is not None:
+        dpg.add_text(
+            t("status.config.slot", slot=result.controller_profile), tag=TAG_RESULT_PROFILE
+        )
+    if state.result_is_from_before:
+        dpg.add_text(
+            t("restore_points.result.from_before"),
+            tag=TAG_RESULT_FROM_BEFORE,
+            color=shell.COLORS["warn"],
+            wrap=900,
+        )
     dpg.add_spacer(height=SPACE_MD)
 
     # Six count rows. Fit to content (DPG-2.x auto_resize_y, legacy fill flag
@@ -1062,12 +1057,15 @@ def _build_result(shell, service, state: RestorePointsScreenState) -> None:
     # prior 160 clipped the lower counts by 72px at the shipped fonts
     # (tools/diag_dpg_card_clip.py). Fit can't clip and needs no magic number.
     with dpg.child_window(border=True, auto_resize_y=True, autosize_y=False):
-        dpg.add_text(t("restore_points.result.counts.attempted", n=result.attempted))
-        dpg.add_text(t("restore_points.result.counts.wrote_succeeded", n=result.wrote_succeeded))
-        dpg.add_text(t("restore_points.result.counts.write_failed", n=result.write_failed))
-        dpg.add_text(t("restore_points.result.counts.verified_matched", n=result.verified_matched))
-        dpg.add_text(t("restore_points.result.counts.could_not_verify", n=result.could_not_verify))
-        dpg.add_text(t("restore_points.result.counts.mismatched", n=result.mismatched))
+        if result.nothing_written:
+            dpg.add_text(t("apply.result.nothing_written"))
+        else:
+            dpg.add_text(t("restore_points.result.counts.attempted", n=result.attempted))
+            dpg.add_text(t("restore_points.result.counts.wrote_succeeded", n=result.wrote_succeeded))
+            add_write_problem_counts(result)
+            dpg.add_text(t("restore_points.result.counts.verified_matched", n=result.verified_matched))
+            dpg.add_text(t("restore_points.result.counts.could_not_verify", n=result.could_not_verify))
+            dpg.add_text(t("restore_points.result.counts.mismatched", n=result.mismatched))
 
     dpg.add_spacer(height=SPACE_MD)
     if result.before_restore_point_id is not None:
@@ -1078,6 +1076,15 @@ def _build_result(shell, service, state: RestorePointsScreenState) -> None:
             color=shell.COLORS["muted"],
             wrap=900,
         )
+        if result.missing_before and not result.nothing_written:
+            dpg.add_text(
+                t(
+                    "restore_points.result.before_restore_missing",
+                    names=", ".join(map(verification_field_label, result.missing_before)),
+                ),
+                color=shell.COLORS["warn"],
+                wrap=900,
+            )
     else:
         dpg.add_text(
             t("restore_points.result.before_restore_skipped"),
@@ -1088,6 +1095,12 @@ def _build_result(shell, service, state: RestorePointsScreenState) -> None:
     if result.sensitivity_downgrades:
         dpg.add_text(
             t("apply.result.sens_8point_downgraded"),
+            color=shell.COLORS["warn"],
+            wrap=900,
+        )
+    if result.left_out_curves:
+        dpg.add_text(
+            t("apply.result.sens_curve_left_out"),
             color=shell.COLORS["warn"],
             wrap=900,
         )
@@ -1165,25 +1178,29 @@ def _on_refresh(shell) -> None:
 def _on_manual_save(shell) -> None:
     """Capture a manual restore point from the list view.
 
-    Delegates to :meth:`AppShell.manual_save_restore_point` (the app's only
-    manual-capture entry point; relocated here from Diagnostics), then surfaces
-    the outcome in the screen's status line and rebuilds so a fresh point shows
-    in the list. ``None`` means the capture failed or was refused while a HID
-    job was in flight (the footer busy banner carries the refusal reason);
-    a non-None return is the newly captured RestorePoint.
+    Delegates to :meth:`AppShell.manual_save_restore_point`, then surfaces the
+    outcome in the screen's status line and rebuilds so a fresh point shows in
+    the list. When the controller is busy or not supported, only the footer's
+    reason is shown, because nothing was tried.
     """
     state = _ensure_state(shell)
-    rp = shell.manual_save_restore_point()
-    if rp is None:
-        state.status_text = t(
-            "restore_points.manual.failure",
-            reason=t("restore_points.manual.unavailable"),
-        )
-        state.status_kind = "warn"
-    else:
-        state.status_text = t("restore_points.manual.success")
-        state.status_kind = "info"
-    shell.rebuild_current_screen()
+
+    def done(rp) -> None:
+        if rp is None:
+            state.status_text = t(
+                "restore_points.manual.failure",
+                reason=t("restore_points.manual.unavailable"),
+            )
+            state.status_kind = "warn"
+        else:
+            state.status_text = t("restore_points.manual.success")
+            state.status_kind = "info"
+        if shell.current_screen == "restore_points":
+            shell.rebuild_current_screen()
+
+    had_status, state.status_text = bool(state.status_text), ""
+    if not shell.manual_save_restore_point(done) and had_status:
+        shell.rebuild_current_screen()
 
 
 def _on_toggle_skipped(shell) -> None:
@@ -1219,6 +1236,13 @@ def _on_open_confirm(shell, rp_id: str) -> None:
         state.status_kind = "warn"
         shell.rebuild_current_screen()
         return
+    service = getattr(shell, "restore_point_service", None)
+    rp = _safe_load(service, rp_id) if service is not None else None
+    if rp is not None and rp.controller_profile != shell.edited_profile:
+        # It goes back into the profile it's from, so that's the one to compare with.
+        if not shell.edit_controller_profile(rp.controller_profile):
+            shell.rebuild_current_screen()
+            return
     _invalidate_prepared_restore(state)
     state.view = VIEW_CONFIRM
     state.selected_rp_id = rp_id
@@ -1268,7 +1292,7 @@ def _on_confirm_restore(shell) -> None:
         state.status_kind = "warn"
         shell.rebuild_current_screen()
         return
-    if getattr(shell, "_hid_job_in_flight", False):
+    if getattr(shell, "hid_busy", False):
         # Another HID flow is mid-job (threaded shells only; the confirm
         # button is also disabled for the duration). Entering IN_PROGRESS
         # would register a frame callback whose job gets refused — stay on
@@ -1299,15 +1323,6 @@ def _on_confirm_restore(shell) -> None:
         state.status_kind = "warn"
         shell.rebuild_current_screen()
         return
-    if (
-        prepared is not None
-        and prepared.write_only_paddle_slots
-        and state.write_only_paddles_acknowledged is not True
-    ):
-        state.status_text = t("restore_points.confirm.paddle_ack_required")
-        state.status_kind = "warn"
-        shell.rebuild_current_screen()
-        return
     state.view = VIEW_IN_PROGRESS
     state.result = None
     state.status_text = ""
@@ -1326,21 +1341,6 @@ def _on_identity_ack_changed(shell, acknowledged, prepared, presence_token) -> N
     state.identity_unknown_acknowledged = acknowledged is True
     state._identity_ack_prepared = prepared if acknowledged is True else None
     state._identity_ack_presence = presence_token if acknowledged is True else None
-    state.status_text = ""
-    state.status_kind = "info"
-    shell.rebuild_current_screen()
-
-
-def _on_paddle_ack_changed(shell, acknowledged, prepared, presence_token) -> None:
-    state = _ensure_state(shell)
-    if (
-        state.view != VIEW_CONFIRM
-        or prepared is None
-        or prepared is not state.prepared_restore
-        or presence_token != (state.presence_key, state.presence_generation)
-    ):
-        return
-    state.write_only_paddles_acknowledged = acknowledged is True
     state.status_text = ""
     state.status_kind = "info"
     shell.rebuild_current_screen()
@@ -1395,15 +1395,6 @@ def _execute_restore(shell) -> None:
         state.status_kind = "warn"
         shell.rebuild_current_screen()
         return
-    if (
-        prepared.write_only_paddle_slots
-        and state.write_only_paddles_acknowledged is not True
-    ):
-        state.view = VIEW_CONFIRM
-        state.status_text = t("restore_points.confirm.paddle_ack_required")
-        state.status_kind = "warn"
-        shell.rebuild_current_screen()
-        return
 
     # Honesty gate: a restore re-applies a captured snapshot to the controller —
     # a HID write burst. Refuse on a non-allowlisted controller (drop back to
@@ -1427,7 +1418,6 @@ def _execute_restore(shell) -> None:
         return
 
     identity_acknowledged = state.identity_unknown_acknowledged
-    paddle_acknowledged = state.write_only_paddles_acknowledged
     presence_key = state.presence_key
     presence_generation = state.presence_generation
     token_check = getattr(shell, "_controller_presence_token_is_current", None)
@@ -1461,6 +1451,8 @@ def _execute_restore(shell) -> None:
             or token_check(presence_key, presence_generation)
         )
 
+    begun = writes_begun(shell)
+
     def job():
         if (
             state.view != VIEW_IN_PROGRESS
@@ -1468,10 +1460,12 @@ def _execute_restore(shell) -> None:
             or not _identity_acknowledgement_is_current(state)
         ):
             raise PermissionError("restore confirmation is no longer current")
+        keep_profile = getattr(shell, "keep_edited_profile", None)
+        if callable(keep_profile) and presence_key is not None:
+            keep_profile(presence_key, presence_generation)
         return service.restore(
             prepared,
             acknowledge_identity_unknown=identity_acknowledged,
-            acknowledge_write_only_paddles=paddle_acknowledged,
             presence_guard=presence_guard,
         )
 
@@ -1506,15 +1500,24 @@ def _execute_restore(shell) -> None:
 
     def on_done(outcome) -> None:
         if isinstance(outcome, ControllerPresenceChangedError):
-            finish_presence_changed(
-                writes_may_have_occurred=outcome.writes_may_have_occurred
-            )
+            finish_presence_changed(writes_may_have_occurred=outcome.writes_may_have_occurred)
             return
         if isinstance(outcome, BaseException):
             if not isinstance(outcome, Exception):
                 raise outcome  # keep today's `except Exception` scope
+            sent = writes_begun(shell) != begun
             if not presence_guard():
-                finish_presence_changed(writes_may_have_occurred=True)
+                finish_presence_changed(writes_may_have_occurred=sent)
+                return
+            if isinstance(outcome, RestorePreviewOutdatedError):
+                # Show what it would change now, and ask again.
+                _invalidate_prepared_restore(state)
+                state.view = VIEW_CONFIRM
+                state.status_text = t("restore_points.confirm.changed_since")
+                state.status_kind = "warn"
+                state.result = None
+                _record_restore_footer_result(shell, None, sent=False)
+                shell.rebuild_current_screen()
                 return
             logger.error("Restore failed", exc_info=outcome)
             _invalidate_prepared_restore(state)
@@ -1522,10 +1525,10 @@ def _execute_restore(shell) -> None:
             state.status_text = t("restore_points.manual.failure", reason=str(outcome))
             state.status_kind = "warn"
             state.result = None
-            _record_restore_footer_result(shell, None)
+            _record_restore_footer_result(shell, None, sent=sent)
             shell.rebuild_current_screen()
             return
-        # A completed Restore crossed its write burst, unless it left everything alone.
+        # A completed Restore crossed its write burst, unless nothing was sent.
         may_have_written = getattr(outcome, "nothing_written", False) is not True
         if not presence_guard():
             # If B became current before the render-side completion, discard the
@@ -1550,6 +1553,7 @@ def _execute_restore(shell) -> None:
         _record_restore_footer_result(shell, outcome)
         state.view = VIEW_RESULT
         state.result = outcome
+        state.result_is_from_before = False
         state.status_text = ""
         shell.rebuild_current_screen()
 
@@ -1564,7 +1568,7 @@ def _execute_restore(shell) -> None:
         return
     prepare_snapshot = getattr(shell, "_prepare_controller_snapshot_for_restore", None)
     runner_options = (
-        {"before_start": lambda: prepare_snapshot(restored_field_names(prepared))}
+        {"before_start": prepare_snapshot}
         if callable(prepare_snapshot)
         else {}
     )
@@ -1577,15 +1581,24 @@ def _execute_restore(shell) -> None:
         shell.rebuild_current_screen()
 
 
-def _record_restore_footer_result(shell, result: RestoreResult | None) -> None:
-    """Replace the canonical last action with this Restore's actual outcome."""
+def _record_restore_footer_result(
+    shell, result: RestoreResult | None, *, sent: bool = True
+) -> None:
+    """Replace the canonical last action with this Restore's actual outcome.
+
+    ``result`` is None if it went wrong along the way. Then ``sent`` is whether
+    any setting had gone out by then.
+    """
     record = getattr(shell, "_record_settings_apply_result", None)
     if not callable(record):
         return
     timestamp = time.strftime("%H:%M:%S")
     if result is None:
-        message = LogEntry(timestamp, "restore_points.result.header.restore_failed")
-        success = False
+        message = LogEntry(
+            timestamp,
+            f"restore_points.result.header.{'restore_failed' if sent else 'nothing_written'}",
+        )
+        success = False if sent else None
     else:
         message = LogEntry(timestamp, "restore_points.result.footer", {
             "status_key": _result_header_key(result),
@@ -1595,11 +1608,24 @@ def _record_restore_footer_result(shell, result: RestoreResult | None) -> None:
         success = None if result.nothing_written else result.label in (
             RestoreResultLabel.VERIFIED, RestoreResultLabel.RESTORED_WITH_WARNINGS
         )
-    record(success, message)
+    unconfirmed = result is not None and (
+        result.label is not RestoreResultLabel.VERIFIED and not result.write_failed
+    )
+    # Only what the controller or the connection turned down is known to have failed.
+    unknown = result is None or (
+        result.write_unknown > 0 and not (result.write_failed or result.mismatched)
+    )
+    record(
+        success,
+        message,
+        **({"confirmed": None} if unknown else {"confirmed": False} if unconfirmed else {}),
+    )
     # Restore's own label already distinguishes verified/warnings/partial/
     # mismatch/failure. Do not add a generic OK/Apply-failed banner prefix.
     update = getattr(shell, "_update_apply_status", None)
     if callable(update):
+        if success is not None:
+            message = in_profile(message, profile_number(getattr(shell, "settings_service", None)))
         update(message, None)
 
 
@@ -1664,13 +1690,12 @@ def _on_open_delete_confirm(shell, rp_id: str, title: str) -> None:
 
     Routing through ``shell._defer_modal_swap`` puts a rendered frame
     between the teardown and the create, which is what cures the law. The
-    ``getattr`` guard mirrors ``modules._open_export_preview``: screen
+    ``getattr`` guard is there because screen
     modules are handed lightweight fake shells by the mocked suite, and the
     inline branch preserves the synchronous contract those paths rely on.
 
     ``owner_screen`` scopes the request to Restore Points, the only screen
-    that builds these rows, matching the Modules and Wear Ledger
-    hops. The create captures this row's ``rp_id``, so a confirm landing
+    that builds these rows. The create captures this row's ``rp_id``, so a confirm landing
     after the user navigated away would ask to delete a restore point over a
     screen that no longer shows it; navigation now abandons the pending
     create instead.
@@ -1777,18 +1802,24 @@ def _on_save_result_to_diagnostics(shell) -> None:
         "attempted": state.result.attempted,
         "wrote_succeeded": state.result.wrote_succeeded,
         "write_failed": state.result.write_failed,
+        "not_sent": state.result.not_sent,
+        "write_unknown": state.result.write_unknown,
         "verified_matched": state.result.verified_matched,
         "could_not_verify": state.result.could_not_verify,
         "mismatched": state.result.mismatched,
+        "controller_profile": state.result.controller_profile,
         "before_restore_point_id": state.result.before_restore_point_id,
         "completed_at": state.result.completed_at,
         "sensitivity_downgrades": list(state.result.sensitivity_downgrades),
         "unverified_writes": list(state.result.unverified_writes),
         "kept_bindings": list(state.result.kept_bindings),
+        "left_out_curves": list(state.result.left_out_curves),
+        "missing_before": list(state.result.missing_before),
         "fields": [
             {
                 "field_name": outcome.field_name,
                 "write_succeeded": outcome.write_succeeded,
+                "write_problem": outcome.write_problem,
                 "write_error": outcome.write_error,
                 "verify_matched": outcome.verify_matched,
                 "verify_note": outcome.verify_note,
@@ -1845,6 +1876,13 @@ def _prepared_session_matches_cached(service, prepared: PreparedRestore) -> bool
     return not callable(check) or check(service, prepared)
 
 
+def is_confirmed(shell) -> bool:
+    """Whether everything that has to be ticked before this restore is."""
+
+    state = _ensure_state(shell)
+    return state.prepared_restore is not None and _identity_acknowledgement_is_current(state)
+
+
 def _identity_acknowledgement_is_current(state: RestorePointsScreenState) -> bool:
     current = (
         state.identity_unknown_acknowledged is True
@@ -1861,7 +1899,7 @@ def _identity_acknowledgement_is_current(state: RestorePointsScreenState) -> boo
 
 def _invalidate_prepared_restore(state: RestorePointsScreenState) -> None:
     state.prepared_restore = None
-    state.write_only_paddles_acknowledged = False
+    state.prepare_failed = False
     state.identity_unknown_acknowledged = False
     state._identity_ack_prepared = None
     state._identity_ack_presence = None
@@ -1930,6 +1968,23 @@ def _identity_summary(rp: RestorePoint) -> str:
     if rp.device_identity.vid and rp.device_identity.pid:
         parts.append(f"{rp.device_identity.vid}:{rp.device_identity.pid}")
     return "  ".join(parts) or "-"
+
+
+def _coverage_label(rp: RestorePoint) -> str:
+    return t(
+        "restore_points.list.row.coverage",
+        captured=rp.coverage.captured_supported_count,
+        total=rp.coverage.total_supported_count,
+    )
+
+
+def _coverage_color(shell, rp: RestorePoint):
+    """Color cue for the coverage chip while the exact counts stay visible."""
+
+    muted = shell.COLORS["muted"]
+    if rp.coverage.captured_supported_count == rp.coverage.total_supported_count:
+        return shell.COLORS.get("good", muted)
+    return shell.COLORS.get("warn", muted)
 
 
 def _last_restore_label(rp: RestorePoint) -> str:

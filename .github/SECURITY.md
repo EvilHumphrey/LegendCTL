@@ -17,8 +17,8 @@ not aspirational promises:
 - **Local-only.** Packaged builds default to `%APPDATA%\ZDUltimateLegend\`.
   Source runs use `zd_data/` under the current working directory; packaged
   builds also use that fallback when `APPDATA` is unavailable. `ZDUL_DATA_DIR`
-  overrides either default. Settings, wrapper profiles, restore points, and
-  wear-ledger records use JSON/JSONL; logs and reports also use text formats.
+  overrides either default. Settings, saved profiles, restore points, and
+  the record of what the app did use JSON/JSONL; logs and reports also use text formats.
   Operational rotating file logging (`logs/zd_wrapper.log`, 5 MB × 3 backups;
   home-directory paths and device-instance IDs scrubbed, avoiding profile names
   on routine log lines — review the raw log before posting publicly, as error
@@ -27,12 +27,9 @@ not aspirational promises:
   setting `Off` stops `zd_wrapper.log` and prevents the logger from creating
   `logs/` on normal launches (one-time legacy data-directory migration may still
   copy an existing `logs/` folder before settings load). Local safety and
-  recovery records — the Wear Ledger (`wear_ledger/`, keeps up to 10 rotated
-  archives) and local crash reports (`crashes/`, oldest reviewed pairs pruned
+  recovery records — what the app did (`wear_ledger/`, keeps up to 10 older
+  files) and local crash reports (`crashes/`, oldest reviewed pairs pruned
   beyond 50) — remain local-only and are never transmitted.
-  The Last Applied feature stores a local 32-byte binary key,
-  `controller_identity_key_v1.bin`, in the data root to derive
-  installation-scoped controller-identity digests.
 - **No network calls.** The app never connects to the internet — no accounts,
   no remote config, no analytics endpoints. You can confirm this yourself with
   TCPView — see [docs/verifying-no-network.md](../docs/verifying-no-network.md). The

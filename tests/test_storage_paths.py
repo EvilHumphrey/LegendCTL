@@ -12,7 +12,6 @@ from unittest.mock import patch
 
 from zd_app.models import AppSettings
 from zd_app.storage import settings_store
-from zd_app.storage.profile_store import ProfileStore
 from zd_app.storage.settings_store import (
     MIGRATION_STATE_COMPLETE,
     MIGRATION_STATE_FILENAME,
@@ -74,10 +73,8 @@ class StoragePathTests(unittest.TestCase):
             clear=True,
         ), patch.object(sys, "frozen", False, create=True):
             wrapper_store = WrapperProfileStore()
-            legacy_store = ProfileStore()
 
             self.assertEqual(wrapper_store.base_dir, Path(tmpdir) / "wrapper_profiles")
-            self.assertEqual(legacy_store.base_dir, Path(tmpdir) / "profiles")
 
     def testinitialize_user_data_dir_migrates_legacy_zd_data(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

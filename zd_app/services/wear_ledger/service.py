@@ -13,8 +13,8 @@ not a critical system, so a transient disk error must not crash a profile
 apply / restore / slider write.
 
 The service is UI-free. Callers in other services build the event payload
-(summary string + details dict) and call :meth:`append`; the wear-ledger
-screen renders events back via :meth:`read_events`.
+(summary string + details dict) and call :meth:`append`; the diagnostic
+bundle counts events via :meth:`read_events`.
 """
 
 from __future__ import annotations
@@ -391,7 +391,7 @@ class WearLedgerService:
                                     continue
                                 try:
                                     event = WearLedgerEvent.from_dict(payload)
-                                except (ValueError, TypeError, AttributeError):
+                                except (ValueError, TypeError, AttributeError, OverflowError):
                                     continue
                                 if type_filter is not None and event.event_type not in type_filter:
                                     continue

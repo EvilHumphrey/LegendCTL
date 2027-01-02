@@ -7,8 +7,8 @@ Two entry points:
   by every unit test that asserts content / sanitization.
 - :meth:`generate_bundle_zip` writes a ZIP file to ``target_path``
   containing the Markdown report plus raw JSON copies of the underlying
-  records: module passports (active + archived), the N most-recent Health
-  Reports, and a summarized wear-ledger roll-up. The raw wear-ledger
+  records: module passports (active + archived) with their Stick Checks, and a
+  summarized wear-ledger roll-up. The raw wear-ledger
   ``events.jsonl`` is NOT included — only a privacy-conservative summary.
 
 Both calls emit a single wear-ledger event
@@ -16,8 +16,7 @@ Both calls emit a single wear-ledger event
 on success.
 
 The service is best-effort at every data-source boundary: missing module
-passport → "Not assigned" placeholder; missing health_reports directory →
-"No exports found" section line; empty wear ledger → all zeroes. Bundle
+passport → "Not assigned" placeholder; empty wear ledger → all zeroes. Bundle
 generation never raises through these holes.
 
 **Share safety.** The on-disk Markdown must not leak absolute paths or
@@ -49,29 +48,15 @@ from zd_app.services.module_passport import ModulePassportService
 from zd_app.services.wear_ledger import WearLedgerService
 from zd_app.services.wear_ledger.models import (
     DIAGNOSTIC_BUNDLE_GENERATED,
-    HEALTH_REPORT,
-    MODULE_ASSIGNED,
-    MODULE_CHARACTERIZED,
-    MODULE_NOTES_UPDATED,
-    PROFILE_APPLY,
-    READINESS_CHECK,
-    RP_CAPTURE,
     RP_RESTORE,
     SERVICE_NOTE,
-    SESSION_START,
 )
 from zd_app.storage.module_passport_models import (
     SIDE_LEFT,
-    SIDE_RIGHT,
     SIDES,
-    ModuleFingerprint,
     ModulePassport,
 )
-from zd_app.storage._import_guards import (
-    list_guarded_directory,
-    read_guarded_json,
-    read_guarded_text,
-)
+from zd_app.storage.stick_check_models import StickRecord
 from zd_app.version import __build_commit__, __version__
 
 
@@ -85,11 +70,7 @@ BUNDLE_DIRNAME = "diagnostic_bundles"
 
 
 # Default summary windows / limits.
-DEFAULT_HEALTH_REPORT_LIMIT = 5
 DEFAULT_WEAR_LEDGER_DAYS = 90
-_HEALTH_REPORT_MARKDOWN_NAME = re.compile(
-    r"zd_health_report_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}\.md"
-)
 
 
 # Format constants the Markdown renderer leans on. Centralised so tests
@@ -97,9 +78,8 @@ _HEALTH_REPORT_MARKDOWN_NAME = re.compile(
 HEADING_TOP = "# ZD Ultimate Legend - Diagnostic Bundle"
 HEADING_CLAIM_BOUNDARY = "## What this is (claim boundary)"
 HEADING_HARDWARE = "## Hardware"
-HEADING_MODULE_PASSPORTS = "## Module Passports"
-HEADING_RECENT_HEALTH_REPORTS = "## Recent Health Reports"
-HEADING_LIFECYCLE_SUMMARY = "## Lifecycle summary (Wear Ledger)"
+HEADING_MODULE_PASSPORTS = "## Stick modules"
+HEADING_LIFECYCLE_SUMMARY = "## Event summary"
 HEADING_NOT_INCLUDED = "## What was NOT included"
 
 
@@ -139,9 +119,8 @@ class DiagnosticBundleService:
     """Aggregates wrapper records into a shareable Markdown / ZIP bundle.
 
     Constructor dependencies are all optional (``None``-tolerant): callers
-    that lack a wear ledger, module passport, or health-report directory
-    still get a renderable bundle with graceful placeholders in the
-    missing sections.
+    that lack a wear ledger or module passport still get a renderable bundle
+    with graceful placeholders in the missing sections.
 
     The service does NOT auto-create the output directory. The caller
     chooses where the bundle is written via :meth:`generate_bundle_zip`'s
@@ -154,16 +133,12 @@ class DiagnosticBundleService:
         *,
         base_dir: Path,
         module_passport_service: Optional[ModulePassportService] = None,
-        health_report_dir: Optional[Path] = None,
         wear_ledger: Optional[WearLedgerService] = None,
         app_data_dir: Optional[Path] = None,
         utc_now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
         self._base_dir = Path(base_dir)
         self._module_passport_service = module_passport_service
-        self._health_report_dir = (
-            Path(health_report_dir) if health_report_dir is not None else None
-        )
         self._wear_ledger = wear_ledger
         # ``app_data_dir`` is the wrapper's user-data-dir root (e.g.,
         # %APPDATA%/ZDUltimateLegend). Used by ``_sanitize_path`` to
@@ -203,7 +178,6 @@ class DiagnosticBundleService:
         self,
         *,
         include_archived: bool = True,
-        health_report_limit: int = DEFAULT_HEALTH_REPORT_LIMIT,
         wear_ledger_days: int = DEFAULT_WEAR_LEDGER_DAYS,
         device_identity: Optional[Mapping[str, Any]] = None,
     ) -> str:
@@ -220,7 +194,6 @@ class DiagnosticBundleService:
             self._render_claim_boundary(),
             self._render_hardware(device_identity),
             self._render_module_passports(include_archived=include_archived),
-            self._render_recent_health_reports(limit=health_report_limit),
             self._render_lifecycle_summary(wear_ledger_days=wear_ledger_days),
             self._render_not_included(),
         ]
@@ -234,7 +207,6 @@ class DiagnosticBundleService:
         target_path: Path,
         *,
         include_archived: bool = True,
-        health_report_limit: int = DEFAULT_HEALTH_REPORT_LIMIT,
         wear_ledger_days: int = DEFAULT_WEAR_LEDGER_DAYS,
         device_identity: Optional[Mapping[str, Any]] = None,
     ) -> Optional[Path]:
@@ -246,7 +218,6 @@ class DiagnosticBundleService:
             module_passports/left.json                (if assigned)
             module_passports/right.json               (if assigned)
             module_passports/archive/*.json           (if include_archived)
-            health_reports/<latest-N>.{md,json}       (best-effort siblings)
             wear_ledger_summary.json
 
         Returns ``None`` if the ZIP write failed; the Markdown render
@@ -258,7 +229,6 @@ class DiagnosticBundleService:
         try:
             raw_members = self._bundle_members(
                 include_archived=include_archived,
-                health_report_limit=health_report_limit,
                 wear_ledger_days=wear_ledger_days,
                 device_identity=device_identity,
             )
@@ -299,7 +269,6 @@ class DiagnosticBundleService:
         self,
         *,
         include_archived: bool = True,
-        health_report_limit: int = DEFAULT_HEALTH_REPORT_LIMIT,
         wear_ledger_days: int = DEFAULT_WEAR_LEDGER_DAYS,
         device_identity: Optional[Mapping[str, Any]] = None,
     ) -> DiagnosticBundlePreviewManifest:
@@ -312,7 +281,6 @@ class DiagnosticBundleService:
 
         members = self._bundle_members(
             include_archived=include_archived,
-            health_report_limit=health_report_limit,
             wear_ledger_days=wear_ledger_days,
             device_identity=device_identity,
         )
@@ -327,7 +295,6 @@ class DiagnosticBundleService:
         output_filename: str,
         bundle_format: str,
         include_archived: bool,
-        health_report_limit: int,
         wear_ledger_days: int,
     ) -> None:
         """Record a wear-ledger event for a successful bundle generation.
@@ -348,7 +315,6 @@ class DiagnosticBundleService:
                     "format": bundle_format,
                     "output_filename": output_filename,
                     "include_archived": bool(include_archived),
-                    "health_report_limit": int(health_report_limit),
                     "wear_ledger_days": int(wear_ledger_days),
                 },
             )
@@ -439,13 +405,12 @@ class DiagnosticBundleService:
             lines.extend(self._render_passport_body(passport))
             lines.append("")
 
-        lines.append("### Archived passports")
+        lines.append("### Earlier stick modules")
         if not include_archived or service is None:
             lines.append(
-                "- Not included (set 'Include archived passports' to True to "
-                "embed prior modules)"
+                "- Not included (they were left out of this export)"
                 if not include_archived
-                else "- No archived passports recorded"
+                else "- None found"
             )
             return "\n".join(lines)
 
@@ -458,20 +423,17 @@ class DiagnosticBundleService:
                     "DiagnosticBundleService: list_archive(%s) raised", side
                 )
         if not archived:
-            lines.append("- No archived passports recorded")
+            lines.append("- None found")
             return "\n".join(lines)
 
         # Newest first (already sorted by service); group by side.
         for passport in archived:
             side_label = "Left" if passport.side == SIDE_LEFT else "Right"
-            last_status = "no_runs"
-            latest = passport.latest_fingerprint()
-            if latest is not None:
-                last_status = latest.overall_status
             lines.append(
                 f"- {side_label}: {self._sanitize_markdown(passport.module_id)} "
-                f"(assigned {passport.assigned_at_utc}; runs: "
-                f"{len(passport.fingerprints)}; final status: {last_status})"
+                f"(assigned {passport.assigned_at_utc}; Stick Checks: "
+                f"{len(passport.checks)}; older 60-second tests: "
+                f"{len(passport.fingerprints)})"
             )
         return "\n".join(lines)
 
@@ -484,66 +446,72 @@ class DiagnosticBundleService:
             f"- Assigned: {passport.assigned_at_utc}",
             f"- Notes: {self._sanitize_markdown(passport.notes) if passport.notes else '(none)'}",
         ]
-        latest = passport.latest_fingerprint()
-        if latest is None:
-            lines.append("- Most recent characterization: (not yet run)")
-            lines.append("- Characterization history: 0 fingerprints")
-            return lines
-        lines.append(
-            f"- Most recent characterization "
-            f"({latest.timestamp_utc}, {int(latest.duration_ms)} ms, "
-            f"{int(latest.samples_count)} samples):"
-        )
-        lines.extend(self._render_fingerprint_metrics(latest))
-        lines.append(
-            f"- Characterization history: {len(passport.fingerprints)} "
-            f"fingerprint(s) (oldest "
-            f"{passport.fingerprints[0].timestamp_utc}, newest "
-            f"{latest.timestamp_utc})"
-        )
+        if not passport.checks:
+            lines.append("- Stick Checks: (none saved)")
+        else:
+            latest = passport.checks[-1]
+            lines.append(
+                f"- Stick Checks: {len(passport.checks)} "
+                f"(oldest {passport.checks[0].measured_at_utc}, "
+                f"newest {latest.measured_at_utc}). The newest:"
+            )
+            lines.extend(self._render_stick_record(latest))
+        if passport.fingerprints:
+            lines.append(
+                f"- 60-second tests from older versions: {len(passport.fingerprints)} "
+                f"(newest {passport.fingerprints[-1].timestamp_utc}; "
+                "their figures are in this module's JSON file)"
+            )
         return lines
 
     @staticmethod
-    def _render_fingerprint_metrics(fp: ModuleFingerprint) -> list[str]:
-        return [
-            f"    - Noise floor: {fp.noise_floor_percent:.2f}%",
-            (
-                "    - Centering offset: "
-                f"({fp.centering_offset_x:.2f}, {fp.centering_offset_y:.2f})%"
-            ),
-            (
-                "    - Circularity coverage: "
-                f"{fp.circularity_coverage_percent * 100:.1f}%"
-            ),
-            (
-                "    - Outer deadzone: "
-                f"{fp.outer_deadzone_min_axis:.2f}.."
-                f"{fp.outer_deadzone_max_axis:.2f}"
-            ),
-            f"    - Asymmetry: {fp.asymmetry_score:.3f}",
-            f"    - Bitness: {int(fp.bitness_observed)}",
-            f"    - Tremor: {fp.tremor_metric:.3f}",
-            f"    - Linearity: {fp.linearity_score:.3f}",
-            f"    - Overall: {fp.overall_status}",
-        ]
+    def _render_stick_record(record: StickRecord) -> list[str]:
+        """Measured figures only. What's good depends on the settings and the person."""
 
-    def _render_recent_health_reports(self, *, limit: int) -> str:
-        lines = [HEADING_RECENT_HEALTH_REPORTS]
-        files = self._list_recent_health_reports(limit=limit)
-        if not files:
-            lines.append("- No exports found")
-            return "\n".join(lines)
-        lines.append(
-            f"- Including {len(files)} most-recent export(s) "
-            f"(full file(s) bundled under `health_reports/` when ZIP "
-            "format is used)."
+        hidden = "exactly 0, as a center deadzone makes it"
+        rest, releases, circle, trigger = (
+            record.rest, record.releases, record.circle, record.trigger
         )
-        for path in files:
-            summary = self._summarize_health_report(path)
-            lines.append(f"- `{summary['filename']}`")
-            for line in summary["lines"]:
-                lines.append(f"    - {line}")
-        return "\n".join(lines)
+        settings = record.settings
+        known = [
+            f"{label} {value}{unit}"
+            for label, value, unit in (
+                ("polling", settings.polling_hz, " Hz"),
+                ("step size", settings.step_size, ""),
+                ("center deadzone", settings.center_deadzone, "%"),
+                ("outer deadzone", settings.outer_deadzone, "%"),
+            )
+            if value is not None
+        ]
+        figures = (
+            ("Jitter at rest", rest and (hidden if rest.hidden else f"{rest.jitter:.2f}%")),
+            (
+                "Spikes at rest",
+                rest and not rest.hidden
+                and f"{rest.spikes_per_second:.1f} per second, up to {rest.largest_spike:.1f}%",
+            ),
+            (
+                "Off center after letting go",
+                releases and (
+                    hidden if releases.hidden
+                    else f"{releases.average_offset:.1f}% on average, "
+                    f"{releases.farthest_offset:.1f}% at most"
+                ) + f", {releases.count} times",
+            ),
+            (
+                "Circle",
+                circle and f"{circle.average_error:.1f}% average error, "
+                f"reaching {circle.shortest_reach:.0f}% to {circle.farthest_reach:.0f}%"
+                + (
+                    f", leaving out {circle.missing} of {len(circle.outline)} directions "
+                    "where the stick didn't get far enough out"
+                    if circle.missing else ""
+                ),
+            ),
+            ("Trigger travel", trigger and f"{trigger.lowest:.0f}% to {trigger.highest:.0f}%"),
+            ("Settings then", ", ".join(known) or "not read"),
+        )
+        return [f"    - {label}: {value or 'not measured'}" for label, value in figures]
 
     def _render_lifecycle_summary(self, *, wear_ledger_days: int) -> str:
         lines = [
@@ -555,17 +523,9 @@ class DiagnosticBundleService:
         lines.append(f"- Total profile applies: {counts.get('profile_apply', 0)}")
         lines.append(f"- Total RP captures: {counts.get('rp_capture', 0)}")
         lines.append(f"- Total RP restores: {counts.get('rp_restore', 0)}")
-        lines.append(f"- Total Health Reports: {counts.get('health_report', 0)}")
-        lines.append(
-            f"- Total Readiness Checks: {counts.get('readiness_check', 0)}"
-        )
         lines.append(
             "- Total module assignments: "
             f"{counts.get('module_assigned', 0)}"
-        )
-        lines.append(
-            "- Total module characterizations: "
-            f"{counts.get('module_characterized', 0)}"
         )
         lines.append(
             "- Total module-note edits: "
@@ -585,115 +545,13 @@ class DiagnosticBundleService:
         return (
             f"{HEADING_NOT_INCLUDED}\n"
             "- Full event-timing log (privacy; only roll-up counts above)\n"
-            "- IP addresses or network info (the wrapper has none to begin with)\n"
+            "- IP addresses or network info (the app has none to begin with)\n"
             "- User home path beyond the "
             f"`{APP_DATA_PLACEHOLDER}` placeholder above\n"
-            "- Other Windows processes or system telemetry (the wrapper checks "
+            "- Other Windows processes or system telemetry (the app checks "
             "the running-process list once at startup to detect an active VM, "
             "and keeps nothing from it)"
         )
-
-    # ------------------------------------------------------------------
-    # Health-Report directory helpers
-    # ------------------------------------------------------------------
-
-    def _list_recent_health_reports(self, *, limit: int) -> list[Path]:
-        """Return paths to the most-recent N exported Health Report files.
-
-        We sort by canonical filename descending and select ``.md`` files
-        when both ``.md`` and ``.json`` exist for the same stamp (the UI
-        renders the Markdown summary above; the ZIP packs both siblings).
-        Returns an empty list when the directory is missing or unreadable.
-        """
-
-        directory = self._health_report_dir
-        if directory is None:
-            return []
-        try:
-            # Pin and enumerate the directory through the shared no-reparse
-            # guard. Path-based glob/scandir would follow a root or ancestor
-            # junction before the later per-file guard could reject it.
-            entries = list_guarded_directory(directory)
-            # The Health Report export writes
-            # ``zd_health_report_<YYYY-MM-DD_HHMMSS>.{md,json}`` (see
-            # ``ui/screens/health_report.py:_save_report``), so a
-            # lexicographic reverse-name sort equals chronological
-            # newest-first. We deliberately don't sort by ``mtime`` —
-            # mtimes get re-stamped by copies / restores / git checkouts
-            # in ways the filename timestamp doesn't, so the filename is
-            # the more reliable source of truth.
-            md_files = sorted(
-                (
-                    path for path in entries
-                    if _HEALTH_REPORT_MARKDOWN_NAME.fullmatch(path.name)
-                ),
-                key=lambda p: p.name,
-                reverse=True,
-            )
-        except (OSError, ValueError):
-            logger.exception(
-                "DiagnosticBundleService: failed to list %r", str(directory)
-            )
-            return []
-        return md_files[: max(0, int(limit))]
-
-    def _summarize_health_report(self, path: Path) -> dict[str, Any]:
-        """Build a 1-line-per-key summary for the Markdown bundle.
-
-        Looks for the JSON sibling (same stem) and pulls a small subset of
-        fields out of it. Falls back to "(JSON sibling not found)" lines
-        when the JSON twin is missing or malformed.
-        """
-
-        result: dict[str, Any] = {
-            "filename": path.name,
-            "lines": [],
-        }
-        json_sibling = path.with_suffix(".json")
-        try:
-            payload = sanitize_shareable_json(
-                read_guarded_json(
-                    json_sibling, local_only=True, require_single_link=True
-                )
-            )
-        except FileNotFoundError:
-            result["lines"] = [
-                "(JSON sibling not found — Markdown-only export)",
-            ]
-            return result
-        except (OSError, TypeError, ValueError, RecursionError):
-            logger.exception(
-                "DiagnosticBundleService: failed to read health report JSON %r",
-                str(json_sibling),
-            )
-            result["lines"] = ["(JSON sibling unreadable)"]
-            return result
-        if not isinstance(payload, Mapping):
-            result["lines"] = ["(JSON sibling not a mapping)"]
-            return result
-        overall = payload.get("overall_status") or payload.get("verdict") or "unknown"
-        captured_at = payload.get("captured_at_utc") or payload.get("timestamp") or ""
-        sample_count = payload.get("sample_count")
-        device = payload.get("device") or {}
-        controller_name = "unknown"
-        if isinstance(device, Mapping):
-            controller_name = (
-                device.get("controller_name") or device.get("product_string") or "unknown"
-            )
-        # Echoed JSON values are scrubbed: a health-report artifact could carry
-        # an absolute path (e.g. in the device/controller string), and report.md
-        # ships in the same shareable bundle.
-        result["lines"] = [
-            f"Captured: {self._sanitize_markdown(captured_at)}",
-            f"Controller: {self._sanitize_markdown(controller_name)}",
-            f"Overall: {self._sanitize_markdown(overall)}",
-        ]
-        if sample_count is not None:
-            try:
-                result["lines"].append(f"Samples: {int(sample_count)}")
-            except (TypeError, ValueError):
-                pass
-        return result
 
     # ------------------------------------------------------------------
     # Wear-ledger summary
@@ -708,8 +566,6 @@ class DiagnosticBundleService:
               "window_days": <int>,
               "counts": { event_type: count, ... },
               "rp_restore_labels": { label: count, ... },
-              "readiness_check_verdicts": { verdict: count, ... },
-              "module_characterized_verdicts": { verdict: count, ... },
               "recent_service_notes": [],
             }
 
@@ -720,8 +576,6 @@ class DiagnosticBundleService:
             "window_days": int(wear_ledger_days),
             "counts": {},
             "rp_restore_labels": {},
-            "readiness_check_verdicts": {},
-            "module_characterized_verdicts": {},
             "recent_service_notes": [],
         }
         if self._wear_ledger is None:
@@ -737,30 +591,16 @@ class DiagnosticBundleService:
 
         counts: dict[str, int] = {}
         rp_restore_labels: dict[str, int] = {}
-        readiness_check_verdicts: dict[str, int] = {}
-        module_characterized_verdicts: dict[str, int] = {}
         for event in events:
             counts[event.event_type] = counts.get(event.event_type, 0) + 1
             details = event.details or {}
             if event.event_type == RP_RESTORE:
                 label = str(details.get("result_label") or details.get("label") or "unknown")
                 rp_restore_labels[label] = rp_restore_labels.get(label, 0) + 1
-            elif event.event_type == READINESS_CHECK:
-                verdict = str(details.get("verdict") or "unknown")
-                readiness_check_verdicts[verdict] = (
-                    readiness_check_verdicts.get(verdict, 0) + 1
-                )
-            elif event.event_type == MODULE_CHARACTERIZED:
-                verdict = str(details.get("overall_status") or "unknown")
-                module_characterized_verdicts[verdict] = (
-                    module_characterized_verdicts.get(verdict, 0) + 1
-                )
         return {
             "window_days": int(wear_ledger_days),
             "counts": counts,
             "rp_restore_labels": rp_restore_labels,
-            "readiness_check_verdicts": readiness_check_verdicts,
-            "module_characterized_verdicts": module_characterized_verdicts,
             # Compatibility field: service-note text and timestamps are local-only.
             "recent_service_notes": [],
         }
@@ -868,13 +708,11 @@ class DiagnosticBundleService:
         self,
         *,
         include_archived: bool,
-        health_report_limit: int,
         wear_ledger_days: int,
         device_identity: Optional[Mapping[str, Any]],
     ) -> list[_BundleMember]:
         markdown = self.generate_markdown(
             include_archived=include_archived,
-            health_report_limit=health_report_limit,
             wear_ledger_days=wear_ledger_days,
             device_identity=device_identity,
         )
@@ -907,9 +745,6 @@ class DiagnosticBundleService:
             self._module_passport_bundle_members(
                 include_archived=include_archived
             )
-        )
-        members.extend(
-            self._health_report_bundle_members(limit=health_report_limit)
         )
         members.append(
             _BundleMember(
@@ -953,26 +788,6 @@ class DiagnosticBundleService:
             for member in module_members
             if member.metadata.get("kind") == "archived"
         )
-        health_members = tuple(
-            member for member in members if member.class_key == "health_report"
-        )
-        health_report_ids = tuple(
-            dict.fromkeys(
-                str(member.metadata.get("report_stem") or "")
-                for member in health_members
-                if member.metadata.get("report_stem")
-            )
-        )
-        health_markdown_count = sum(
-            1
-            for member in health_members
-            if member.metadata.get("format") == "markdown"
-        )
-        health_json_count = sum(
-            1
-            for member in health_members
-            if member.metadata.get("format") == "json"
-        )
         wear_members = tuple(
             member for member in members if member.class_key == "wear_ledger"
         )
@@ -995,16 +810,9 @@ class DiagnosticBundleService:
                 metadata={
                     "active_count": active_module_count,
                     "archived_count": archived_module_count,
-                },
-            ),
-            DiagnosticBundlePreviewItem(
-                key="health_reports",
-                count=len(health_report_ids),
-                member_count=len(health_members),
-                member_paths=tuple(member.path for member in health_members),
-                metadata={
-                    "markdown_count": health_markdown_count,
-                    "json_count": health_json_count,
+                    "check_count": sum(
+                        int(member.metadata.get("checks", 0)) for member in module_members
+                    ),
                 },
             ),
             DiagnosticBundlePreviewItem(
@@ -1071,7 +879,9 @@ class DiagnosticBundleService:
                             sort_keys=True,
                         ),
                         class_key="module_passport",
-                        metadata={"kind": "active", "side": side},
+                        metadata={
+                            "kind": "active", "side": side, "checks": len(passport.checks)
+                        },
                     )
                 )
             except (TypeError, ValueError):
@@ -1112,7 +922,9 @@ class DiagnosticBundleService:
                                 sort_keys=True,
                             ),
                             class_key="module_passport",
-                            metadata={"kind": "archived", "side": side},
+                            metadata={
+                                "kind": "archived", "side": side, "checks": len(passport.checks)
+                            },
                         )
                     )
                 except (TypeError, ValueError):
@@ -1122,81 +934,6 @@ class DiagnosticBundleService:
                         side,
                         idx,
                     )
-        return members
-
-    def _health_report_bundle_members(
-        self,
-        *,
-        limit: int,
-    ) -> list[_BundleMember]:
-        members: list[_BundleMember] = []
-        files = self._list_recent_health_reports(limit=limit)
-        for md_path in files:
-            try:
-                members.append(
-                    _BundleMember(
-                        path=(
-                            "health_reports/"
-                            f"{self._sanitize_member_path(md_path.name)}"
-                        ),
-                        text=self._sanitize_path(
-                            read_guarded_text(
-                                md_path, local_only=True, require_single_link=True
-                            )
-                        ),
-                        class_key="health_report",
-                        metadata={
-                            "format": "markdown",
-                            "report_stem": md_path.stem,
-                        },
-                    )
-                )
-            except (OSError, ValueError):
-                logger.exception(
-                    "DiagnosticBundleService: failed to read MD %r",
-                    str(md_path),
-                )
-                continue
-            json_sibling = md_path.with_suffix(".json")
-            try:
-                payload = read_guarded_json(
-                    json_sibling, local_only=True, require_single_link=True
-                )
-                sanitized_payload = sanitize_shareable_json(payload)
-                members.append(
-                    _BundleMember(
-                        path=(
-                            "health_reports/"
-                            f"{self._sanitize_member_path(json_sibling.name)}"
-                        ),
-                        # Sanitize structurally here so preview assembly
-                        # remains best-effort for malformed siblings. The
-                        # final ZIP choke repeats this before writing.
-                        text=json.dumps(
-                            sanitized_payload,
-                            indent=2,
-                            ensure_ascii=False,
-                            sort_keys=True,
-                        ),
-                        class_key="health_report",
-                        metadata={
-                            "format": "json",
-                            "report_stem": md_path.stem,
-                        },
-                    )
-                )
-            except FileNotFoundError:
-                pass
-            except (
-                OSError,
-                TypeError,
-                ValueError,
-                RecursionError,
-            ):
-                logger.exception(
-                    "DiagnosticBundleService: failed to sanitize JSON %r",
-                    str(json_sibling),
-                )
         return members
 
 
@@ -1222,7 +959,6 @@ def _timedelta_days(days: int):
 __all__ = [
     "APP_DATA_PLACEHOLDER",
     "BUNDLE_DIRNAME",
-    "DEFAULT_HEALTH_REPORT_LIMIT",
     "DEFAULT_WEAR_LEDGER_DAYS",
     "DiagnosticBundlePreviewItem",
     "DiagnosticBundlePreviewManifest",

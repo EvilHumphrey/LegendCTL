@@ -15,17 +15,27 @@ class RestoreConnectionInvalidationTests(unittest.TestCase):
         state = restore_points.RestorePointsScreenState()
         state.view = restore_points.VIEW_CONFIRM
         state.prepared_restore = object()
-        state.write_only_paddles_acknowledged = True
         state.identity_unknown_acknowledged = True
         shell.restore_points_screen_state = state
 
         shell._invalidate_cached_controller_settings()
 
         self.assertIsNone(state.prepared_restore)
-        self.assertFalse(state.write_only_paddles_acknowledged)
         self.assertFalse(state.identity_unknown_acknowledged)
         self.assertEqual(state.view, restore_points.VIEW_DETAIL)
         self.assertEqual(state.status_kind, "warn")
+
+    def test_a_result_is_kept_and_known_to_be_from_before(self):
+        shell = make_shell(settings_service=MagicMock())
+        shell._sync_profile_apply_readback_details_action = MagicMock()
+        result = object()
+        state = restore_points.RestorePointsScreenState(
+            view=restore_points.VIEW_RESULT, result=result
+        )
+        shell.restore_points_screen_state = state
+        shell._invalidate_cached_controller_settings()
+        self.assertEqual((state.view, state.result), (restore_points.VIEW_RESULT, result))
+        self.assertTrue(state.result_is_from_before)
 
     def test_no_confirmation_is_created_by_presence_invalidation(self):
         shell = make_shell(settings_service=MagicMock())
@@ -48,7 +58,7 @@ class RestoreConnectionInvalidationTests(unittest.TestCase):
         state.identity_unknown_acknowledged = True
         state.presence_key = shell._controller_presence_key()
         state.presence_generation = shell._controller_presence_generation
-        service.write_timed_out = True
+        service.stopped_answering = True
         shell.restore_points_screen_state = state
         generation = shell._controller_presence_generation
 
@@ -62,7 +72,7 @@ class RestoreConnectionInvalidationTests(unittest.TestCase):
         shell.read_current_connection()
         self.assertEqual(state.status_text, t("apply.read.not_responding"))
         service.stop.assert_called_once()
-        shell.refresh_from_controller.assert_called_once_with()
+        shell.refresh_from_controller.assert_called_once_with(asked_for=True)
         shell._request_presence_rebuild.assert_called_once_with()
 
     def test_busy_read_does_not_clear_latch(self):
@@ -85,7 +95,7 @@ class RestoreConnectionInvalidationTests(unittest.TestCase):
         shell.read_current_connection()
         self.assertEqual(shell._controller_presence_generation, generation)
         service.stop.assert_not_called()
-        shell.refresh_from_controller.assert_called_once_with()
+        shell.refresh_from_controller.assert_called_once_with(asked_for=True)
 
 
 if __name__ == "__main__":

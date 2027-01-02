@@ -156,6 +156,37 @@ class RoundTripTests(unittest.TestCase):
         revived = restore_point_from_dict(payload)
         self.assertEqual(revived, original)
 
+    def test_one_from_another_profile_cannot_be_opened_by_versions_that_know_one(self) -> None:
+        first = restore_point_to_dict(_full_restore_point())
+        self.assertNotIn("controller_profile", first)
+        self.assertEqual(first["schema_version"], 2)
+        self.assertEqual(restore_point_from_dict(first).controller_profile, 1)
+        for profile in (2, 3, 4):
+            with self.subTest(profile=profile):
+                original = replace(
+                    _full_restore_point(), controller_profile=profile, schema_version=3
+                )
+                payload = restore_point_to_dict(original)
+                self.assertEqual(payload["schema_version"], 3)
+                self.assertEqual(payload["controller_profile"], profile)
+                self.assertEqual(restore_point_from_dict(payload), original)
+                # Also if whoever made it didn't think of the version.
+                self.assertEqual(
+                    restore_point_to_dict(replace(original, schema_version=2)), payload
+                )
+
+    def test_a_profile_that_does_not_fit_the_file_is_refused(self) -> None:
+        for schema, profile in ((2, 2), (1, 3), (3, 1), (3, 0), (3, 5), (3, True), (3, "2")):
+            with self.subTest(schema=schema, profile=profile):
+                payload = restore_point_to_dict(_full_restore_point())
+                payload["schema_version"], payload["controller_profile"] = schema, profile
+                with self.assertRaises(RestorePointParseError):
+                    restore_point_from_dict(payload)
+        payload = restore_point_to_dict(_full_restore_point())
+        payload["schema_version"] = 3
+        with self.assertRaises(RestorePointParseError):
+            restore_point_from_dict(payload)
+
     def test_round_trip_preserves_restore_attempt_record(self) -> None:
         original = replace(
             _full_restore_point(),
@@ -168,10 +199,20 @@ class RoundTripTests(unittest.TestCase):
                 verified_matched=8,
                 could_not_verify=1,
                 mismatched=0,
+                not_sent=2,
+                write_unknown=1,
             ),
         )
         revived = restore_point_from_dict(restore_point_to_dict(original))
         self.assertEqual(revived.last_restore_attempt, original.last_restore_attempt)
+        # Files from before these were counted.
+        payload = restore_point_to_dict(original)
+        for name in ("not_sent", "write_unknown"):
+            del payload["last_restore_attempt"][name]
+        self.assertEqual(
+            restore_point_from_dict(payload).last_restore_attempt,
+            replace(original.last_restore_attempt, not_sent=0, write_unknown=0),
+        )
 
     def test_round_trip_preserves_field_coverage_without_note(self) -> None:
         rp = _full_restore_point()
@@ -374,9 +415,9 @@ class SchemaV2ClaimBoundaryTests(unittest.TestCase):
         self.assertEqual(revived.claim_boundary_paragraph, CLAIM_BOUNDARY_PARAGRAPH)
         self.assertEqual(revived.claim_boundary_short, CLAIM_BOUNDARY_SHORT_UI)
 
-    def test_from_dict_v3_raises_schema_error(self) -> None:
+    def test_from_dict_v4_raises_schema_error(self) -> None:
         payload = restore_point_to_dict(_full_restore_point())
-        payload["schema_version"] = 3
+        payload["schema_version"] = 4
         with self.assertRaises(RestorePointSchemaError):
             restore_point_from_dict(payload)
 

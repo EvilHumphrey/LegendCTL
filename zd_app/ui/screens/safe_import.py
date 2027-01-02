@@ -14,7 +14,7 @@ import json
 import dearpygui.dearpygui as dpg
 
 from zd_app.i18n import get_locale, t
-from zd_app.services.button_binding_formatting import format_slot_names
+from zd_app.services.button_binding_formatting import format_slot_names, kept_notes
 from zd_app.storage.snapshot_codec import snapshot_to_dict
 from zd_app.ui import safe_import_badges as badges
 from zd_app.ui.fonts import font_for
@@ -453,10 +453,16 @@ def open_apply_confirm(shell) -> None:
         modal=True,
         no_resize=True,
         width=480,
-        height=190,
+        height=275,
         on_close=lambda: shell.safe_import_cancel_apply_confirm(),
     ):
-        dpg.add_text(t("safe_import.apply.confirm_body"), wrap=440)
+        macros = shell.macros_an_import_replaces()
+        lines = [t("safe_import.apply.confirm_body")]
+        if macros:
+            lines.append(t("apply.macros.replaced", slots=format_slot_names(macros)))
+            lines.append(t("apply.macros.undo"))
+        lines.append(t("apply.goes_into_profile", number=shell.edited_profile))
+        dpg.add_text("\n".join(lines), wrap=440)
         selected = getattr(shell, "_safe_import_selected", set())
         if RiskCategory.DEVICE in selected:
             dpg.add_spacer(height=4)
@@ -519,15 +525,14 @@ def open_result(shell) -> None:
                     color=shell.COLORS["warn"],
                     wrap=520,
                 )
-            if getattr(audit, "kept_bindings", ()):
+            if getattr(audit, "left_out_curves", ()):
                 dpg.add_text(
-                    t(
-                        "apply.result.bindings_kept",
-                        slots=format_slot_names(audit.kept_bindings),
-                    ),
+                    t("apply.result.sens_curve_left_out"),
                     color=shell.COLORS["warn"],
                     wrap=520,
                 )
+            for key, slots in kept_notes(getattr(audit, "kept_bindings", ())):
+                dpg.add_text(t(key, slots=slots), color=shell.COLORS["warn"], wrap=520)
             if getattr(audit, "maybe_renamed_paddles", ()):
                 dpg.add_text(
                     t(
@@ -575,7 +580,10 @@ def open_result(shell) -> None:
             )
         dpg.add_spacer(height=6)
         if not audit.aborted_no_restore_point:
-            dpg.add_text(_write_status_text(audit), color=_write_status_color(shell, audit))
+            status = _write_status_text(audit)
+            if audit.controller_write != "not_performed" or audit.kept_bindings:
+                status = t("apply.in_profile", number=shell.edited_profile, message=status)
+            dpg.add_text(status, color=_write_status_color(shell, audit), wrap=520)
         if audit.restore_point_name:
             dpg.add_text(
                 t("safe_import.result.restore_point", name=audit.restore_point_name),
@@ -602,6 +610,8 @@ def _write_status_text(audit) -> str:
         return t("safe_import.apply.aborted_no_restore_point")
     if audit.controller_write == "verified":
         return t("safe_import.result.write_verified")
+    if audit.controller_write == "unknown":
+        return t("status.state.apply_unclear")
     if audit.controller_write == "sent":
         # "Sent" carries its reason when the apply flow recorded one: the
         # write burst was ACKed but read-back verification could not confirm
@@ -628,6 +638,6 @@ def _write_status_color(shell, audit):
         return shell.COLORS["error"]
     if audit.controller_write == "verified":
         return shell.COLORS["success"]
-    if audit.controller_write == "sent":
+    if audit.controller_write in ("sent", "unknown"):
         return shell.COLORS["warn"]
     return shell.COLORS["muted"]

@@ -33,7 +33,7 @@ def _fake_shell(result):
         _safe_import_result=result,
         _last_apply_result=None,
         rebuild_current_screen=lambda: None,
-        _record_settings_apply_result=lambda ok, message: None,
+        _record_settings_apply_result=lambda *_a, **_k: None,
         _refresh_footer_profile_combo=lambda selected_name=None: None,
         _sync_profile_apply_readback_details_action=lambda: None,
         _with_sensitivity_downgrade_notice=lambda message, applied: message,

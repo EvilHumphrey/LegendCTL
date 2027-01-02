@@ -15,9 +15,7 @@ Coverage:
 - ``tick_trust_ritual_card`` fade-out: card is hidden once the autofade
   threshold elapses (driven by an explicit ``now=`` to avoid sleeping).
 - Dismiss button callback hides the card immediately.
-- ``AppShell._maybe_capture_first_readable_connect`` invokes
-  ``show_trust_ritual_card`` AFTER ``first_readable_connect`` actually
-  fires (RP capture succeeded) — gating with the RP session set.
+- The first read shows the card once its restore point is saved, and only then.
 - i18n parity: en + zh-CN both define the same ``trust_ritual.*`` keys.
 - Forbidden-phrase extension: trust_ritual.* keys do not use any of the
   blocked "factory backup" vocabulary.
@@ -39,7 +37,7 @@ from unittest.mock import MagicMock
 import dearpygui.dearpygui as dpg
 
 from tests.r2_shell_test_helpers import make_shell
-from zd_app import i18n
+from tests.test_apply_changes import ZD, Controller, start
 from zd_app.i18n import set_locale, t
 from zd_app.storage.restore_point_models import (
     DeviceIdentity,
@@ -100,9 +98,8 @@ class _RecordingService:
         *,
         title=None,
         device_identity=None,
-        fresh_read_max_age_s: float = 30.0,
-        cached_snapshot=None,
-        cached_snapshot_ts=None,
+        reuse_identical=False,
+        presence_guard=None,
     ):
         self._counter += 1
         self.captures.append(trigger.type)
@@ -126,7 +123,7 @@ def _make_shell_for_card(*, locale: str = "en"):
 
     set_locale(locale)
     shell = make_shell(
-        settings_service=MagicMock(),
+        settings_service=Controller(start()),
         restore_point_service=_RecordingService(),
     )
     shell._dpg_context_ready = True
@@ -135,6 +132,8 @@ def _make_shell_for_card(*, locale: str = "en"):
     # .get(...) so the widget's accent / muted lookups stay safe.
     if not hasattr(shell, "COLORS") or shell.COLORS is None:
         shell.COLORS = {}
+    shell.device_service.state.connection_state = "connected"
+    shell.device_service.state.device_class = ZD
     shell.device_service.state.connection_mode = "USB"
     shell.device_service.state.product_name = "ZD Ultimate Legend"
     shell.device_service.state.active_onboard_profile = 1
@@ -323,13 +322,7 @@ class OncePerSessionGateTests(unittest.TestCase):
 
 
 class FirstReadableConnectIntegrationTests(unittest.TestCase):
-    """``_maybe_capture_first_readable_connect`` triggers the trust ritual.
-
-    The shell's first_readable_connect helper is the only public entry
-    point that should drive the trust ritual; verifying integration here
-    means a future refactor that moves the hook elsewhere can't silently
-    drop the card.
-    """
+    """The card comes with the first read that got a restore point."""
 
     def setUp(self) -> None:
         set_locale("en")
@@ -344,32 +337,29 @@ class FirstReadableConnectIntegrationTests(unittest.TestCase):
 
     def test_first_connect_fires_trust_ritual_once(self) -> None:
         shell = _make_shell_for_card()
-        # _current_device_identity reads from device_service.state; the
-        # helper expects product_name + firmware_version to land in the
-        # right places.
         shell.device_service.state.product_name = "ZD Ultimate Legend"
         shell.device_service.state.firmware_version = "1.18"
 
-        shell._maybe_capture_first_readable_connect()
+        shell.refresh_from_controller()
         self.assertTrue(trust_ritual.trust_ritual_is_visible(shell))
 
-        # Second call for the same product_string: gate suppresses both
-        # the RP capture and the trust ritual re-render.
+        # Another read of the same controller saves no second restore point and
+        # doesn't show the card again.
         trust_ritual.dismiss_trust_ritual_card(shell)
-        shell._maybe_capture_first_readable_connect()
+        shell.refresh_from_controller()
         self.assertFalse(trust_ritual.trust_ritual_is_visible(shell))
+        self.assertEqual(shell.restore_point_service.captures, ["first_readable_connect"])
 
     def test_trust_ritual_not_shown_when_rp_capture_fails(self) -> None:
-        # If the RP capture path can't even successfully snapshot the
-        # device, the trust statement is premature — no card. Mimic that
-        # by forcing ``capture`` to return None.
+        # Without a restore point the statement would be premature.
         shell = _make_shell_for_card()
         shell.device_service.state.product_name = "ZD Ultimate Legend"
         shell.device_service.state.firmware_version = "1.18"
         shell.restore_point_service.capture = MagicMock(return_value=None)
 
-        shell._maybe_capture_first_readable_connect()
+        shell.refresh_from_controller()
         self.assertFalse(trust_ritual.trust_ritual_is_visible(shell))
+        shell.restore_point_service.capture.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -492,12 +482,10 @@ class RunStartupSequenceIntegrationTests(unittest.TestCase):
     """End-to-end: the real ``AppShell.run()`` ordering renders exactly once.
 
     Mimics the startup sequence:
-      1. (synthetic) first_readable_connect fires before DPG is ready.
+      1. The first read is done before DPG is ready.
       2. ``_dpg_context_ready = True`` is flipped.
       3. ``drain_pending_trust_ritual`` is called (the new wiring).
-      4. The post-DPG ``refresh_from_controller`` fires
-         ``_maybe_capture_first_readable_connect`` again with the same
-         identity.
+      4. The same controller is read again.
 
     Expected: one visible card, the per-session gate suppresses the
     redundant post-DPG attempt, ``rendered_keys`` has exactly one entry.
@@ -519,11 +507,9 @@ class RunStartupSequenceIntegrationTests(unittest.TestCase):
         shell.device_service.state.product_name = "ZD Ultimate Legend"
         shell.device_service.state.firmware_version = "1.18"
 
-        # Step 1: pre-DPG first_readable_connect. The shell's helper
-        # already wraps show in try/except, so even with the new
-        # deferral the gate doesn't advance and pending_render is set.
+        # Step 1: read before DPG is ready; the card waits.
         shell._dpg_context_ready = False
-        shell._maybe_capture_first_readable_connect()
+        shell.refresh_from_controller()
         self.assertFalse(trust_ritual.trust_ritual_is_visible(shell))
         self.assertIsNotNone(shell._trust_ritual_state.pending_render)
 
@@ -533,10 +519,9 @@ class RunStartupSequenceIntegrationTests(unittest.TestCase):
         self.assertTrue(trust_ritual.trust_ritual_is_visible(shell))
         self.assertEqual(len(shell._trust_ritual_state.rendered_keys), 1)
 
-        # Step 4: post-DPG refresh_from_controller fires the helper
-        # again — the RP-set + trust-ritual-set BOTH gate.
+        # Step 4: another read doesn't bring it back.
         trust_ritual.dismiss_trust_ritual_card(shell)
-        shell._maybe_capture_first_readable_connect()
+        shell.refresh_from_controller()
         self.assertFalse(trust_ritual.trust_ritual_is_visible(shell))
         self.assertEqual(len(shell._trust_ritual_state.rendered_keys), 1)
 

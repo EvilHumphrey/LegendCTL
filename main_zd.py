@@ -27,6 +27,7 @@ import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from zd_app.i18n import set_locale, t
 from zd_app.services import crash_reporter
 from zd_app.services.device_service import DeviceService
 from zd_app.services.diagnostics_service import DiagnosticsService
@@ -36,14 +37,17 @@ from zd_app.services.logging_setup import (
     begin_startup_logging,
     shutdown_file_logging,
 )
-from zd_app.services.profile_service import ProfileService
 from zd_app.services.settings_service import SettingsService, SetPollingRateOutcome
 from zd_app.services.diagnostic_bundle import DiagnosticBundleService
+from zd_app.services.single_copy import SingleCopy, say_it_does_not_answer
 from zd_app.services.module_passport import ModulePassportService
 from zd_app.services.wear_ledger import WearLedgerService
-from zd_app.storage.last_applied_store import LastAppliedStore
-from zd_app.storage.profile_store import ProfileStore
-from zd_app.storage.settings_store import SettingsStore, initialize_user_data_dir
+from zd_app.storage.settings_store import (
+    SettingsStore,
+    _default_user_data_dir,
+    initialize_user_data_dir,
+    saved_language,
+)
 from zd_app.storage.wrapper_profile_store import WrapperProfileStore
 from zd_app.ui.app_shell import AppShell, threaded_hid_executor
 
@@ -67,6 +71,8 @@ def _settings_service_watchdog(
 ) -> None:
     """Retry SettingsService.start() until a controller appears."""
 
+    # Before it connects to anything.
+    shell.show_our_controller_to(settings_service)
     while not stop_event.wait(retry_interval):
         if shell.settings_service is not None:
             continue
@@ -81,6 +87,23 @@ def main() -> int:
         level=logging.INFO,
         format=LOG_FORMAT,
     )
+    # Before anything reads or writes the data folder or the controller.
+    single_copy = SingleCopy(_default_user_data_dir())
+    try:
+        claim = single_copy.claim()
+        if claim == "ours":
+            return _run(single_copy)
+        logger.info("LegendCTL is already running: %s", claim)
+        if claim != "shown":
+            # Only a look at the language: the folder is the other copy's.
+            set_locale(saved_language(_default_user_data_dir() / "settings.json"))
+            say_it_does_not_answer(t(f"single_copy.{claim}"), t("app.window_title"))
+        return 0
+    finally:
+        single_copy.close()
+
+
+def _run(single_copy: SingleCopy) -> int:
     # Buffer early startup records in memory until settings_store.load()
     # tells us whether file logging is enabled (Off/Quiet/Normal/Verbose).
     # When Off, logs/ is never created and nothing is written to zd_wrapper.log.
@@ -121,22 +144,16 @@ def main() -> int:
         diagnostic_bundle_service = DiagnosticBundleService(
             base_dir=user_data_dir / "diagnostic_bundles",
             module_passport_service=module_passport_service,
-            health_report_dir=user_data_dir / "health_reports",
             wear_ledger=wear_ledger_service,
             app_data_dir=user_data_dir,
         )
 
         app = AppShell(
             device_service=DeviceService(),
-            profile_service=ProfileService(ProfileStore()),
             diagnostics_service=DiagnosticsService(),
             settings_store=settings_store,
             settings_service=settings_service_for_ui,
             wrapper_profile_store=WrapperProfileStore(),
-            # Device-vs-Profile Phase 2: the apply pipeline records what it
-            # last sent here; tests construct AppShell without this store and
-            # the recording hooks stay no-ops.
-            last_applied_store=LastAppliedStore(),
             wear_ledger_service=wear_ledger_service,
             module_passport_service=module_passport_service,
             diagnostic_bundle_service=diagnostic_bundle_service,
@@ -145,6 +162,7 @@ def main() -> int:
             # animating; tests construct AppShell without an executor and get
             # the synchronous inline behavior.
             hid_executor=threaded_hid_executor,
+            show_if_asked=single_copy.show_if_asked,
         )
         stop_event = threading.Event()
         watchdog = None

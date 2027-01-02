@@ -6,8 +6,6 @@ Exercises:
   does, and tolerates corrupted JSON without raising.
 - ``assign`` persists a fresh passport, archives any prior one, sanitises
   the module_id, refuses empty IDs, and emits a wear_ledger event.
-- ``append_fingerprint`` updates the side's history, refuses cross-side
-  fingerprints, refuses when no passport exists, emits wear_ledger event.
 - ``update_notes`` rewrites the notes field, no-ops when text is unchanged,
   emits wear_ledger event only on real change.
 - ``list_archive`` reads archived passports newest-first, skips corrupted
@@ -22,6 +20,7 @@ import json
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
@@ -30,17 +29,11 @@ from unittest import mock
 from zd_app.services.module_passport import (
     ARCHIVE_DIRNAME,
     ModulePassportService,
-    TREND_STATUS_DRIFTING,
-    TREND_STATUS_INSUFFICIENT,
-    TREND_STATUS_INVESTIGATE,
-    TREND_STATUS_STABLE,
 )
 from zd_app.services.wear_ledger import WearLedgerService
 from zd_app.services.wear_ledger.models import (
     MODULE_ASSIGNED,
-    MODULE_CHARACTERIZED,
     MODULE_NOTES_UPDATED,
-    MODULE_TREND_FLAGGED,
 )
 from zd_app.services.module_passport.service import MAX_PASSPORT_BYTES
 from zd_app.storage._import_guards import MAX_IMPORT_BYTES
@@ -179,8 +172,8 @@ class AssignTests(BaseServiceTestCase):
     def test_assign_archives_history_intact(self) -> None:
         passport = self.service.assign(SIDE_LEFT, "STOCK")
         assert passport is not None
-        self.service.append_fingerprint(SIDE_LEFT, _fingerprint())
-        self.service.append_fingerprint(SIDE_LEFT, _fingerprint(overall_status=STATUS_WATCH))
+        old = (_fingerprint(), _fingerprint(overall_status=STATUS_WATCH))
+        self.service._persist(replace(passport, fingerprints=old))
         self.service.assign(SIDE_LEFT, "NEW")
         archived_paths = list(self.service.archive_dir.glob("left_STOCK_*"))
         self.assertEqual(len(archived_paths), 1)
@@ -254,41 +247,35 @@ class AssignTests(BaseServiceTestCase):
         self.assertEqual(latest.details["replaced_module_id"], "STOCK_LEFT")
 
 
-class AppendFingerprintTests(BaseServiceTestCase):
-    def test_append_returns_none_when_no_active_passport(self) -> None:
-        result = self.service.append_fingerprint(SIDE_LEFT, _fingerprint())
-        self.assertIsNone(result)
+class AssignOverUnreadableTests(BaseServiceTestCase):
+    def test_the_unreadable_record_is_kept(self) -> None:
+        path = self.service.path_for(SIDE_LEFT)
+        for damaged in (b"{half a record", b'{"side": "left", "schema_version": null}',
+                        b'{"side": "left", "module_id": "A", "assigned_at_utc": "x",'
+                        b' "schema_version": 1e999}'):
+            with self.subTest(damaged=damaged):
+                path.write_bytes(damaged)
+                self.assertIsNotNone(self.service.assign(SIDE_LEFT, "NEW"))
+                (kept,) = self.service.archive_dir.glob("*.bad")
+                self.assertEqual(kept.read_bytes(), damaged)
+                self.assertEqual(self.service.list_archive(), [])
+                kept.unlink()
 
-    def test_append_records_fingerprint(self) -> None:
-        self.service.assign(SIDE_LEFT, "STOCK")
-        fp = _fingerprint()
-        updated = self.service.append_fingerprint(SIDE_LEFT, fp)
-        assert updated is not None
-        self.assertEqual(updated.fingerprints, (fp,))
-        reread = self.service.get(SIDE_LEFT)
-        assert reread is not None
-        self.assertEqual(reread.fingerprints, (fp,))
+    def test_a_record_that_cannot_be_reached_is_not_taken_as_missing(self) -> None:
+        self.service.assign(SIDE_LEFT, "OLD")
+        path = self.service.path_for(SIDE_LEFT)
+        before = path.read_bytes()
+        with mock.patch.object(Path, "exists", return_value=False):
+            self.assertIsNotNone(self.service.assign(SIDE_LEFT, "NEW"))
+        (kept,) = self.service.archive_dir.glob("*.bad")
+        self.assertEqual(kept.read_bytes(), before)
 
-    def test_append_refuses_cross_side(self) -> None:
-        self.service.assign(SIDE_LEFT, "STOCK_LEFT")
-        wrong = _fingerprint(side=SIDE_RIGHT)
-        self.assertIsNone(self.service.append_fingerprint(SIDE_LEFT, wrong))
-
-    def test_append_emits_wear_ledger_event(self) -> None:
-        self.service.assign(SIDE_LEFT, "STOCK")
-        self.service.append_fingerprint(
-            SIDE_LEFT, _fingerprint(overall_status=STATUS_WATCH)
-        )
-        events = self.ledger.read_events(event_types=[MODULE_CHARACTERIZED])
-        self.assertEqual(len(events), 1)
-        details = dict(events[0].details)
-        self.assertEqual(details["side"], SIDE_LEFT)
-        self.assertEqual(details["module_id"], "STOCK")
-        self.assertEqual(details["overall_status"], STATUS_WATCH)
-        self.assertEqual(details["duration_ms"], 60_000)
-        self.assertEqual(details["samples_count"], 12_000)
-        self.assertIn("noise_floor_percent", details)
-        self.assertIn("bitness_observed", details)
+    def test_nothing_is_replaced_when_it_cannot_be_kept(self) -> None:
+        path = self.service.path_for(SIDE_LEFT)
+        path.write_bytes(b"{half a record")
+        with mock.patch("builtins.open", side_effect=PermissionError("locked")):
+            self.assertIsNone(self.service.assign(SIDE_LEFT, "NEW"))
+        self.assertEqual(path.read_bytes(), b"{half a record")
 
 
 class UpdateNotesTests(BaseServiceTestCase):
@@ -473,10 +460,6 @@ class SideValidationTests(BaseServiceTestCase):
         with self.assertRaises(ValueError):
             self.service.assign("middle", "ID")
 
-    def test_append_rejects_unknown_side(self) -> None:
-        with self.assertRaises(ValueError):
-            self.service.append_fingerprint("middle", _fingerprint())
-
     def test_update_notes_rejects_unknown_side(self) -> None:
         with self.assertRaises(ValueError):
             self.service.update_notes("middle", "x")
@@ -535,162 +518,6 @@ class IsolationTests(BaseServiceTestCase):
         self.assertEqual(r_pass.module_id, "R_ID")
 
 
-# ---------------------------------------------------------------------------
-# Trend integration — compute_passport_trend + module_trend_flagged event
-# ---------------------------------------------------------------------------
-
-
-def _trend_fingerprint(
-    *,
-    day_offset: float,
-    base_ts: datetime = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
-    side: str = SIDE_LEFT,
-    noise_floor_percent: float = 1.0,
-    samples_count: int = 12_000,
-) -> ModuleFingerprint:
-    """Build a fingerprint at ``base_ts + day_offset`` days, otherwise standard."""
-
-    ts = base_ts + timedelta(days=day_offset)
-    return ModuleFingerprint(
-        timestamp_utc=ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        side=side,
-        duration_ms=60_000,
-        samples_count=samples_count,
-        noise_floor_percent=noise_floor_percent,
-        centering_offset_x=0.2,
-        centering_offset_y=-0.1,
-        circularity_coverage_percent=0.97,
-        outer_deadzone_min_axis=96.0,
-        outer_deadzone_max_axis=99.0,
-        asymmetry_score=0.04,
-        bitness_observed=128,
-        tremor_metric=0.18,
-        linearity_score=0.05,
-        overall_status=STATUS_GOOD,
-        notes=None,
-    )
-
-
-class ComputePassportTrendTests(BaseServiceTestCase):
-    def test_returns_none_when_no_passport(self) -> None:
-        self.assertIsNone(self.service.compute_passport_trend(SIDE_LEFT))
-
-    def test_returns_insufficient_for_empty_passport(self) -> None:
-        self.service.assign(SIDE_LEFT, "STOCK")
-        summary = self.service.compute_passport_trend(SIDE_LEFT)
-        self.assertIsNotNone(summary)
-        assert summary is not None
-        self.assertEqual(summary.status, TREND_STATUS_INSUFFICIENT)
-
-    def test_returns_insufficient_for_single_fingerprint(self) -> None:
-        self.service.assign(SIDE_LEFT, "STOCK")
-        self.service.append_fingerprint(
-            SIDE_LEFT, _trend_fingerprint(day_offset=0.0)
-        )
-        summary = self.service.compute_passport_trend(SIDE_LEFT)
-        assert summary is not None
-        self.assertEqual(summary.status, TREND_STATUS_INSUFFICIENT)
-
-    def test_drifting_detected_across_span(self) -> None:
-        # 8 fingerprints, 1-day spaced, noise_floor up 0.01 per day —
-        # long runway → drifting (not investigate).
-        self.service.assign(SIDE_LEFT, "STOCK")
-        for i in range(8):
-            self.service.append_fingerprint(
-                SIDE_LEFT,
-                _trend_fingerprint(
-                    day_offset=float(i), noise_floor_percent=1.0 + 0.01 * i
-                ),
-            )
-        summary = self.service.compute_passport_trend(SIDE_LEFT)
-        assert summary is not None
-        self.assertEqual(summary.status, TREND_STATUS_DRIFTING)
-
-    def test_rejects_invalid_side(self) -> None:
-        with self.assertRaises(ValueError):
-            self.service.compute_passport_trend("middle")
-
-
-class TrendFlaggedEventTests(BaseServiceTestCase):
-    def test_no_event_on_first_fingerprint(self) -> None:
-        # Pre + post both land at insufficient_data → no flip → no event.
-        self.service.assign(SIDE_LEFT, "STOCK")
-        self.service.append_fingerprint(
-            SIDE_LEFT, _trend_fingerprint(day_offset=0.0)
-        )
-        events = self.ledger.read_events(event_types=[MODULE_TREND_FLAGGED])
-        self.assertEqual(events, [])
-
-    def test_event_fires_on_status_flip_to_drifting(self) -> None:
-        # Append 8 fingerprints across 7+ days with a mild upward trend.
-        # The first 3 stay insufficient; somewhere along the way the status
-        # flips to drifting and the event fires exactly once.
-        self.service.assign(SIDE_LEFT, "STOCK")
-        for i in range(8):
-            self.service.append_fingerprint(
-                SIDE_LEFT,
-                _trend_fingerprint(
-                    day_offset=float(i), noise_floor_percent=1.0 + 0.01 * i
-                ),
-            )
-        events = self.ledger.read_events(event_types=[MODULE_TREND_FLAGGED])
-        # Exactly one flip event (insufficient → drifting). Subsequent
-        # appends keep status at drifting so no re-fire.
-        self.assertEqual(len(events), 1)
-        details = dict(events[0].details)
-        self.assertEqual(details["side"], SIDE_LEFT)
-        self.assertEqual(details["module_id"], "STOCK")
-        self.assertEqual(details["new_status"], TREND_STATUS_DRIFTING)
-        self.assertIn("attention_metrics", details)
-        self.assertIn("noise_floor", details["attention_metrics"])
-
-    def test_no_event_on_status_improvement(self) -> None:
-        # Push to drifting, then add a final fingerprint that keeps things
-        # in the drifting band. The "stable → drifting" flip is what emits,
-        # NOT improvement back the other direction.
-        self.service.assign(SIDE_LEFT, "STOCK")
-        for i in range(8):
-            self.service.append_fingerprint(
-                SIDE_LEFT,
-                _trend_fingerprint(
-                    day_offset=float(i), noise_floor_percent=1.0 + 0.01 * i
-                ),
-            )
-        flip_events = self.ledger.read_events(event_types=[MODULE_TREND_FLAGGED])
-        self.assertEqual(len(flip_events), 1)
-        # Append more fingerprints keeping the same trend slope — status
-        # remains drifting, no additional events emitted.
-        for i in range(8, 12):
-            self.service.append_fingerprint(
-                SIDE_LEFT,
-                _trend_fingerprint(
-                    day_offset=float(i), noise_floor_percent=1.0 + 0.01 * i
-                ),
-            )
-        after_events = self.ledger.read_events(event_types=[MODULE_TREND_FLAGGED])
-        self.assertEqual(len(after_events), 1)
-
-    def test_event_details_include_previous_and_new_status(self) -> None:
-        self.service.assign(SIDE_LEFT, "STOCK")
-        for i in range(8):
-            self.service.append_fingerprint(
-                SIDE_LEFT,
-                _trend_fingerprint(
-                    day_offset=float(i), noise_floor_percent=1.0 + 0.01 * i
-                ),
-            )
-        events = self.ledger.read_events(event_types=[MODULE_TREND_FLAGGED])
-        self.assertEqual(len(events), 1)
-        details = dict(events[0].details)
-        # First flip is insufficient_data → drifting since N had to reach
-        # the confidence floor before the trend could fire.
-        self.assertIn(
-            details["previous_status"],
-            (TREND_STATUS_INSUFFICIENT, TREND_STATUS_STABLE),
-        )
-        self.assertEqual(details["new_status"], TREND_STATUS_DRIFTING)
-
-
 class GuardedJsonReadTests(BaseServiceTestCase):
     """P5 [G4]: passport reads go through read_guarded_json, so a deeply nested
     or oversize local/tampered file is skipped instead of raising RecursionError
@@ -712,6 +539,19 @@ class GuardedJsonReadTests(BaseServiceTestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(self._DEEP, encoding="utf-8")
         self.assertIsNone(self.service.get(SIDE_LEFT))  # must not raise
+
+    def test_a_record_too_large_to_read_again_is_not_written(self) -> None:
+        self.assertIsNotNone(self.service.assign("left", "M", "é" * 50))
+        path = self.service.path_for("left")
+        before = path.read_bytes()
+        for room, written in ((0, False), (40, True)):
+            with mock.patch(
+                "zd_app.services.module_passport.service.MAX_PASSPORT_BYTES", len(before) + room
+            ):
+                done = self.service.update_details("left", "M, longer", "é" * 50)
+                self.assertEqual(done is not None, written)
+                self.assertEqual(path.read_bytes() != before, written)
+                self.assertIsNotNone(self.service.get("left"))
 
     def test_get_tolerates_oversize_file(self) -> None:
         path = self.service.path_for(SIDE_LEFT)
@@ -805,7 +645,6 @@ class PassportReadCapTests(BaseServiceTestCase):
         bundle = DiagnosticBundleService(
             base_dir=self.base / "bundles",
             module_passport_service=self.service,
-            health_report_dir=self.base / "health_reports",
             wear_ledger=self.ledger,
             app_data_dir=self.base,
             utc_now=self.clock,

@@ -12,12 +12,6 @@ from zd_app.services.settings_service import (
     BUTTON_BINDING_READ_ATTEMPTS,
     BUTTON_BINDING_READ_RETRY_DELAY_S,
     BUTTON_BINDING_SUBCOMMAND,
-    BACK_PADDLE_DEFAULT_CYCLE_MS,
-    BACK_PADDLE_DEFAULT_DURATION_MS,
-    BACK_PADDLE_EVENT_INDEX_BINDING,
-    BACK_PADDLE_EVENT_INDEX_TERMINATOR,
-    BACK_PADDLE_SUBCOMMAND,
-    BACK_PADDLE_UNBOUND_FLAG,
     CAPTURED_A_TO_B_MAPPING,
     CATEGORY_BACK_PADDLE_BINDING,
     CATEGORY_BUTTON_BINDING,
@@ -1934,7 +1928,7 @@ class TestSettingsServiceLifecycle(unittest.TestCase):
 
         self.assertEqual(service.start(), SetPollingRateOutcome.OPEN_FAILED)
         self.assertFalse(service.is_started)
-        self.assertEqual(service.target_path, _FAKE_PATH)
+        self.assertIsNone(service.target_path)
 
 
 class TestSetPollingRate(unittest.TestCase):
@@ -2141,7 +2135,7 @@ class TestPollingRateKeepsTheOtherRates(unittest.TestCase):
                 rec = _Recorder(read_results=[failure] * 9)
                 service = _make_service(rec, polling_read=False)
                 result = service.set_polling_rate(PollingRate.HZ_2000)
-                self.assertEqual(result.outcome, SetPollingRateOutcome.WRITE_FAILED)
+                self.assertEqual(result.outcome, SetPollingRateOutcome.NOT_SENT)
                 self.assertIsNone(result.payload_hex)
                 self.assertEqual(self._sent(rec), [])
 
@@ -2200,7 +2194,7 @@ class TestPollingRateKeepsTheOtherRates(unittest.TestCase):
 
                     self.assertTrue(swapped)
                     self.assertEqual(service.target_path, other)
-                    self.assertEqual(result.outcome, SetPollingRateOutcome.WRITE_FAILED)
+                    self.assertEqual(result.outcome, SetPollingRateOutcome.NOT_SENT)
                     self.assertEqual(self._sent(rec), [])
 
     def test_a_swap_during_the_first_read_sends_nothing(self) -> None:
@@ -2218,7 +2212,7 @@ class TestPollingRateKeepsTheOtherRates(unittest.TestCase):
             result = service.set_polling_rate(PollingRate.HZ_2000)
 
         self.assertIsNotNone(service._polling_rate_suffix)  # The new controller's own.
-        self.assertEqual(result.outcome, SetPollingRateOutcome.WRITE_FAILED)
+        self.assertEqual(result.outcome, SetPollingRateOutcome.NOT_SENT)
         self.assertEqual(self._sent(rec), [])
 
     def test_refuses_a_malformed_suffix(self) -> None:
@@ -2315,6 +2309,60 @@ class TestGetPollingRate(unittest.TestCase):
         self.assertEqual(_io_events(rec.events)[1][1], _READ_WRITE_HANDLE)
         self.assertEqual(_io_events(rec.events)[4][1], 0x7171)
         self.assertEqual(_io_events(rec.events)[5][1], 0x7171)
+
+    def _with_queue(self, *waiting: bytes, flushes=True):
+        """A service whose controller answers 4,000 Hz, behind what's already waiting."""
+
+        queue = list(waiting)
+        rec = _Recorder()
+        service = _make_service(rec)
+
+        def write_file(handle: int, payload: bytes) -> tuple[bool, int, int]:
+            rec.events.append(("write_file", handle))
+            queue.append(
+                _make_read_response(
+                    category=CATEGORY_POLLING_RATE, value=PollingRate.HZ_4000.value
+                )
+            )
+            return True, 0, len(payload)
+
+        def flush_input(handle: int) -> bool:
+            rec.events.append(("flush_input", handle))
+            if flushes:
+                queue.clear()
+            return flushes
+
+        service._write_file = write_file
+        service._flush_input = flush_input
+        service._read_file = lambda _handle, _length, _timeout_ms: queue.pop(0)
+        return service, rec, queue
+
+    def test_an_answer_that_came_too_late_is_not_the_one_to_the_next_question(self) -> None:
+        late = _make_read_response(
+            category=CATEGORY_POLLING_RATE, value=PollingRate.HZ_1000.value
+        )
+        service, rec, queue = self._with_queue(late)
+        self.assertEqual(service.get_polling_rate(), PollingRate.HZ_4000)
+        self.assertEqual(queue, [])
+        self.assertEqual(
+            _io_events(rec.events)[-2:],
+            [("flush_input", _READ_WRITE_HANDLE), ("write_file", _READ_WRITE_HANDLE)],
+        )
+
+    def test_it_asks_even_if_old_answers_could_not_be_dropped(self) -> None:
+        service, _rec, _queue = self._with_queue(flushes=False)
+        self.assertEqual(service.get_polling_rate(), PollingRate.HZ_4000)
+
+    def test_only_a_question_drops_what_came_in(self) -> None:
+        service, rec, _queue = self._with_queue()
+        service.set_polling_rate(PollingRate.HZ_4000)
+        self.assertNotIn("flush_input", [event[0] for event in rec.events])
+
+    def test_a_stand_in_reader_never_reaches_windows(self) -> None:
+        with mock.patch("zd_app.services.settings_service._default_flush_input") as flush:
+            _make_service(_Recorder()).get_polling_rate()
+            flush.assert_not_called()
+            self.assertIs(SettingsService()._flush_input, flush)
 
     def test_read_response_discards_stale_category_before_match(self) -> None:
         rec = _Recorder(read_results=[
@@ -2466,6 +2514,21 @@ class TestGetStepSize(unittest.TestCase):
             build_read_query_payload(CATEGORY_STEP_SIZE, STEP_SIZE_SUBCOMMAND),
         )
 
+    def test_it_counts_each_answer_that_differs_from_the_one_before(self) -> None:
+        def answer(category, value):
+            return _make_read_response(category=category, value=value)
+
+        service = _make_service(_Recorder(read_results=[
+            answer(CATEGORY_STEP_SIZE, 10), answer(CATEGORY_POLLING_RATE, 2),
+            answer(CATEGORY_STEP_SIZE, 10), answer(CATEGORY_STEP_SIZE, 11),
+            answer(CATEGORY_POLLING_RATE, 2), answer(CATEGORY_STEP_SIZE, 10),
+        ]))
+        seen = []
+        for read in ("step_size", "polling_rate", "step_size", "step_size", "polling_rate", "step_size"):
+            getattr(service, f"get_{read}")()
+            seen.append(service.answers_changed)
+        self.assertEqual(seen, [0, 0, 0, 1, 1, 2])
+
     def test_get_step_size_out_of_range_byte_returns_none(self) -> None:
         rec = _Recorder(read_results=[_make_read_response(
             category=CATEGORY_STEP_SIZE, value=0x00,
@@ -2531,19 +2594,19 @@ class TestQuietTimeBetweenSettings(unittest.TestCase):
 
     def test_paddle_frames_stay_together_but_paddles_are_kept_apart(self) -> None:
         service = self._service()
-        service.set_back_paddle_binding(MacroSlot.M1, ControllerButtonTarget.A)
-        service.set_back_paddle_binding(MacroSlot.M2, ControllerButtonTarget.B)
+        service.set_back_paddle_binding(MacroSlot.M1, BackPaddleBinding(ControllerButtonTarget.A))
+        service.set_back_paddle_binding(MacroSlot.M2, BackPaddleBinding(ControllerButtonTarget.B))
         gaps = self._gaps()
-        self.assertEqual(len(gaps), 3)
-        self.assertEqual((gaps[0], gaps[2]), (0, 0))
-        self.assertAlmostEqual(gaps[1], WRITE_QUIET_S)
+        self.assertEqual(len(gaps), 5)
+        self.assertEqual((gaps[:2], gaps[3:]), ([0, 0], [0, 0]))
+        self.assertAlmostEqual(gaps[2], WRITE_QUIET_S)
 
-    def test_a_repeated_paddle_pair_waits(self) -> None:
-        # The second frame fails twice, so the whole pair is sent again.
+    def test_repeated_paddle_frames_wait(self) -> None:
+        # The second frame fails twice, so all of it is sent again.
         service = self._service(fail=(1, 2))
-        result = service.set_back_paddle_binding(MacroSlot.M1, ControllerButtonTarget.A)
+        result = service.set_back_paddle_binding(MacroSlot.M1, BackPaddleBinding(ControllerButtonTarget.A))
         self.assertEqual(result.outcome, WriteOutcome.OK_WITH_RETRY)
-        self.assertEqual(len(self.sent), 5)
+        self.assertEqual(len(self.sent), 6)
         self.assertGreaterEqual(self.sent[3][1] - self.sent[0][2], WRITE_QUIET_S)
 
     def test_a_session_that_ends_during_the_wait_sends_nothing_more(self) -> None:
@@ -2572,7 +2635,7 @@ class TestQuietTimeBetweenSettings(unittest.TestCase):
         for gap in self._gaps():
             self.assertGreaterEqual(round(gap, 6), WRITE_QUIET_S)
 
-    def test_another_thread_cannot_split_a_paddle_pair(self) -> None:
+    def test_another_thread_cannot_split_up_a_paddle(self) -> None:
         service = self._service(write_takes=0.01)
         other = threading.Thread(target=service.set_step_size, args=(81,))
         send = service._write_file
@@ -2585,41 +2648,29 @@ class TestQuietTimeBetweenSettings(unittest.TestCase):
             return result
 
         service._write_file = write_file
-        service.set_back_paddle_binding(MacroSlot.M1, ControllerButtonTarget.A)
+        service.set_back_paddle_binding(MacroSlot.M1, BackPaddleBinding(ControllerButtonTarget.A))
         other.join(5)
-        self.assertEqual([entry[0] for entry in self.sent][2], CATEGORY_STEP_SIZE)
-        self.assertGreaterEqual(round(self._gaps()[1], 6), WRITE_QUIET_S)
+        self.assertEqual([entry[0] for entry in self.sent][3], CATEGORY_STEP_SIZE)
+        self.assertGreaterEqual(round(self._gaps()[2], 6), WRITE_QUIET_S)
 
-    def test_another_thread_waits_for_a_repeated_paddle_pair(self) -> None:
+    def test_another_thread_waits_for_a_repeated_paddle(self) -> None:
         # The second frame fails twice; nothing may come before the full resend.
         service = self._service(fail=(1, 2))
         other = threading.Thread(target=service.set_step_size, args=(81,))
         send = service._write_file
-        busy: list[bool] = []
 
         def write_file(handle, payload):
             result = send(handle, payload)
             if len(self.sent) == 3:
-
-                def reserve() -> None:
-                    with service.try_hold_setting_send() as held:
-                        busy.append(not held)
-
-                check = threading.Thread(target=reserve)
-                check.start()
-                check.join(5)
                 other.start()
                 other.join(0.2)
             return result
 
         service._write_file = write_file
-        service.set_back_paddle_binding(MacroSlot.M1, ControllerButtonTarget.A)
+        service.set_back_paddle_binding(MacroSlot.M1, BackPaddleBinding(ControllerButtonTarget.A))
         other.join(5)
-        self.assertEqual(len(self.sent), 6)
+        self.assertEqual(len(self.sent), 7)
         self.assertEqual(self.sent[-1][0], CATEGORY_STEP_SIZE)
-        self.assertEqual(busy, [True])
-        with service.try_hold_setting_send() as held:
-            self.assertTrue(held)
 
     def test_a_write_that_finishes_after_stop_still_starts_the_interval(self) -> None:
         service = self._service()
@@ -2795,11 +2846,8 @@ class TestSetStepSizeVerified(unittest.TestCase):
         self.assertEqual(result.outcome, SetStepSizeOutcome.OK)
         self.assertEqual(result.value, value)
 
-    def test_confirmed_mismatch_then_readback_raise_still_verify_failed(self) -> None:
-        # A CONFIRMED mismatch (read SUCCEEDED, showed the floor) on one attempt
-        # is real evidence the device rejected the write; a later read-back that
-        # raises must not erase it. With at least one confirmed mismatch in the
-        # run, the budget-exhausted result is VERIFY_FAILED, not a degraded OK.
+    def test_an_earlier_mismatch_says_nothing_about_the_last_try(self) -> None:
+        # It was sent again after that, so the last try is what counts.
         value = STEP_SIZE_VALUE_DEFAULT
         rec = _Recorder(
             read_results=[
@@ -2814,7 +2862,8 @@ class TestSetStepSizeVerified(unittest.TestCase):
         with self.assertLogs("zd_app.services.settings_service", level="WARNING"):
             result = service.set_step_size_verified(value, attempts=2)
 
-        self.assertEqual(result.outcome, SetStepSizeOutcome.VERIFY_FAILED)
+        self.assertEqual(result.outcome, SetStepSizeOutcome.OK)
+        self.assertTrue(result.verify_inconclusive)
         self.assertEqual(result.value, value)
 
     def test_verify_inconclusive_flag_distinguishes_read_failures_from_confirmation(self) -> None:
@@ -3040,11 +3089,8 @@ class TestSetZoneLightingVerified(unittest.TestCase):
             self._zone_set_writes(rec, self._ZONE, self._TARGET), attempts
         )
 
-    def test_confirmed_mismatch_then_readback_raise_still_verify_failed(self) -> None:
-        # A CONFIRMED mismatch (read SUCCEEDED, showed the prior on/FADE) on one
-        # attempt is real evidence the device rejected the write; a later read-back
-        # that raises must not erase it. With at least one confirmed mismatch in
-        # the run, the budget-exhausted result is VERIFY_FAILED, not a degraded OK.
+    def test_an_earlier_mismatch_says_nothing_about_the_last_try(self) -> None:
+        # It was sent again after that, so the last try is what counts.
         rec = _Recorder(
             read_results=[
                 _lighting_read_response(self._ZONE, self._PRIOR),
@@ -3058,7 +3104,8 @@ class TestSetZoneLightingVerified(unittest.TestCase):
                 self._ZONE, self._TARGET, attempts=2
             )
 
-        self.assertEqual(result.outcome, SetLightingOutcome.VERIFY_FAILED)
+        self.assertEqual(result.outcome, SetLightingOutcome.OK)
+        self.assertTrue(result.verify_inconclusive)
 
     def test_verify_inconclusive_flag_distinguishes_read_failures_from_confirmation(self) -> None:
         cases = (
@@ -4250,7 +4297,9 @@ class TestSupports8PointSensitivity(unittest.TestCase):
         )
         service = _make_service(rec)
 
+        self.assertIsNone(service.has_8point_sensitivity)
         self.assertTrue(service.supports_8point_sensitivity())
+        self.assertIs(service.has_8point_sensitivity, True)
         read_events = [e for e in rec.events if e[0] == "read_file"]
         self.assertEqual(len(read_events), 1)
 
@@ -4284,6 +4333,19 @@ class TestSupports8PointSensitivity(unittest.TestCase):
         self.assertFalse(service.supports_8point_sensitivity())
         read_events = [e for e in rec.events if e[0] == "read_file"]
         self.assertEqual(len(read_events), 2)
+
+    def test_it_does_not_ask_again_once_the_time_is_up(self) -> None:
+        good = _make_8point_read_response(SENSITIVITY_STICK_LEFT, _VERIFIED_LEFT_8POINT)
+        rec = _Recorder(read_results=[TimeoutError("no answer"), good])
+        service = _make_service(rec)
+        now = service._clock()
+        service._operation_local.read_deadline = now
+        with mock.patch.object(service, "_clock", return_value=now):
+            self.assertFalse(service.supports_8point_sensitivity())
+        self.assertEqual(len([e for e in rec.events if e[0] == "read_file"]), 1)
+        # That says nothing about the controller, so the next read finds out.
+        del service._operation_local.read_deadline
+        self.assertTrue(service.supports_8point_sensitivity())
 
     def test_first_miss_second_hit_is_capable_and_cached(self) -> None:
         rec = _Recorder(
@@ -4519,9 +4581,9 @@ class _SnapshotProbe(SettingsService):
         self.calls.append(("get_motion_settings",))
         return self.motion_result
 
-    def get_all_back_paddle_bindings(self) -> dict[MacroSlot, BackPaddleBinding]:
-        self.calls.append(("get_all_back_paddle_bindings",))
-        return self.back_paddle_results
+    def get_back_paddle_binding(self, slot: MacroSlot) -> BackPaddleBinding | None:
+        self.calls.append(("get_back_paddle_binding", slot))
+        return self.back_paddle_results.get(slot)
 
     def get_step_size(self) -> int | None:
         self.calls.append(("get_step_size",))
@@ -4529,6 +4591,7 @@ class _SnapshotProbe(SettingsService):
 
     def supports_8point_sensitivity(self) -> bool:
         self.calls.append(("supports_8point_sensitivity",))
+        self._supports_8point = self.supports_8point_result
         return self.supports_8point_result
 
     def get_sensitivity_curve_8point(self, stick, *, timeout_ms=None):
@@ -4555,8 +4618,8 @@ class TestGetAllSettings(unittest.TestCase):
             *[("get_button_binding", slot) for slot in ButtonSlot],
             *[("get_zone_lighting", zone) for zone in LightingZone],
             ("get_motion_settings",),
-            ("get_all_back_paddle_bindings",),
             ("get_step_size",),
+            *[("get_back_paddle_binding", slot) for slot in MacroSlot],
         ]
         self.assertEqual(service.calls, expected_calls)
 
@@ -4581,6 +4644,22 @@ class TestGetAllSettings(unittest.TestCase):
         self.assertEqual(snapshot.step_size, service.step_size_result)
         self.assertEqual(len(snapshot.button_bindings), len(ButtonSlot))
         self.assertEqual(len(snapshot.lighting_zones), len(LightingZone))
+
+    def test_a_rough_copy_of_an_unread_8_point_curve_is_left_out(self) -> None:
+        # It would be saved with a profile or restore point, and sent over the real one.
+        service = _SnapshotProbe()
+        service.supports_8point_result = True
+        service.sensitivity_8point_results = {SENSITIVITY_STICK_LEFT: _VERIFIED_LEFT_8POINT}
+        snapshot = service.get_all_settings()
+        self.assertEqual(snapshot.sensitivity_left, service.sensitivity_result[0])
+        self.assertEqual(snapshot.sensitivity_left_8point, _VERIFIED_LEFT_8POINT)
+        self.assertIsNone(snapshot.sensitivity_right)
+        self.assertIsNone(snapshot.sensitivity_right_8point)
+        # The same when the time was up before the controller said which kind it has.
+        service = _SnapshotProbe()
+        service.supports_8point_sensitivity = lambda: False
+        snapshot = service.get_all_settings()
+        self.assertEqual((snapshot.sensitivity_left, snapshot.sensitivity_right), (None, None))
 
     def test_get_all_settings_partial_failures_recover(self) -> None:
         service = _SnapshotProbe()
@@ -4720,8 +4799,8 @@ def _happy_path_read_frames() -> list[bytes]:
     """One valid response frame per ``get_all_settings`` read, in issue order,
     for an 8-point-capable device: polling, vibration, deadzones, inversion,
     3-point sensitivity, 8-point probe (LEFT), 8-point LEFT, 8-point RIGHT,
-    triggers, 16 button slots, 3 lighting zones, motion, step size = 30 frames
-    (back paddles never issue a read).
+    triggers, 16 button slots, 3 lighting zones, motion, step size, 8 extra
+    buttons that do nothing = 38 frames.
     """
 
     eight_point_pairs: list[int] = []
@@ -4788,6 +4867,8 @@ def _happy_path_read_frames() -> list[bytes]:
         )
     )
     frames.append(_frame(CATEGORY_STEP_SIZE, [STEP_SIZE_VALUE_DEFAULT]))
+    for extra in MacroSlot:
+        frames.append(_frame(CATEGORY_BACK_PADDLE_BINDING, [extra.value]))
     return frames
 
 
@@ -4836,24 +4917,39 @@ class TestGetAllSettingsBatchReadBudget(unittest.TestCase):
         self.assertGreater(service.last_read_skipped_fields, 0)
         # Exactly one budget warning for the whole batch.
         self.assertEqual(len(cm.records), 1)
-        self.assertIn("batch read budget (8.0s) exhausted", cm.output[0])
+        self.assertIn("(budget 8.0s)", cm.output[0])
         self.assertIn("remaining fields unread", cm.output[0])
+
+    def test_curves_it_had_no_time_to_ask_about_count_as_unread(self) -> None:
+        counts = []
+        for answers in (4, 5):
+            # The next question after these isn't answered before the time is up.
+            frames = [*_happy_path_read_frames()[:answers], TimeoutError("no answer")]
+            rec = _Recorder(read_results=frames)
+            reads = lambda rec=rec: sum(1 for e in rec.events if e[0] == "read_file")
+            service = _make_service_with_clock(
+                rec, lambda: 10_000.0 if reads() > answers else 0.0
+            )
+            with self.assertLogs("zd_app.services.settings_service", level="WARNING"):
+                service.get_all_settings()
+            self.assertEqual(reads(), answers + 1)
+            counts.append(service.last_read_skipped_fields)
+        # The 3-point curves are one setting, and the check for the 8-point ones comes next.
+        self.assertEqual(counts[0] - counts[1], 1)
 
     def test_healthy_timing_issues_every_getter_with_pre_change_read_count(
         self,
     ) -> None:
         # B2: a trivially advancing clock (the recorder's default 1ms step)
-        # never trips the budget, and the HID traffic is identical to the
-        # pre-budget implementation: 30 reads / 30 writes were measured on
-        # these exact stubs at base 1d1d407 before the budget existed.
+        # never trips the budget, and every setting is asked about once.
         rec = _Recorder(read_results=_happy_path_read_frames())
         service = _make_service(rec)
 
         with self.assertNoLogs("zd_app.services.settings_service", level="WARNING"):
             snapshot = service.get_all_settings()
 
-        self.assertEqual(30, sum(1 for e in rec.events if e[0] == "read_file"))
-        self.assertEqual(30, sum(1 for e in rec.events if e[0] == "write_file"))
+        self.assertEqual(38, sum(1 for e in rec.events if e[0] == "read_file"))
+        self.assertEqual(38, sum(1 for e in rec.events if e[0] == "write_file"))
         # Every scripted frame consumed -> the read sequence itself (order and
         # count) matched the pre-change batch, not just the totals.
         self.assertEqual(rec.read_results, [])
@@ -4875,6 +4971,8 @@ class TestGetAllSettingsBatchReadBudget(unittest.TestCase):
         self.assertEqual(snapshot.step_size, STEP_SIZE_VALUE_DEFAULT)
         self.assertEqual(len(snapshot.button_bindings), len(ButtonSlot))
         self.assertEqual(len(snapshot.lighting_zones), len(LightingZone))
+        nothing = BackPaddleBinding(None)
+        self.assertEqual(snapshot.back_paddle_bindings, dict.fromkeys(MacroSlot, nothing))
 
     def test_budget_zero_or_negative_disables_the_cap(self) -> None:
         # B3: 0/negative budget = disabled. The clock leaps 10s per call --
@@ -4889,7 +4987,7 @@ class TestGetAllSettingsBatchReadBudget(unittest.TestCase):
                 snapshot = service.get_all_settings()
 
                 self.assertEqual(
-                    30, sum(1 for e in rec.events if e[0] == "read_file")
+                    38, sum(1 for e in rec.events if e[0] == "read_file")
                 )
                 self.assertEqual(rec.read_results, [])
                 self.assertEqual(len(snapshot.button_bindings), len(ButtonSlot))
@@ -4907,10 +5005,213 @@ class TestGetAllSettingsBatchReadBudget(unittest.TestCase):
         ) as cm:
             snapshot = service.get_all_settings()
 
-        self.assertLess(sum(1 for e in rec.events if e[0] == "read_file"), 30)
+        self.assertLess(sum(1 for e in rec.events if e[0] == "read_file"), 38)
         self.assertIsNone(snapshot.step_size)
         self.assertEqual(len(cm.records), 1)
-        self.assertIn("batch read budget", cm.output[0])
+        self.assertIn("(budget 8.0s)", cm.output[0])
+
+    def _service_with_silence(self, silences, frames=None):
+        """A service where the n-th call of a named getter gets no reply."""
+
+        rec = _Recorder(read_results=frames or _happy_path_read_frames())
+        service = _make_service(rec)
+        service.asked = []
+        for name in {name for name, _ in silences}:
+
+            def ask(*args, name=name, getter=getattr(service, name)):
+                service.asked.append(name)
+                if (name, service.asked.count(name)) in silences:
+                    raise TimeoutError("no reply")
+                return getter(*args)
+
+            setattr(service, name, ask)
+        return service
+
+    def test_one_missed_reply_is_asked_for_again(self) -> None:
+        # Polling rate comes first, so it's only asked again after vibration answers.
+        late_rate = _happy_path_read_frames()
+        late_rate[0], late_rate[1] = late_rate[1], late_rate[0]
+        for name, frames in (("get_polling_rate", late_rate), ("get_deadzones", None)):
+            with self.subTest(name):
+                service = self._service_with_silence({(name, 1)}, frames)
+                with self.assertLogs("zd_app.services.settings_service", level="WARNING"):
+                    snapshot = service.get_all_settings()
+                self.assertEqual(snapshot.polling_rate, PollingRate.HZ_8000)
+                self.assertEqual(snapshot.deadzones, StickDeadzones(1, 2, 3, 4))
+                self.assertEqual(snapshot.step_size, STEP_SIZE_VALUE_DEFAULT)
+                self.assertEqual(service.asked, [name, name])
+                self.assertEqual(service.last_read_skipped_fields, 0)
+
+    def test_a_setting_that_stays_silent_leaves_the_others_readable(self) -> None:
+        frames = _happy_path_read_frames()
+        del frames[2]  # the deadzones reply
+        service = self._service_with_silence(
+            {("get_deadzones", 1), ("get_deadzones", 2)}, frames
+        )
+        with self.assertLogs("zd_app.services.settings_service", level="WARNING"):
+            snapshot = service.get_all_settings()
+        self.assertIsNone(snapshot.deadzones)
+        self.assertIsNotNone(snapshot.axis_inversion_left)
+        self.assertEqual(len(snapshot.button_bindings), len(ButtonSlot))
+        self.assertEqual(snapshot.step_size, STEP_SIZE_VALUE_DEFAULT)
+        self.assertEqual(service.last_read_skipped_fields, 1)  # not a complete read
+
+    def test_a_missing_button_is_counted_as_unread(self) -> None:
+        service = _make_service(_Recorder(read_results=_happy_path_read_frames()))
+
+        def ask(slot):
+            if slot is ButtonSlot.B:
+                raise TimeoutError("no reply")
+            return ButtonMapping.controller_button(ControllerButtonTarget.A)
+
+        service.get_button_binding = ask
+        with self.assertLogs("zd_app.services.settings_service", level="WARNING"):
+            snapshot = service.get_all_settings()
+        self.assertEqual(set(ButtonSlot) - set(snapshot.button_bindings), {ButtonSlot.B})
+        self.assertEqual(service.last_read_skipped_fields, 1)
+
+    def test_a_button_it_gave_up_on_is_counted_as_unread(self) -> None:
+        service = _make_service(_Recorder(read_results=_happy_path_read_frames()))
+        service.get_button_binding = lambda slot: (
+            None
+            if slot is ButtonSlot.B
+            else ButtonMapping.controller_button(ControllerButtonTarget.A)
+        )
+        snapshot = service.get_all_settings()
+        self.assertNotIn(ButtonSlot.B, snapshot.button_bindings)
+        self.assertEqual(service.last_read_skipped_fields, 1)
+
+    def test_an_8_point_curve_without_a_reply_counts_as_silence(self) -> None:
+        # Its getter gives None instead of raising.
+        service = _make_service(_Recorder(read_results=_happy_path_read_frames()))
+        service.supports_8point_sensitivity = lambda: True
+        service.get_sensitivity_curve_8point = mock.MagicMock(return_value=None)
+        service.get_trigger_settings = mock.MagicMock()
+        with self.assertLogs("zd_app.services.settings_service", level="WARNING"):
+            snapshot = service.get_all_settings()
+        self.assertIsNone(snapshot.sensitivity_left_8point)
+        self.assertEqual(service.get_sensitivity_curve_8point.call_count, 4)
+        service.get_trigger_settings.assert_not_called()
+        self.assertGreater(service.last_read_skipped_fields, 0)
+
+    def test_nothing_is_asked_again_once_the_time_is_up(self) -> None:
+        # Or when it would be by the end of the pause before asking again.
+        service = self._service_with_silence({("get_deadzones", 1)})
+        ask, now = service.get_deadzones, [0.0]
+
+        def slow():
+            now[0] = 8.0 - 0.005
+            return ask()
+
+        service.get_deadzones = slow
+        service._clock = lambda: now[0]
+        service._sleep = lambda s: now.__setitem__(0, now[0] + s)
+        with self.assertLogs("zd_app.services.settings_service", level="WARNING"):
+            snapshot = service.get_all_settings()
+        self.assertEqual(service.asked, ["get_deadzones"])
+        self.assertIsNone(snapshot.deadzones)
+        self.assertGreater(service.last_read_skipped_fields, 0)
+
+    def test_nothing_is_asked_again_if_the_pause_ran_past_the_time(self) -> None:
+        service = self._service_with_silence({("get_deadzones", 1)})
+        now = [0.0]
+        service._clock = lambda: now[0]
+        service._sleep = lambda _s: now.__setitem__(0, 9.0)
+        with self.assertLogs("zd_app.services.settings_service", level="WARNING"):
+            snapshot = service.get_all_settings()
+        self.assertEqual(service.asked, ["get_deadzones"])
+        self.assertIsNone(snapshot.axis_inversion_left)
+        self.assertGreater(service.last_read_skipped_fields, 0)
+
+    def test_nothing_is_asked_again_if_the_controller_changed_in_the_pause(self) -> None:
+        service = self._service_with_silence({("get_deadzones", 1)})
+        service._sleep = lambda _s: setattr(
+            service, "session_admission_is_current", lambda _admission: False
+        )
+        with self.assertLogs("zd_app.services.settings_service", level="WARNING"):
+            snapshot = service.get_all_settings()
+        self.assertEqual(service.asked, ["get_deadzones"])
+        self.assertIsNone(snapshot.axis_inversion_left)
+        self.assertGreater(service.last_read_skipped_fields, 0)
+
+    def test_a_button_retry_keeps_to_the_connection_and_the_time(self) -> None:
+        for swapped in (True, False):
+            with self.subTest(swapped=swapped):
+                frames = _happy_path_read_frames()
+                frames.insert(9, SettingsServiceError("missed"))  # The first button.
+                rec = _Recorder(read_results=frames)
+                service = _make_service(rec)
+                now = [0.0]
+                service._clock = lambda: now[0]
+
+                def pause(_s):
+                    rec.events.clear()
+                    if swapped:
+                        service.stop()
+                        rec.paths = [_FAKE_PATH + "#other"]
+                        service.start()
+                    else:
+                        now[0] = 9.0
+
+                service._sleep = pause
+                with self.assertLogs("zd_app.services.settings_service", level="WARNING"):
+                    snapshot = service.get_all_settings()
+                self.assertNotIn("write_file", [event[0] for event in rec.events])
+                self.assertEqual(snapshot.button_bindings, {})
+
+    def test_a_full_read_asks_nothing_of_a_controller_swapped_in_halfway(self) -> None:
+        rec = _Recorder(read_results=_happy_path_read_frames())
+        service = _make_service(rec)
+        ask = service.get_deadzones
+
+        def swap_then_ask():
+            service.stop()
+            rec.paths = [_FAKE_PATH + "#other"]
+            service.start()
+            rec.events.clear()
+            return ask()
+
+        service.get_deadzones = swap_then_ask
+        with self.assertLogs("zd_app.services.settings_service", level="WARNING"):
+            service.get_all_settings()
+        self.assertNotIn("write_file", [event[0] for event in rec.events])
+
+    def test_an_answer_that_makes_no_sense_is_counted_as_unread(self) -> None:
+        service = _make_service(_Recorder(read_results=_happy_path_read_frames()))
+        service.get_motion_settings = lambda: None
+        self.assertIsNone(service.get_all_settings().motion_settings)
+        self.assertEqual(service.last_read_skipped_fields, 1)
+
+    def test_a_light_that_does_not_answer_is_counted_as_unread(self) -> None:
+        service = _make_service(_Recorder(read_results=_happy_path_read_frames()))
+        light = service.get_zone_lighting
+        service.get_zone_lighting = lambda zone: (
+            None if zone is LightingZone.RIGHT_LIGHT else light(zone)
+        )
+        snapshot = service.get_all_settings()
+        self.assertNotIn(LightingZone.RIGHT_LIGHT, snapshot.lighting_zones)
+        self.assertEqual(service.last_read_skipped_fields, 1)
+
+    def test_two_silent_settings_in_a_row_end_the_read(self) -> None:
+        silences = {(name, n) for name in ("get_deadzones", "get_axis_inversion") for n in (1, 2)}
+        service = self._service_with_silence(silences)
+        service.get_sensitivity_curves = mock.MagicMock()
+        with self.assertLogs("zd_app.services.settings_service", level="WARNING"):
+            snapshot = service.get_all_settings()
+        self.assertEqual(snapshot.polling_rate, PollingRate.HZ_8000)
+        self.assertIsNone(snapshot.deadzones)
+        self.assertEqual(snapshot.button_bindings, {})
+        service.get_sensitivity_curves.assert_not_called()
+        self.assertGreater(service.last_read_skipped_fields, 0)
+
+    def test_a_silent_controller_is_still_an_error(self) -> None:
+        service = self._service_with_silence({("get_polling_rate", 1), ("get_vibration", 1)})
+        service.get_deadzones = mock.MagicMock()
+        with self.assertLogs("zd_app.services.settings_service", level="WARNING"):
+            with self.assertRaises(TimeoutError):
+                service.get_all_settings()
+        self.assertEqual(service.asked, ["get_polling_rate", "get_vibration"])
+        service.get_deadzones.assert_not_called()
 
 
 class TestSetButtonBinding(unittest.TestCase):
@@ -5041,56 +5342,19 @@ class TestSetButtonBinding(unittest.TestCase):
 
 
 class TestBackPaddleBinding(unittest.TestCase):
-    def test_build_back_paddle_binding_payloads(self) -> None:
-        payloads = build_back_paddle_binding_payloads(
-            MacroSlot.M1,
-            ControllerButtonTarget.X,
-        )
-
-        self.assertEqual(len(payloads), 2)
-        binding, terminator = payloads
-        self.assertEqual(len(binding), HID_FEATURE_REPORT_SIZE)
-        self.assertEqual(binding[1:5], MAGIC_WRITE_PREFIX)
-        self.assertEqual(binding[5], CATEGORY_BACK_PADDLE_BINDING)
-        self.assertEqual(binding[6], BACK_PADDLE_SUBCOMMAND)
-        self.assertEqual(binding[8], MacroSlot.M1.value)
-        self.assertEqual(binding[9], BACK_PADDLE_EVENT_INDEX_BINDING)
-        self.assertEqual(binding[10], ControllerButtonTarget.X.value)
-        self.assertEqual(binding[12], BACK_PADDLE_DEFAULT_DURATION_MS)
-        self.assertEqual(binding[14], BACK_PADDLE_DEFAULT_CYCLE_MS)
-        self.assertEqual(binding[48], MacroSlot.M1.value)
-        self.assertEqual(binding[49], ControllerButtonTarget.X.value)
-        self.assertEqual(binding[57], BACK_PADDLE_DEFAULT_DURATION_MS)
-        self.assertEqual(terminator[8], MacroSlot.M1.value)
-        self.assertEqual(terminator[9], BACK_PADDLE_EVENT_INDEX_TERMINATOR)
-        self.assertEqual(terminator[45], BACK_PADDLE_EVENT_INDEX_TERMINATOR)
-        self.assertEqual(terminator[48], MacroSlot.M1.value)
-
-    def test_build_back_paddle_unbound_payload(self) -> None:
-        payloads = build_back_paddle_binding_payloads(MacroSlot.M2, None)
-
-        self.assertEqual(len(payloads), 1)
-        payload = payloads[0]
-        self.assertEqual(payload[5], CATEGORY_BACK_PADDLE_BINDING)
-        self.assertEqual(payload[8], MacroSlot.M2.value)
-        self.assertEqual(payload[9], BACK_PADDLE_EVENT_INDEX_BINDING)
-        self.assertEqual(payload[15], BACK_PADDLE_UNBOUND_FLAG)
-        self.assertEqual(payload[48], MacroSlot.M2.value)
-
     def test_set_back_paddle_binding_writes_expected_frames(self) -> None:
         rec = _Recorder()
         service = _make_service(rec)
 
-        result = service.set_back_paddle_binding(MacroSlot.M1, ControllerButtonTarget.A)
+        result = service.set_back_paddle_binding(MacroSlot.M1, BackPaddleBinding(ControllerButtonTarget.A))
 
         expected_payloads = build_back_paddle_binding_payloads(
-            MacroSlot.M1,
-            ControllerButtonTarget.A,
+            MacroSlot.M1, BackPaddleBinding(ControllerButtonTarget.A)
         )
         self.assertEqual(result.outcome, SetBackPaddleBindingOutcome.OK)
         self.assertEqual(result.slot, MacroSlot.M1)
         self.assertEqual(result.binding, BackPaddleBinding(ControllerButtonTarget.A))
-        self.assertEqual(result.bytes_written, HID_FEATURE_REPORT_SIZE * 2)
+        self.assertEqual(result.bytes_written, HID_FEATURE_REPORT_SIZE * 3)
         self.assertEqual(
             [event[2] for event in rec.events if event[0] == "write_file"],
             list(expected_payloads),
@@ -5102,10 +5366,10 @@ class TestBackPaddleBinding(unittest.TestCase):
 
         result = service.set_back_paddle_unbound(MacroSlot.LM)
 
-        expected_payloads = build_back_paddle_binding_payloads(MacroSlot.LM, None)
+        expected_payloads = build_back_paddle_binding_payloads(MacroSlot.LM, BackPaddleBinding(None))
         self.assertEqual(result.outcome, SetBackPaddleBindingOutcome.OK)
         self.assertEqual(result.binding, BackPaddleBinding(None))
-        self.assertEqual(result.bytes_written, HID_FEATURE_REPORT_SIZE)
+        self.assertEqual(result.bytes_written, HID_FEATURE_REPORT_SIZE * 2)
         self.assertEqual(
             [event[2] for event in rec.events if event[0] == "write_file"],
             list(expected_payloads),
@@ -5121,10 +5385,10 @@ class TestBackPaddleBinding(unittest.TestCase):
         )
         service = _make_service(rec)
 
-        result = service.set_back_paddle_binding(MacroSlot.M1, ControllerButtonTarget.A)
+        result = service.set_back_paddle_binding(MacroSlot.M1, BackPaddleBinding(ControllerButtonTarget.A))
 
         self.assertEqual(result.outcome, SetBackPaddleBindingOutcome.OK_WITH_RETRY)
-        self.assertEqual(result.bytes_written, HID_FEATURE_REPORT_SIZE * 2)
+        self.assertEqual(result.bytes_written, HID_FEATURE_REPORT_SIZE * 3)
         self.assertEqual(
             [event[0] for event in _io_events(rec.events)],
             [
@@ -5133,32 +5397,28 @@ class TestBackPaddleBinding(unittest.TestCase):
                 "write_file",
                 "sleep",
                 "write_file",
+                "write_file",
             ],
         )
 
-    def test_set_back_paddle_binding_retries_full_pair_on_terminator_failure(self) -> None:
-        # A10: back-paddle frames are write-only (no read-back), so a binding-OK
-        # + terminator-permanent-fail leaves the firmware half-configured with
-        # nothing able to detect it. When the terminator fails even after its
-        # own per-frame retry, the FULL (binding+terminator) pair is re-attempted
-        # as a unit; a recovery yields OK_WITH_RETRY (never a silent half-write).
+    def test_set_back_paddle_binding_sends_all_of_it_again_when_part_failed(self) -> None:
+        # Stopping after the first message would leave half of it on the controller.
         rec = _Recorder(
             write_results=[
-                (True, 0, HID_FEATURE_REPORT_SIZE),   # pair 1: binding OK
-                (False, 995, 0),                      # pair 1: terminator fail
-                (False, 995, 0),                      # pair 1: terminator retry fail
-                (True, 0, HID_FEATURE_REPORT_SIZE),   # pair 2: binding OK (re-sent)
-                (True, 0, HID_FEATURE_REPORT_SIZE),   # pair 2: terminator OK
+                (True, 0, HID_FEATURE_REPORT_SIZE),   # first step
+                (False, 995, 0),                      # end fails
+                (False, 995, 0),                      # and again
+                (True, 0, HID_FEATURE_REPORT_SIZE),   # all of it once more
             ],
         )
         service = _make_service(rec)
 
-        result = service.set_back_paddle_binding(MacroSlot.M1, ControllerButtonTarget.A)
+        result = service.set_back_paddle_binding(MacroSlot.M1, BackPaddleBinding(ControllerButtonTarget.A))
 
         self.assertEqual(result.outcome, SetBackPaddleBindingOutcome.OK_WITH_RETRY)
         # The binding frame was re-sent as part of the unit retry (written twice).
         binding_payload = build_back_paddle_binding_payloads(
-            MacroSlot.M1, ControllerButtonTarget.A
+            MacroSlot.M1, BackPaddleBinding(ControllerButtonTarget.A)
         )[0]
         binding_writes = [
             event
@@ -5167,7 +5427,7 @@ class TestBackPaddleBinding(unittest.TestCase):
         ]
         self.assertEqual(len(binding_writes), 2)
 
-    def test_back_paddle_disconnect_does_not_retry_pair_on_replacement(self) -> None:
+    def test_back_paddle_disconnect_does_not_go_on_with_a_replacement(self) -> None:
         second_unit = TestWriteRetryIdentityPinning._SECOND_UNIT
         rec = _UnitSwapRecorder(
             second_unit,
@@ -5181,7 +5441,7 @@ class TestBackPaddleBinding(unittest.TestCase):
 
         result = service.set_back_paddle_binding(
             MacroSlot.M1,
-            ControllerButtonTarget.A,
+            BackPaddleBinding(ControllerButtonTarget.A),
         )
 
         self.assertTrue(rec.swapped, "test did not expose replacement B")
@@ -5196,12 +5456,6 @@ class TestBackPaddleBinding(unittest.TestCase):
             [event for event in rec.events if event[0] == "sleep"],
             [],
         )
-
-    def test_get_back_paddle_binding_returns_none_when_read_unsupported(self) -> None:
-        service = _make_service(_Recorder())
-
-        self.assertIsNone(service.get_back_paddle_binding(MacroSlot.M1))
-        self.assertEqual(service.get_all_back_paddle_bindings(), {})
 
 
 class TestSetDeadzone(unittest.TestCase):
@@ -6265,6 +6519,7 @@ class TestSettingsServiceHidReadCancellation(unittest.TestCase):
             open_read_write_handle=open_read_write_handle,
             write_file=write_file,
             close_handle=close_handle,
+            flush_input=lambda _handle: True,
         )
         return service, opened, closed
 
@@ -6569,6 +6824,7 @@ class TestSettingsServiceHidReadCancellation(unittest.TestCase):
             open_read_write_handle=open_read_write_handle,
             write_file=lambda _handle, payload: (True, 0, len(payload)),
             close_handle=lambda closed_handle: close_calls.append(closed_handle) or True,
+            flush_input=lambda _handle: True,
         )
 
         with mock.patch.object(ss._Win32, "kernel32", return_value=kernel):
@@ -6665,6 +6921,7 @@ class TestSettingsServiceHidReadCancellation(unittest.TestCase):
             open_read_write_handle=open_rw,
             write_file=lambda _handle, payload: (True, 0, len(payload)),
             close_handle=lambda closed: kernel.events.append(("close", closed)) or True,
+            flush_input=lambda _handle: True,
         )
         failures: list[BaseException] = []
 
@@ -6823,3 +7080,11 @@ class SettingsServiceKernel32RealDllBindingTests(unittest.TestCase):
 
         self.assertFalse(kernel32.CancelIoEx(ss.INVALID_HANDLE_VALUE, None))
         self.assertEqual(kernel32.GetLastError(), 6)  # ERROR_INVALID_HANDLE
+
+    def test_dropping_old_reports_reaches_windows(self) -> None:
+        from zd_app.services import settings_service as ss
+
+        function = ss._Win32.hid().HidD_FlushQueue
+        self.assertEqual(function.argtypes, [ss.w.HANDLE])
+        self.assertEqual(function.restype, ss.c.c_ubyte)
+        self.assertFalse(ss._default_flush_input(ss.INVALID_HANDLE_VALUE))

@@ -358,9 +358,7 @@ class LocaleLoaderNonObjectRootTests(unittest.TestCase):
 class WrapperProfileNonObjectRootTests(unittest.TestCase):
     """The sixth reader of this shape, and the most reachable one.
 
-    ``WrapperProfile.from_dict`` carried no ``try`` at all, while its sibling
-    ``Profile.from_dict`` has caught ``(KeyError, TypeError, AttributeError)``
-    and re-raised ``ValueError`` since it was written. Both
+    ``WrapperProfile.from_dict`` carried no ``try`` at all. Both
     ``WrapperProfileStore`` readers catch ``ValueError`` but not
     ``AttributeError``, so a non-object root escaped as a crash: ``load`` past
     its ``WrapperProfileError`` wrapper, and ``list_profiles`` past the

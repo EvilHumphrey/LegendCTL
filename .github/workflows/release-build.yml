@@ -57,7 +57,7 @@ name: Release build (CI-built, attested)
 #     The workflow downloads the reviewed lock exactly once into a temporary
 #     wheelhouse, then creates the build/audit/PyInstaller venv offline with
 #     --no-index. See docs/release-dependency-lock.md for refresh procedure.
-#   - CPython: pinned via `.python-version` (currently 3.14.10), unifying CI,
+#   - CPython: pinned via `.python-version` (currently 3.14.11), unifying CI,
 #     release builds, and local tooling on an actively maintained CPython line
 #     with official Windows x64 installers and Actions support. The "Assert
 #     Python security-patch floor" step fails the build below `.python-version`.

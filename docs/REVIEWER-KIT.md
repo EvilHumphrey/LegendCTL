@@ -14,23 +14,23 @@ supports. It runs standalone — the official ZD app isn't required.
 ## The 30-second pitch
 
 LegendCTL reads and writes ZD Ultimate Legend controller settings (deadzones,
-sensitivity curves, polling rate, button mapping, triggers, lighting, vibration,
-paddles) over standard USB-HID. What makes it worth a look isn't any single
+sensitivity curves, polling rate, buttons, extra buttons, triggers, lights, rumble)
+on all four of its profiles over standard USB-HID. What makes it worth a look isn't any single
 feature — gamepad testers and config apps exist — it's the **posture**:
 
 - **Open source (MIT)** — every line is on GitHub; build it yourself.
 - **Fully local** — the process makes zero network calls (no telemetry, no
   analytics, no auto-update). You can prove it in two minutes (below).
-- **Honest writes** — it reports the real outcome of each write and reads values
-  back on the verifying paths.
+- **Honest writes** — it reports the real outcome of each write, and reads every
+  readable value back to compare it.
 - **Standalone** — talks straight to the controller; the official ZD app isn't
   required.
-- **A safety net** — Restore Points before risky changes, an append-only local
-  event ledger, and a clear Recovery path.
+- **A safety net** — a Restore Point before every change, a local record of what the
+  app did, and a clear Recovery path.
 - **Honest about its limits** — bench-tested on a single unit; it says so, and it
-  reports each write-call outcome and reads the value back on the paths that can.
+  says when a value couldn't be read back.
 
-It is **not** a macro/turbo tool, not a virtual-controller driver, and not a
+It is **not** a macro editor or turbo tool, not a virtual-controller driver, and not a
 firmware updater — those are deliberately absent.
 
 ## Get it (≈2 minutes)
@@ -50,20 +50,20 @@ Portable ZIP is the low-friction path — no admin, no installer:
    the project's legacy name — same program).
 
 You'll need a ZD Ultimate Legend plugged in via USB to exercise the device
-features; the UI and Live Verify open without one.
+features. Without one you can still look around.
 
 ## A suggested 5-minute test path
 
-1. **Plug in & connect.** The app auto-reads the controller's current state.
-2. **Live Verify.** Open it and sweep both sticks — each stick's trace fills its
-   circle and the per-stick **circularity** settles to a percentage. Then drag a
-   **deadzone** inline and watch the envelope respond live (this deadzone-tied
-   circularity is the part web testers can't do — they can't touch your hardware).
-3. **Change a setting and watch the write.** Adjust e.g. a deadzone or sensitivity
-   and Apply — note that it reports the actual per-field outcome and refreshes
-   from the device.
-4. **See the safety net.** Open **Restore Points** — note that risky changes
-   capture one automatically; restore an earlier one to roll back.
+1. **Plug in & connect.** The app reads the profile the controller is using. The
+   Profiles page shows all four, the same ones the ZD app has.
+2. **Stick Check.** Open it and follow the five short steps. It
+   measures jitter at rest, where each stick stops, the circle and the triggers, and
+   you can save the result with a name for your stick module.
+3. **Change a setting and apply it.** Move a few things, on any page. Nothing is sent
+   until you press **Apply** — then it reports what happened with each setting and
+   reads it back from the controller.
+4. **See the safety net.** Open **Backups** — there's a Restore Point from before
+   your change. Restore it to go back.
 5. **Prove "no network" (the fun part).** Two ways now: open the in-app **Trust
    Self-Check** (Diagnostics) — it scans the *running* build for networking code,
    confirms no driver / virtual device / background service, and copies the result
@@ -80,11 +80,11 @@ features; the UI and Live Verify open without one.
 ## What's genuinely differentiated (and what isn't)
 
 - **Commodity:** a stick/circularity *tester*. Plenty of free web tools do that.
-  It's a nice gateway, but it's not the reason to pick LegendCTL.
+  Stick Check adds jitter, where the stick stops, and a history per stick module, but
+  it's not the main reason to pick LegendCTL.
 - **Differentiated:** an **open, local, no-telemetry, auditable** configurator
-  that **reports each write's outcome and reads values back on the verifying
-  paths** — and is **honest about untested hardware**. The deadzone-tied live
-  circularity is the most camera-friendly demo of that.
+  that **reports each write's outcome and reads the values back** — and is **honest
+  about untested hardware**.
 
 For context (a category pattern, not a swipe at any one app): closed controller
 and peripheral software commonly bundles telemetry and analytics SDKs.
@@ -106,14 +106,12 @@ LegendCTL's pitch is the inverse, and it's verifiable rather than asserted.
 
 ## Assets
 
-- **Demo GIF** (in-repo): [docs/media/legendctl-liveverify-demo.gif](media/legendctl-liveverify-demo.gif)
-- **Screenshots** (fresh v2.6.1 captures):
-  - Overview / Home — ![Overview](media/v261-01_home.png)
-  - Trust Matrix — per-row value provenance, with the muted "Verification policy" chip on the applied-changes row — ![Trust Matrix](media/v261-06_trust_matrix.png)
-  - Sticks — deadzones and sensitivity-curve editors — ![Sticks and sensitivity](media/v261-03_sticks_sensitivity.png)
-  - Live Verify — live XInput view (the demo GIF above shows a full circularity sweep) — ![Live Verify](media/screenshot-live-verify-circularity.png)
-- More screens (dual-stick Live Verify, controller settings, diagnostics) are in
-  [docs/media/](media/). Need a specific shot, a higher-res capture, or a short
+- **Screenshots** (v3.0.0):
+  - Sticks — ![Sticks](media/v300-sticks-dark.png)
+  - Profiles — ![Profiles](media/v300-profiles-light.png)
+  - Buttons and extra buttons — ![Buttons](media/v300-buttons-dark.png)
+  - Stick Check — ![Stick Check](media/v300-stick-check.png)
+- Need a specific shot, a higher-res capture, or a short
   clip of a particular flow? Open a Discussion and it's easy to provide.
 
 ## What feedback is most useful

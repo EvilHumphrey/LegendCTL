@@ -13,9 +13,11 @@ from zd_app import i18n
 from zd_app.models import DeviceState
 from zd_app.services.model_fingerprint import InterfaceInventory, ModelFingerprint
 from zd_app.services import trust_self_check
+from zd_app.services._log_entry import ComposedLogEntry, LogEntry
 from zd_app.services.compatibility_report import (
     ISSUE_TEMPLATE_FIELD_IDS,
     CompatibilityChecklistItem,
+    _write_check,
     build_compatibility_report,
 )
 
@@ -35,7 +37,7 @@ class CompatibilityReportRendererTests(unittest.TestCase):
             product_name="ZD Ultimate Legend",
             stable_identifier=r"HID\VID_413D&PID_2104&MI_02\ABC123DEF456",
             connection_state="connected",
-            data_freshness="write_success",
+            last_write_result="worked",
             last_read_time="2026-06-30T12:00:00+00:00",
             last_apply_time="2026-06-30T12:01:00+00:00",
             xinput_slot=0,
@@ -45,8 +47,6 @@ class CompatibilityReportRendererTests(unittest.TestCase):
             device_state=state,
             variant=r"C:\Users\Avery Stone\Variant|X",
             firmware=r"v1.24 `[demo]`",
-            last_read_duration_ms=3.25,
-            last_write_duration_ms=4.5,
             recent_events=[
                 (
                     r"Read path C:\Users\Avery Stone\AppData\Roaming\ZDUltimateLegend\settings.json "
@@ -107,6 +107,53 @@ class CompatibilityReportRendererTests(unittest.TestCase):
         empty = build_compatibility_report(variant=None, windows_version="synthetic Windows")
         self.assertEqual(empty.variant, i18n.t("compat_report.value.unknown"))
 
+    def test_write_evidence_goes_by_what_was_written(self) -> None:
+        cases = {
+            ("apply.setting.verified", "worked"): "write_ok",
+            ("apply.setting.unverified", "unconfirmed"): "sent_not_verified",
+            ("apply.setting.unknown", "unknown"): "unknown",
+            ("apply.profile.success", "unconfirmed"): "sent_not_verified",
+            ("apply.setting.changed_elsewhere", None): "not_tried",
+            ("apply.back_paddle.failed", "failed"): "failed",
+        }
+        for (key, wrote), expected in cases.items():
+            for wrapped in (False, True):
+                with self.subTest(key=key, wrapped=wrapped):
+                    result = LogEntry(
+                        "2026-06-30T12:01:00", key, {"setting": "Paddle", "slot": "M1", "reason": "x",
+                         "name": "Mine", "n": 1}
+                    )
+                    state = DeviceState(
+                        connection_state="connected",
+                        data_freshness="fresh",  # A read since then doesn't change it.
+                        last_write_result=wrote,
+                        last_apply_time="2026-06-30T12:01:00+00:00",
+                    )
+                    result = ComposedLogEntry(result) if wrapped else result
+                    self.assertEqual(_write_check(state, last_apply_result=result)[0], expected)
+
+    def test_the_overall_result_agrees_with_the_writes(self) -> None:
+        for read_failed, wrote, overall in (
+            (False, "worked", "worked"), (False, "unconfirmed", "unconfirmed"),
+            (False, "failed", "mixed"), (True, "worked", "mixed"),
+            (False, "unknown", "unknown"), (True, "unknown", "mixed"),
+            (False, None, "live_or_read_only"),
+        ):
+            with self.subTest(wrote=wrote, read_failed=read_failed):
+                report = build_compatibility_report(
+                    device_state=DeviceState(
+                        connection_state="connected",
+                        last_write_result=wrote,
+                        last_read_time="2026-06-30T12:00:00+00:00",
+                        settings_read_failed=read_failed,
+                        last_apply_time="2026-06-30T12:01:00+00:00",
+                    ),
+                    windows_version="Windows 11 test build",
+                )
+                self.assertEqual(
+                    report.overall_result, i18n.t(f"compat_report.overall.{overall}")
+                )
+
     def test_required_fields_and_checklist_states_render(self) -> None:
         report = build_compatibility_report(
             device_state=DeviceState(stable_identifier=r"USB\VID_413D&PID_2104\TAIL"),
@@ -147,7 +194,7 @@ class CompatibilityReportRendererTests(unittest.TestCase):
         body = report.to_issue_body()
 
         self.assertIn("Limited report", body)
-        self.assertIn("Live Verify", body)
+        self.assertIn("Live Input", body)
         self.assertIn("read OK", body)
         self.assertIn("No settings write was recorded", body)
 
@@ -187,7 +234,7 @@ class CompatibilityReportRendererTests(unittest.TestCase):
 
         text = build_compatibility_report(device_state=state, now=_NOW).to_markdown()
 
-        self.assertIn(r"- Firmware: 1.24 \(Controller Protocol\)", text)
+        self.assertIn(r"- Firmware: 1.24 \(Controller\)", text)
 
     def test_explicit_firmware_labels_user_entered_source(self) -> None:
         text = build_compatibility_report(
@@ -279,7 +326,7 @@ class CompatibilityReportRendererTests(unittest.TestCase):
             "Controller VID/PID + variant + firmware",
             "Overall result",
             "What did you test, and what happened?",
-            "Did Live Verify (the live stick / circularity view) work?",
+            "Did Live Input (the live view of sticks and buttons) work?",
             "Log file / Diagnostic Bundle",
             "Anything else?",
         ):

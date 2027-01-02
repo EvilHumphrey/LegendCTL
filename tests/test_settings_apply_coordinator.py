@@ -9,6 +9,7 @@ from __future__ import annotations
 import sys
 import threading
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
@@ -19,7 +20,9 @@ from zd_app.services.settings_apply_coordinator import (
     _bindings_to_keep,
     outcome_is_success,
     snapshot_as_sent,
+    snapshot_that_went_out,
 )
+from zd_app.services.write_verification import attempted_fields_as_sent
 from zd_app.services.settings_service import (
     AxisInversion,
     BackPaddleBinding,
@@ -32,6 +35,7 @@ from zd_app.services.settings_service import (
     LightingSettings,
     LightingZone,
     MacroSlot,
+    PaddleStep,
     PollingRate,
     RgbColor,
     SensitivityAnchor,
@@ -83,12 +87,6 @@ def _empty_snapshot(**overrides) -> ControllerSnapshot:
 
 def _polling_only_snapshot() -> ControllerSnapshot:
     return _empty_snapshot(polling_rate=PollingRate.HZ_1000)
-
-
-def _back_paddle_only_snapshot() -> ControllerSnapshot:
-    return _empty_snapshot(
-        back_paddle_bindings={MacroSlot.M1: BackPaddleBinding(target=None)},
-    )
 
 
 class CoordinatorAggregationTests(unittest.TestCase):
@@ -335,6 +333,68 @@ class CoordinatorAggregationTests(unittest.TestCase):
         settings_service.set_step_size_verified.assert_not_called()
 
 
+class CoordinatorProblemTests(unittest.TestCase):
+    """How far a setting that didn't succeed got."""
+
+    def test_each_way_a_write_can_go_wrong(self) -> None:
+        for outcome, problem in (
+            (SetPollingRateOutcome.WRITE_FAILED, "failed"),
+            (SetPollingRateOutcome.NOT_SENT, "not_sent"),
+            (SetPollingRateOutcome.DEVICE_NOT_FOUND, "not_sent"),
+            (RuntimeError("boom"), "unknown"),
+        ):
+            for part_went_out in (False, True):
+                with self.subTest(outcome, part_went_out=part_went_out):
+                    service = mock.Mock(setting_writes_begun=1)
+
+                    def send(_rate):
+                        if part_went_out:
+                            service.setting_writes_begun += 1
+                        if isinstance(outcome, Exception):
+                            raise outcome
+                        return _polling_result(outcome)
+
+                    service.set_polling_rate = send
+                    coordinator = SettingsApplyCoordinator(service)
+                    applied = coordinator.apply_snapshot(_polling_only_snapshot())
+                    retried = coordinator.retry_failures(applied.failed)
+                    expected = "failed" if part_went_out and problem == "not_sent" else problem
+                    for result in (applied, retried):
+                        self.assertEqual([f.problem for f in result.failed], [expected])
+                        self.assertEqual(result.sent, int(expected != "not_sent"))
+                        self.assertEqual(result.nothing_sent, expected == "not_sent")
+
+    def test_nothing_is_sent_to_a_controller_that_left(self) -> None:
+        class Gone(mock.Mock):
+            def admit_write_operation(self):
+                return None
+
+            def session_admission_is_current(self, _admission):
+                return False
+
+        service = Gone()
+        result = SettingsApplyCoordinator(service).apply_snapshot(
+            _empty_snapshot(polling_rate=PollingRate.HZ_1000, vibration=_vibration_delta())
+        )
+        service.set_polling_rate.assert_not_called()
+        self.assertEqual([f.problem for f in result.failed], ["not_sent"] * 2)
+        self.assertTrue(result.nothing_sent)
+
+    def test_the_rest_after_a_disconnect_was_not_sent(self) -> None:
+        service = mock.Mock(setting_writes_begun=1)
+        service.set_polling_rate.return_value = _polling_result(
+            SetPollingRateOutcome.WRITE_FAILED, error_code=1167
+        )
+        result = SettingsApplyCoordinator(service).apply_snapshot(
+            _empty_snapshot(polling_rate=PollingRate.HZ_1000, vibration=_vibration_delta())
+        )
+        self.assertEqual(
+            {f.setting_label: f.problem for f in result.failed},
+            {"polling": "failed", "vibration": "not_sent"},
+        )
+        self.assertEqual((result.sent, result.total_attempted), (1, 2))
+
+
 class CoordinatorQuietTimeTests(unittest.TestCase):
     def test_default_quiet_time_outlasts_the_controller_store_window(self) -> None:
         # Bench runs lost writes with gaps up to 0.12 s. Keep a real margin.
@@ -398,23 +458,22 @@ class CoordinatorBackPaddleTests(unittest.TestCase):
         self.assertEqual(result.total_attempted, 1)
         settings_service.set_back_paddle_binding.assert_not_called()
 
-    def test_back_paddle_on_success_callback_fires_on_ok_outcome(self) -> None:
-        settings_service = mock.Mock()
-        settings_service.set_back_paddle_binding.return_value = _polling_result(
-            SetPollingRateOutcome.OK
+    def test_all_of_a_back_paddle_is_sent(self) -> None:
+        service = mock.Mock()
+        service.set_back_paddle_binding.return_value = _polling_result(SetPollingRateOutcome.OK)
+        macro = BackPaddleBinding.from_steps((PaddleStep(0x0F, 300, 600),), loop=True)
+        slow = BackPaddleBinding(ControllerButtonTarget.B, press_ms=25, gap_ms=300)
+        bindings = {MacroSlot.M1: macro, MacroSlot.RK: slow}
+
+        result = SettingsApplyCoordinator(service, field_trailer_delay_s=0).apply_snapshot(
+            _empty_snapshot(back_paddle_bindings=bindings)
         )
 
-        coordinator = SettingsApplyCoordinator(settings_service)
-        captured: list[tuple[MacroSlot, BackPaddleBinding]] = []
-        snapshot = _back_paddle_only_snapshot()
-
-        coordinator.apply_snapshot(
-            snapshot,
-            on_back_paddle_apply=lambda slot, binding: captured.append((slot, binding)),
+        self.assertEqual(
+            [call.args for call in service.set_back_paddle_binding.call_args_list],
+            list(bindings.items()),
         )
-
-        self.assertEqual(len(captured), 1)
-        self.assertEqual(captured[0][0], MacroSlot.M1)
+        self.assertEqual(result.succeeded_labels, ("back_paddle_M1", "back_paddle_RK"))
 
 
 class CoordinatorCallbacksTests(unittest.TestCase):
@@ -594,6 +653,130 @@ class CoordinatorKeptBindingsTests(unittest.TestCase):
         self.assertEqual((retry.total_attempted, retry.succeeded), (1, 1))
         self.assertEqual(retry.failed, [])
         self.assertEqual(retry.succeeded_labels, ("binding_B",))
+
+    def test_those_the_user_agreed_to_lose_are_written_also_by_a_retry(self) -> None:
+        service = mock.Mock()
+        service.get_button_binding.return_value = ButtonMapping(0x02, 0x00, 0x04)
+        service.set_button_binding.return_value = _polling_result(
+            SetPollingRateOutcome.WRITE_FAILED
+        )
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.A)
+        coordinator = SettingsApplyCoordinator(
+            service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
+        )
+        first = coordinator.apply_snapshot(
+            _empty_snapshot(button_bindings={ButtonSlot.A: plain, ButtonSlot.B: plain}),
+            replacing=("A",),
+        )
+        service.set_button_binding.assert_called_once_with(ButtonSlot.A, plain)
+        self.assertEqual(first.kept_bindings, ("B",))
+        service.set_button_binding.return_value = _polling_result(SetPollingRateOutcome.OK)
+        retry = coordinator.retry_failures(first.failed, originating_result=first)
+        self.assertEqual((retry.succeeded_labels, retry.kept_bindings), (("binding_A",), ("B",)))
+
+    def test_a_macro_is_only_replaced_if_the_user_agreed(self) -> None:
+        step = PaddleStep(0x0F, 30, 60)
+        macro = BackPaddleBinding.from_steps((step, PaddleStep(0x10, 30, 60)))
+        plain = BackPaddleBinding(ControllerButtonTarget.B)
+        service = mock.Mock()
+        service.set_back_paddle_binding.return_value = _polling_result(SetPollingRateOutcome.OK)
+        coordinator = SettingsApplyCoordinator(
+            service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
+        )
+        for held, wanted, replacing, kept in (
+            (macro, plain, (), True),
+            (macro, plain, ("M1",), False),
+            (macro, macro, (), False),
+            (plain, macro, (), False),
+            (None, plain, (), False),  # It didn't say.
+        ):
+            with self.subTest(held=held, wanted=wanted, replacing=replacing):
+                service.get_back_paddle_binding.return_value = held
+                service.set_back_paddle_binding.reset_mock()
+                snapshot = _empty_snapshot(back_paddle_bindings={MacroSlot.M1: wanted})
+                result = coordinator.apply_snapshot(snapshot, replacing=replacing)
+                self.assertEqual(result.kept_bindings, ("M1",) if kept else ())
+                self.assertEqual(service.set_back_paddle_binding.called, not kept)
+                as_sent = snapshot_as_sent(snapshot, result).back_paddle_bindings
+                self.assertEqual(as_sent, {} if kept else {MacroSlot.M1: wanted})
+
+    def test_an_extra_button_that_cannot_be_read_goes_by_what_it_was(self) -> None:
+        macro = BackPaddleBinding.from_steps((PaddleStep(0x0F, 30, 60), PaddleStep(0x10, 30, 60)))
+        plain = BackPaddleBinding(ControllerButtonTarget.B)
+        known = {MacroSlot.M1: plain, MacroSlot.M4: macro}
+        service = mock.Mock()
+        service.get_back_paddle_binding.return_value = None
+        service.last_seen_back_paddle_binding.side_effect = known.get
+        service.set_back_paddle_binding.return_value = _polling_result(SetPollingRateOutcome.OK)
+        coordinator = SettingsApplyCoordinator(
+            service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
+        )
+        slots = (MacroSlot.M1, MacroSlot.M2, MacroSlot.M3, MacroSlot.M4)
+        looked = []
+        result = coordinator.apply_snapshot(
+            _empty_snapshot(back_paddle_bindings=dict.fromkeys(slots, plain)),
+            on_binding_read=lambda slot, held: looked.append((slot, held)),
+        )
+        # It stops asking after two without an answer. M4 comes after those.
+        self.assertEqual(service.get_back_paddle_binding.call_count, 2)
+        self.assertEqual(result.kept_bindings, ("M4",))
+        self.assertEqual(dict(looked), known)
+
+    def test_a_retry_of_what_was_never_sent_has_no_first_steps_there(self) -> None:
+        steps = (PaddleStep(0x0F, 30, 60), PaddleStep(0x10, 30, 60))
+        service = mock.Mock()
+        service.get_back_paddle_binding.return_value = None
+        coordinator = SettingsApplyCoordinator(
+            service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
+        )
+        for outcome, kept in (("NOT_SENT", ("M1",)), ("WRITE_FAILED", ())):
+            with self.subTest(outcome):
+                service.get_back_paddle_binding.return_value = None
+                service.set_back_paddle_binding.return_value = _polling_result(
+                    SetPollingRateOutcome[outcome]
+                )
+                first = coordinator.apply_snapshot(
+                    _empty_snapshot(
+                        back_paddle_bindings={MacroSlot.M1: BackPaddleBinding.from_steps(steps)}
+                    )
+                )
+                service.get_back_paddle_binding.return_value = BackPaddleBinding.from_steps(
+                    steps[:1], click=True
+                )
+                retry = coordinator.retry_failures(first.failed, originating_result=first)
+                self.assertEqual(retry.kept_bindings, kept)
+
+    def test_a_retry_knows_its_own_first_steps_from_another_macro(self) -> None:
+        steps = (PaddleStep(0x0F, 30, 60), PaddleStep(0x10, 30, 60))
+        macro = BackPaddleBinding.from_steps(steps)
+        plain = BackPaddleBinding(ControllerButtonTarget.A)
+        for wanted, held, kept in (
+            (macro, BackPaddleBinding.from_steps(steps[:1], click=True), False),
+            (macro, BackPaddleBinding.from_steps(steps[::-1]), True),
+            # Its one step is there, with how the macro before it started.
+            (plain, BackPaddleBinding.from_steps(plain.sequence.steps, click=True), False),
+            (BackPaddleBinding(None), macro, True),
+        ):
+            with self.subTest(wanted=wanted, held=held):
+                service = mock.Mock()
+                service.get_back_paddle_binding.return_value = None
+                service.set_back_paddle_binding.return_value = _polling_result(
+                    SetPollingRateOutcome.WRITE_FAILED
+                )
+                coordinator = SettingsApplyCoordinator(
+                    service, step_size_trailer_delay_s=0, field_trailer_delay_s=0
+                )
+                first = coordinator.apply_snapshot(
+                    _empty_snapshot(back_paddle_bindings={MacroSlot.M1: wanted})
+                )
+                service.get_back_paddle_binding.return_value = held
+                service.set_back_paddle_binding.return_value = _polling_result(
+                    SetPollingRateOutcome.OK
+                )
+                service.set_back_paddle_binding.reset_mock()
+                retry = coordinator.retry_failures(first.failed, originating_result=first)
+                self.assertEqual(retry.kept_bindings, ("M1",) if kept else ())
+                self.assertEqual(service.set_back_paddle_binding.called, not kept)
 
     def test_retry_still_says_which_were_left_alone(self) -> None:
         retry = SettingsApplyCoordinator(mock.Mock()).retry_failures(
@@ -858,31 +1041,6 @@ class CoordinatorExceptionPathTests(unittest.TestCase):
         self.assertEqual(result.succeeded, 1)
         self.assertTrue(any("on_apply_finished" in msg and "listener boom" in msg for msg in captured.output))
 
-    def test_on_back_paddle_apply_callback_raise_does_not_skip_subsequent_writes(self) -> None:
-        settings_service = mock.Mock()
-        settings_service.set_back_paddle_binding.return_value = _polling_result(SetPollingRateOutcome.OK)
-        applied: list[MacroSlot] = []
-
-        def callback(slot: MacroSlot, _binding: BackPaddleBinding) -> None:
-            applied.append(slot)
-            if slot is MacroSlot.M1:
-                raise RuntimeError("listener error on M1")
-
-        coordinator = SettingsApplyCoordinator(settings_service)
-        snapshot = _empty_snapshot(
-            back_paddle_bindings={
-                MacroSlot.M1: BackPaddleBinding(target=None),
-                MacroSlot.M2: BackPaddleBinding(target=None),
-            },
-        )
-
-        with self.assertLogs("zd_app.services.settings_apply_coordinator", level="WARNING"):
-            result = coordinator.apply_snapshot(snapshot, on_back_paddle_apply=callback)
-
-        self.assertEqual(applied, [MacroSlot.M1, MacroSlot.M2])
-        self.assertEqual(result.succeeded, 2)
-        self.assertEqual(settings_service.set_back_paddle_binding.call_count, 2)
-
     def test_retry_failures_handles_on_success_raise(self) -> None:
         coordinator = SettingsApplyCoordinator(mock.Mock())
         retry_results = [
@@ -974,6 +1132,16 @@ class NoOutcomeWiringTests(unittest.TestCase):
 class CoordinatorDpgFreeTests(unittest.TestCase):
     def test_coordinator_module_does_not_import_dpg(self) -> None:
         """Coordinator must stay DPG-free so it can be unit-tested without a DPG context."""
+        # Other tests go on with the modules they have.
+        modules = mock.patch.dict(sys.modules)
+        modules.start()
+        self.addCleanup(modules.stop)
+        self.addCleanup(
+            setattr,
+            sys.modules["zd_app.services"],
+            "settings_apply_coordinator",
+            sys.modules["zd_app.services.settings_apply_coordinator"],
+        )
         # Re-import in a clean subprocess-equivalent: drop dearpygui from sys.modules first,
         # then verify importing the coordinator does not pull it back in.
         for name in [n for n in list(sys.modules) if "dearpygui" in n]:
@@ -1610,9 +1778,7 @@ class CoordinatorFieldTrailerTests(unittest.TestCase):
             self.assertLess(idx, vibration_idx)
 
     def test_include_device_false_path_main_burst_empty_trailer_fires(self) -> None:
-        """The "Apply profile only" path: polling/step_size None, but trailer still fires."""
-        # ``include_device=False`` clears polling_rate + step_size in the snapshot the
-        # apply path receives (see zd_app/ui/safe_import_model.without_device_settings).
+        """Without polling rate and step size the trailer still fires."""
         # The vulnerable trailer must still fire for the remaining feel/cosmetic fields.
         settings_service, coordinator = self._coordinator_with_all_setters_ok(
             field_trailer_delay_s=0.1,
@@ -1806,6 +1972,76 @@ class CoordinatorSensitivity8PointDispatchTests(unittest.TestCase):
         self.assertEqual(retry_result.succeeded, 2)
         self.assertEqual(retry_result.failed, [])
         self.assertEqual(retry_result.sensitivity_downgrades, ("sens_left",))
+
+    def test_a_curve_with_no_3point_one_is_left_out(self) -> None:
+        svc = self._service()
+        svc.supports_8point_sensitivity.return_value = False
+        svc.set_polling_rate.return_value = _polling_result(SetPollingRateOutcome.WRITE_FAILED)
+        coordinator = SettingsApplyCoordinator(svc, field_trailer_delay_s=0.0)
+        snapshot = _empty_snapshot(
+            polling_rate=PollingRate.HZ_1000,
+            sensitivity_left=self._LEFT_3,
+            sensitivity_left_8point=self._LEFT_8,
+            sensitivity_right_8point=self._RIGHT_8,
+        )
+        result = coordinator.apply_snapshot(snapshot)
+        again = coordinator.retry_failures(result.failed, originating_result=result)
+        for went in (result, again):
+            self.assertEqual(went.left_out_curves, ("sens_right",))
+            self.assertNotIn("sens_right", went.attempted_labels)
+        sent = snapshot_as_sent(snapshot, result)
+        self.assertIsNone(sent.sensitivity_right_8point)
+        self.assertEqual(
+            attempted_fields_as_sent(
+                ["polling_rate", "sensitivity_left", "sensitivity_right_8point"], sent
+            ),
+            ["polling_rate", "sensitivity_left"],
+        )
+
+    def test_what_went_out(self) -> None:
+        svc = self._service()
+        svc.supports_8point_sensitivity.return_value = False
+        ok, lost = (
+            _polling_result(SetPollingRateOutcome[name]) for name in ("OK", "NOT_SENT")
+        )
+        svc.set_polling_rate.return_value = lost
+        svc.set_step_size_verified.return_value = ok
+        svc.set_left_stick_sensitivity_curve.side_effect = RuntimeError("boom")
+        to_b = ButtonMapping.controller_button(ControllerButtonTarget.B)
+        svc.get_button_binding.return_value = to_b
+        svc.set_button_binding.side_effect = lambda slot, _to: ok if slot is ButtonSlot.A else lost
+        snapshot = _empty_snapshot(
+            polling_rate=PollingRate.HZ_1000,
+            step_size=5,
+            sensitivity_left=self._LEFT_3,
+            sensitivity_left_8point=self._LEFT_8,
+            button_bindings={ButtonSlot.A: to_b, ButtonSlot.B: to_b},
+        )
+        result = SettingsApplyCoordinator(
+            svc, field_trailer_delay_s=0.0, step_size_trailer_delay_s=0.0
+        ).apply_snapshot(snapshot)
+        # The curve may have gone out. Nobody knows.
+        expected = _empty_snapshot(
+            step_size=5, sensitivity_left=self._LEFT_3, button_bindings={ButtonSlot.A: to_b}
+        )
+        went = snapshot_that_went_out(snapshot, result)
+        self.assertEqual(
+            replace(went, back_paddle_bindings={}, lighting_zones={}),
+            replace(expected, back_paddle_bindings={}, lighting_zones={}),
+        )
+
+    def test_a_3point_curve_that_failed_was_not_an_8point_one(self) -> None:
+        svc = self._service()
+        svc.supports_8point_sensitivity.return_value = False
+        svc.set_left_stick_sensitivity_curve.side_effect = RuntimeError("boom")
+        snapshot = _empty_snapshot(
+            sensitivity_left=self._LEFT_3, sensitivity_left_8point=self._LEFT_8
+        )
+        result = SettingsApplyCoordinator(svc, field_trailer_delay_s=0.0).apply_snapshot(snapshot)
+        self.assertEqual([f.problem for f in result.failed], ["unknown"])
+        sent = snapshot_as_sent(snapshot, result)
+        self.assertIsNone(sent.sensitivity_left_8point)
+        self.assertEqual(sent.sensitivity_left, self._LEFT_3)
 
     def test_skipped_3point_fallback_metadata_survives_failed_retry(self) -> None:
         svc = self._service()

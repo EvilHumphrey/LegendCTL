@@ -530,6 +530,8 @@ class ShellAndRestoreExportHardeningTests(unittest.TestCase):
         shell.refresh_shell = mock.MagicMock()
         shell._locale_router = mock.MagicMock()
         shell.rebuild_full_ui = mock.MagicMock()
+        shell._show_wanted_colors = mock.MagicMock()
+        shell._update_apply_status = mock.MagicMock()
 
         with mock.patch("zd_app.services.logging_setup.apply_logging_verbosity") as apply_mock:
             shell.update_setting("logging_verbosity", "Off")
@@ -543,6 +545,7 @@ class ShellAndRestoreExportHardeningTests(unittest.TestCase):
             shell.update_setting("logging_verbosity", "Off")
             self.assertEqual(shell.settings.logging_verbosity, "Off")
             apply_mock.assert_called_once_with("Off")
+            shell.device_service.log_i18n_event.assert_any_call("settings.app.save_failed")
             shell.settings_store.save.side_effect = None
 
             apply_mock.reset_mock()
@@ -556,44 +559,57 @@ class ShellAndRestoreExportHardeningTests(unittest.TestCase):
             self.assertEqual(shell.settings.logging_verbosity, "Normal")
             apply_mock.assert_called_once_with("Normal")
 
-    def test_render_active_apply_status_does_not_log_profile_name_or_error(self) -> None:
-        from zd_app.ui.app_shell import AppShell
+    def test_the_log_does_not_get_the_name_of_a_saved_profile(self) -> None:
+        from tests.r2_shell_test_helpers import make_shell
+        from zd_app.storage.wrapper_profile_store import WrapperProfileError
+        from zd_app.ui import app_shell
 
-        shell = AppShell.__new__(AppShell)
+        name = "My Secret Profile Name"
+        shell = make_shell(settings_service=mock.MagicMock())
         shell._dpg_context_ready = True
-        shell._apply_status_message = "Saved profile 'My Secret Profile Name'"
-        shell._apply_status_success = True
-        shell._set_if_exists = mock.MagicMock()
-
-        with self.assertLogs("zd_app.ui.app_shell", level="DEBUG") as logs:
-            shell._render_active_apply_status()
-        joined = "\n".join(logs.output)
-        self.assertNotIn("My Secret Profile Name", joined)
+        shell.refresh_shell = shell.rebuild_current_screen = mock.MagicMock()
+        for outcome in (True, False, WrapperProfileError(f"can't delete {name}.json")):
+            with self.subTest(outcome):
+                shell.wrapper_profile_store.delete.side_effect = [outcome]
+                with (
+                    mock.patch.object(app_shell.frame, "refresh_bar"),
+                    self.assertNoLogs("zd_app", level="DEBUG"),
+                ):
+                    shell._delete_wrapper_profile_confirmed(name)
+                self.assertIn(name, shell._last_result_text())
 
     def test_restore_result_save_sanitizes_home_paths_and_instance_ids(self) -> None:
-        from zd_app.storage.restore_point_models import RestoreResult, RestoreResultLabel
+        from zd_app.storage.restore_point_models import (
+            RestoreFieldOutcome,
+            RestoreResult,
+            RestoreResultLabel,
+        )
         from zd_app.ui.screens import restore_points
 
         with tempfile.TemporaryDirectory() as tmp:
             export_dir = Path(tmp) / "exports"
-            outcome = SimpleNamespace(
+            outcome = RestoreFieldOutcome(
                 field_name="polling_rate",
                 write_succeeded=False,
                 write_error=r"Failed at C:\Users\Jane Doe\secret.bin on HID\VID_20BC&PID_5501\7&12345678&0&0000",
                 verify_matched=False,
                 verify_note=r"Read error from C:\Users\Jane Doe\file.log",
-                expected_value=1000,
+                expected_value="1000",
                 observed_value=None,
+                write_problem="unknown",
             )
             result = RestoreResult(
                 label=RestoreResultLabel.RESTORE_FAILED,
                 attempted=1,
                 wrote_succeeded=0,
-                write_failed=1,
+                write_failed=0,
                 verified_matched=0,
                 could_not_verify=0,
                 mismatched=0,
+                not_sent=2,
+                write_unknown=1,
                 before_restore_point_id=None,
+                controller_profile=3,
                 completed_at="2026-11-25T00:00:00Z",
                 fields=(outcome,),
             )
@@ -612,6 +628,9 @@ class ShellAndRestoreExportHardeningTests(unittest.TestCase):
             parsed = json.loads(raw)
             self.assertEqual(parsed["kind"], "restore_result")
             self.assertEqual(parsed["label"], "restore_failed")
+            self.assertEqual((parsed["not_sent"], parsed["write_unknown"]), (2, 1))
+            self.assertEqual(parsed["controller_profile"], 3)
+            self.assertEqual(parsed["fields"][0]["write_problem"], "unknown")
 
             written[0].unlink()
             state.result = replace(result, attempted=0, fields=(), kept_bindings=("A",))

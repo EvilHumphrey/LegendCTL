@@ -18,9 +18,25 @@ export function createScene(canvas, sticks) {
   gl.toneMappingExposure = .8;
   gl.shadowMap.enabled = true;
   gl.shadowMap.type = THREE.PCFSoftShadowMap;
-  const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(28, 1, .1, 80), model = pad(false);
-  scene.environment = studio(gl, false);
-  scene.add(model.G);
+  const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(28, 1, .1, 80);
+  let model, strips, room;
+  const isDark = () => document.documentElement.dataset.theme === 'dark';
+  const paint = () => { if (strips) model.paint(...strips.map(c => c ?? (isDark() ? '#34363b' : '#9a9da4'))); }; // null is a light that's off.
+  const build = () => {
+    if (model) {
+      scene.remove(model.G);
+      model.G.traverse(o => { o.dispose?.(); o.geometry?.dispose(); for (const m of [o.material].flat()) { m?.map?.dispose(); m?.dispose(); } });
+    }
+    model = pad(isDark());
+    if (!room?.isTexture) { // Just after an update pad.js can still be version 8's. What its studio() leaves behind can't be cleaned up, so that one is kept.
+      room?.dispose();
+      room = studio(gl, isDark());
+    }
+    scene.environment = room.texture ?? room;
+    scene.add(model.G);
+    paint();
+  };
+  build();
   const light = new THREE.DirectionalLight(0xffffff, 1.5);
   light.position.set(-2, 4, 6);
   light.castShadow = true;
@@ -41,6 +57,7 @@ export function createScene(canvas, sticks) {
     camera.setViewOffset(w, h, w > 620 ? -w * .15 : 0, w > 620 ? 0 : h * .1, w, h);
     dirty = true;
   };
+  addEventListener('legendctl-theme', () => { build(); held = [0, 0, 0, 0]; dirty = true; });
   new ResizeObserver(resize).observe(canvas.parentElement);
   resize();
 
@@ -68,6 +85,6 @@ export function createScene(canvas, sticks) {
   frame();
   return {
     look(view) { to = VIEWS[view]; },
-    paint(left, right) { model.paint(left, right); dirty = true; },
+    paint(left, right) { strips = [left, right]; paint(); dirty = true; },
   };
 }

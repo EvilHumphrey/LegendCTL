@@ -41,9 +41,7 @@ class IsolatedDiagnosticsFrontDoorLandingTest(unittest.TestCase):
     def _boot_shell(self, viewport_width: int = 1480, viewport_height: int = 1040):
         shell = make_shell(
             settings_service=MagicMock(),
-            settings=AppSettings(
-                first_run_acknowledged=False, developer_panels_visible=False
-            ),
+            settings=AppSettings(first_run_acknowledged=False),
         )
         shell.settings_service.last_read_skipped_fields = 0
         set_locale("en")

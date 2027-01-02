@@ -8,7 +8,6 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
 
 from zd_app import i18n
 from zd_app.models import DeviceState
@@ -19,17 +18,17 @@ from zd_app.services.compatibility_report import (
     build_compatibility_report,
 )
 from zd_app.services.diagnostic_bundle import DiagnosticBundleService
+from zd_app.services.module_passport import ModulePassportService
 from zd_app.services.share_card import (
     FORBIDDEN_OVERCLAIM_PHRASES,
     build_share_card,
 )
 from zd_app.services.wear_ledger import WearLedgerService
 from zd_app.services.wear_ledger.models import (
-    MODULE_CHARACTERIZED,
-    READINESS_CHECK,
     SERVICE_NOTE,
     SESSION_START,
 )
+from zd_app.storage.stick_check_models import StickRecord, Trigger
 
 
 _LOCALE_DIR = Path("zd_app/i18n/locales")
@@ -56,24 +55,6 @@ class ShareCardRendererTests(unittest.TestCase):
         self.assertEqual(share_card._clean(None), "")
         self.assertEqual(share_card._clean("  first\r\nsecond\tvalue  "), "first second\tvalue")
         self.assertEqual(share_card._html('<tag> & "value"'), "&lt;tag&gt; &amp; &quot;value&quot;")
-
-    def test_readiness_and_module_verdict_keys_merge_after_sanitizing(self) -> None:
-        raw_counts = {
-            r"HID\VID_413D&PID_2104\UNIT|ONE": 2,
-            r"HID\VID_413D&PID_2104\UNIT`TWO": 3,
-        }
-        self.assertEqual(share_card._string_int_mapping(raw_counts), {r"HID\VID_413D&PID_2104": 5})
-        summary = {
-            "readiness_check_verdicts": raw_counts,
-            "module_characterized_verdicts": raw_counts,
-        }
-        with patch.object(share_card, "_wear_summary", return_value=summary):
-            card = build_share_card(now=_NOW)
-        for rendered in (card.to_html(), card.to_markdown()):
-            self.assertNotIn("UNIT", rendered)
-            self.assertNotIn("ONE", rendered)
-            self.assertNotIn("TWO", rendered)
-            self.assertGreaterEqual(rendered.count(": 5"), 2)
 
     def test_html_is_self_contained_without_script_or_remote_refs(self) -> None:
         card = build_share_card(now=_NOW)
@@ -155,33 +136,13 @@ class ShareCardRendererTests(unittest.TestCase):
     def test_required_sections_and_bundle_posture_render(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            health_dir = root / "health_reports"
-            health_dir.mkdir()
-            md_path = health_dir / "zd_health_report_2026-06-30_120000.md"
-            md_path.write_text("# Health Report\n", encoding="utf-8")
-            md_path.with_suffix(".json").write_text(
-                json.dumps(
-                    {
-                        "overall_status": "normal",
-                        "captured_at_utc": "2026-06-30T12:00:00Z",
-                        "sample_count": 240,
-                        "device": {"controller_name": "ZD Ultimate Legend"},
-                    }
-                ),
-                encoding="utf-8",
-            )
+            modules = ModulePassportService(base_dir=root / "modules")
+            modules.assign("left", "SHARE_CARD_MODULE_NAME")
+            check = StickRecord("2026-06-30T12:00:00Z", trigger=Trigger(0.0, 100.0))
+            modules.append_check("left", check)
+            modules.append_check("left", check)
             ledger = WearLedgerService(base_dir=root / "ledger", utc_now=lambda: _NOW)
             ledger.append(SESSION_START, summary="session")
-            ledger.append(
-                READINESS_CHECK,
-                summary="Readiness check: good",
-                details={"verdict": "good"},
-            )
-            ledger.append(
-                MODULE_CHARACTERIZED,
-                summary="Module characterized: STOCK -> good",
-                details={"overall_status": "good"},
-            )
             ledger.append(
                 SERVICE_NOTE,
                 summary="SHARE_CARD_LOCAL_NOTE_SECRET",
@@ -189,7 +150,7 @@ class ShareCardRendererTests(unittest.TestCase):
             )
             bundle = DiagnosticBundleService(
                 base_dir=root / "bundles",
-                health_report_dir=health_dir,
+                module_passport_service=modules,
                 wear_ledger=ledger,
                 utc_now=lambda: _NOW,
             )
@@ -200,23 +161,27 @@ class ShareCardRendererTests(unittest.TestCase):
             ).to_markdown()
 
         for expected in (
-            "## Trust posture",
+            "## What you can trust",
             "## Device and configuration summary",
             "### Tested settings",
-            "## Latest Health / Readiness / Module / Wear signals",
-            "## Diagnostic Bundle posture",
+            "## Stick modules and usage",
+            "## Diagnostic bundle",
             "### Deliberately not included",
             "## What this evidence can and cannot prove",
-            "zd_health_report_2026-06-30_120000.md",
-            "Readiness-check verdict counts",
-            "Module evidence summary",
+            "Active stick modules: 1",
+            "Saved Stick Checks: 2",
             "Raw event-timing log",
             "Raw app/crash logs",
         ):
             with self.subTest(expected=expected):
                 self.assertIn(expected, markdown)
         self.assertNotIn("SHARE_CARD_LOCAL_NOTE_SECRET", markdown)
+        self.assertNotIn("SHARE_CARD_MODULE_NAME", markdown)
         self.assertIn("service-note text and timestamps", markdown)
+
+    def test_modules_it_could_not_count_are_not_zero(self) -> None:
+        text = build_share_card(now=_NOW).to_markdown()
+        self.assertIn("Saved Stick Checks: ?", text)
 
     def test_forbidden_overclaim_phrases_are_absent(self) -> None:
         card = build_share_card(now=_NOW)

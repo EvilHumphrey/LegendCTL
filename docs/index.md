@@ -6,11 +6,11 @@ description: "Free, open-source, fully-local Windows tool to configure the ZD Ul
 # LegendCTL
 
 A free, open-source (MIT), fully-local **Windows** app for configuring the **ZD Ultimate Legend** controller —
-deadzones, sensitivity curves, polling rate, button mapping, triggers, vibration, lighting, and profiles. It runs
+all four profiles on it, with deadzones, sensitivity curves, polling rate, buttons, triggers, rumble and lights. It runs
 **standalone** (no official ZD app required), talks to the controller over USB-HID, makes **zero network calls**, and
-has no telemetry, drivers, macros, or background service.
+has no telemetry, drivers, macro editor, or background service.
 
-**New:** [use LegendCTL in Chrome or Edge](https://evilhumphrey.github.io/LegendCTL/app/), with nothing to install. Your browser loads that page from GitHub Pages; the Windows app described here makes no network calls.
+**Or** [use LegendCTL in Chrome or Edge](https://evilhumphrey.github.io/LegendCTL/app/), with nothing to install. Your browser loads that page from GitHub Pages; the Windows app described here makes no network calls.
 
 [⬇ Download the latest release](https://github.com/EvilHumphrey/LegendCTL/releases/latest) ·
 [Source on GitHub](https://github.com/EvilHumphrey/LegendCTL)

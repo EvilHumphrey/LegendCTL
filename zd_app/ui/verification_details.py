@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+import dearpygui.dearpygui as dpg
+
 from zd_app.i18n import t
 from zd_app.services.write_verification import SENSITIVITY_8POINT_RIDERS
 from zd_app.storage.restore_point_models import RestoreFieldOutcome
@@ -11,13 +13,13 @@ from zd_app.storage.restore_point_models import RestoreFieldOutcome
 
 _SENSITIVITY_8POINT_HOSTS = dict(SENSITIVITY_8POINT_RIDERS)
 _INDEXED_FIELD_RE = re.compile(
-    r"^(?P<prefix>button_bindings|lighting_zones)\[(?P<item>[^\[\]]+)\]$"
+    r"^(?P<prefix>button_bindings|back_paddle_bindings|lighting_zones)\[(?P<item>[^\[\]]+)\]$"
 )
 _VERIFY_NOTE_KEYS = {
     "read-back did not return a value": "verification_details.note.no_value",
     "read-back value could not be compared": "verification_details.note.could_not_compare",
     "read-back value differs from expected": "verification_details.note.differs",
-    "write-only": "verification_details.note.write_only",
+    "the 8-point curve that was read is a different one": "verification_details.note.other_curve",
 }
 _VERIFY_READ_FAILED_PREFIX = "verify-read failed: "
 _WRITE_ERROR_I18N_KEYS = frozenset({"apply.failure.error.not_available"})
@@ -74,6 +76,15 @@ def _write_error(error: str) -> str:
     return error
 
 
+def add_write_problem_counts(result) -> None:
+    """A line for how many writes failed, and one for each other way some went wrong."""
+
+    dpg.add_text(t("restore_points.result.counts.write_failed", n=result.write_failed))
+    for name in ("write_unknown", "not_sent"):
+        if count := getattr(result, name):
+            dpg.add_text(t(f"restore_points.result.counts.{name}", n=count))
+
+
 def format_verification_outcome(
     outcome: RestoreFieldOutcome,
 ) -> tuple[str, str | None]:
@@ -87,7 +98,7 @@ def format_verification_outcome(
     write_status_key = (
         "verification_details.status.write_ok"
         if outcome.write_succeeded
-        else "verification_details.status.write_failed"
+        else f"verification_details.status.write_{outcome.write_problem}"
     )
     if outcome.verify_matched is True:
         verify_status_key = "verification_details.status.verify_matched"
@@ -129,4 +140,4 @@ def format_verification_outcome(
     return row, expected_observed
 
 
-__all__ = ["format_verification_outcome", "verification_field_label"]
+__all__ = ["add_write_problem_counts", "format_verification_outcome", "verification_field_label"]

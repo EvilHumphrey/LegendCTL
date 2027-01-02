@@ -46,9 +46,7 @@ class IsolatedDiagnosticsTabPersistenceTest(unittest.TestCase):
     def _boot_shell(self, viewport_width: int = 1480, viewport_height: int = 1040):
         shell = make_shell(
             settings_service=MagicMock(),
-            settings=AppSettings(
-                first_run_acknowledged=False, developer_panels_visible=False
-            ),
+            settings=AppSettings(first_run_acknowledged=False),
         )
         shell.settings_service.last_read_skipped_fields = 0
         set_locale("en")
@@ -133,8 +131,7 @@ class IsolatedDiagnosticsTabPersistenceTest(unittest.TestCase):
         screen constructs Status/Actions VISIBLE and selects Guidance only by a
         same-pass ``set_value`` — exactly the ordering the hide-guard exists to
         avoid. A presence transition (controller connect/disconnect) reaches
-        that rebuild via ``_request_presence_rebuild``; a right-rail resize
-        threshold crossing reaches ``rebuild_current_screen`` the same way.
+        that rebuild via ``_request_presence_rebuild``.
 
         Static source proves the bypass; it cannot prove what DPG *paints* for
         that frame, so this is a probe, not a regression lock on a known bug.
@@ -175,8 +172,8 @@ class IsolatedDiagnosticsTabPersistenceTest(unittest.TestCase):
             tab_bar_id_before = dpg.get_alias_id("diagnostics_tab_bar")
 
             # The production presence transition: _request_presence_rebuild
-            # defers rebuild_current_screen + rail refresh. Drain ONCE to run
-            # it — the tab bar is deleted and recreated here.
+            # defers rebuild_current_screen. Drain ONCE to run it — the tab bar
+            # is deleted and recreated here.
             shell._request_presence_rebuild()
             shell._drain_deferred_ui_calls()
 

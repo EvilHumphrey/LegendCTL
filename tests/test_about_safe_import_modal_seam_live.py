@@ -6,7 +6,7 @@ modal builders still carried this repo's recurring shape -- an existence check
 pairing a teardown with a create in ONE render pass:
 
   * ``about._open_license_view``       (About -> "Licenses" button)
-  * ``safe_import.open_file_select``   (Controller -> "Safe Import" button)
+  * ``safe_import.open_file_select``   (Profiles -> Import button)
 
 The Safe Import front door follows the design shipped in v2.6.4
 (LegendCTL PR #29):
@@ -65,7 +65,7 @@ deliberate scope of the Safe Import teardown list.
 
 Both are also screen-scoped. Licenses is an About button and passes
 ``owner_screen=`` to the seam, so ``switch_screen`` cancels its pending
-transition. The Safe Import front door is a Controller button; its deferred
+transition. The Safe Import front door is a button on Profiles; its deferred
 create checks the screen it captured at request time and returns if the user
 has moved on (the shipped mechanism). Either way, a request made a frame before
 the user clicks a nav item is abandoned rather than opened over the destination
@@ -88,6 +88,7 @@ import dearpygui.dearpygui as dpg
 
 from tests.r2_shell_test_helpers import make_shell
 from zd_app import i18n
+from zd_app.ui.app_shell import DELETE_PROFILE_MODAL
 from zd_app.ui.themes import LEGACY_COLOR_ALIASES
 from zd_app.ui.screens import about as about_screen
 from zd_app.ui.screens import safe_import as safe_import_screen
@@ -121,10 +122,10 @@ class _ModalSeamTestBase(unittest.TestCase):
     #: Canonical screen id the site under test is scoped to. Both sites are
     #: screen-scoped (Licenses through ``owner_screen=``, the Safe Import front
     #: door through its deferred create's own screen check), so an armed shell
-    #: parked on the default ``home`` would have every deferred create
-    #: correctly abandoned as stale navigation. Subclasses set this to the
-    #: screen the entry button actually lives on.
-    OWNER_SCREEN = "home"
+    #: parked elsewhere would have every deferred create correctly abandoned
+    #: as stale navigation. Subclasses set this to the screen the entry button
+    #: actually lives on.
+    OWNER_SCREEN = ""
 
     def setUp(self) -> None:
         i18n.set_locale("en")
@@ -151,13 +152,13 @@ class _ModalSeamTestBase(unittest.TestCase):
         Both interleavings: the user navigates before the teardown pass, and
         between the teardown and create passes. Fail-on-base: with no screen
         scoping (no ``owner_screen`` for Licenses; no screen check in the Safe
-        Import front door's deferred create) the modal lands on top of Home.
+        Import front door's deferred create) the modal lands on top of Settings.
         """
 
         invoke()
         if navigate_after_teardown:
             self._drain(shell)
-        shell.switch_screen("home")
+        shell.switch_screen("settings")
         self._drain(shell)
         self._drain(shell)
 
@@ -399,7 +400,7 @@ class SafeImportFileSelectSeamTests(_ModalSeamTestBase):
     would only see the fresh inline path.
     """
 
-    OWNER_SCREEN = "controller"
+    OWNER_SCREEN = "profiles"
 
     def test_file_select_create_is_split_from_teardown(self) -> None:
         self._new_context()
@@ -539,7 +540,7 @@ class SafeImportFileSelectSeamTests(_ModalSeamTestBase):
     ) -> None:
         # A reopen: the stale front door is what routes it through the seam.
         # The guard is the deferred create's own screen check (fail-on-base:
-        # without it the front door lands over Home).
+        # without it the front door lands over Settings).
         self._new_context()
         shell = self._build_shell()
         self._seed_stale_hidden_modal(_FILE_MODAL)
@@ -563,7 +564,7 @@ class SafeImportFileSelectSeamTests(_ModalSeamTestBase):
             navigate_after_teardown=False,
         )
 
-    def test_file_select_opens_normally_while_the_user_stays_on_controller(
+    def test_file_select_opens_normally_while_the_user_stays_on_the_page(
         self,
     ) -> None:
         # Anti-vacuity for the two navigation tests: the same reopen, with no
@@ -584,9 +585,8 @@ class SafeImportFileSelectSeamTests(_ModalSeamTestBase):
     def test_file_select_fresh_open_builds_inline(self) -> None:
         # Nothing precedes a fresh open, so there is no teardown to separate
         # from the create and it builds synchronously, even on an armed shell.
-        # Law-safe because its only entry button sits inside the Controller
-        # editor, which cannot be clicked while any modal stands (or while
-        # busy). The picker-return tests rely on this synchronous build.
+        # Law-safe because its only entry button is on the Profiles page, which
+        # cannot be clicked while any modal stands. The picker-return tests rely on this synchronous build.
         self._new_context()
         shell = self._build_shell()
 
@@ -605,13 +605,12 @@ class SafeImportFileSelectSeamTests(_ModalSeamTestBase):
         # lands on the next pass. Built inline in that gap, the front door
         # would be standing when that create runs, and the other modal would
         # never render. In production the holder is typically a threaded HID
-        # job's outcome modal, drained in the same tick that re-enables the
-        # Import button; Save As stands in for it here.
+        # job's outcome modal; the Delete question stands in for it here.
         # Fail-on-base: without the slot check the front door is built inline.
         self._new_context()
         shell = self._build_shell()
 
-        shell._open_save_as_modal()
+        shell.confirm_delete_named_wrapper_profile("Apex")
         self._drain(shell)  # its teardown pass; its create is queued
         self.assertTrue(shell._modal_swap_pending)
 
@@ -623,7 +622,7 @@ class SafeImportFileSelectSeamTests(_ModalSeamTestBase):
             "holds the create slot",
         )
         self._drain(shell)  # the holder's create pass
-        self.assertTrue(dpg.does_item_exist("wrapper_profile_save_as_modal"))
+        self.assertTrue(dpg.does_item_exist(DELETE_PROFILE_MODAL))
         self._drain(shell)
         self._drain(shell)
         self.assertFalse(
@@ -642,7 +641,7 @@ class SafeImportFileSelectSeamTests(_ModalSeamTestBase):
         self._new_context()
         shell = self._build_shell()
 
-        shell._open_save_as_modal()
+        shell.confirm_delete_named_wrapper_profile("Apex")
         safe_import_screen.open_file_select(shell)
         self.assertFalse(dpg.does_item_exist(_FILE_MODAL))
 
@@ -651,7 +650,7 @@ class SafeImportFileSelectSeamTests(_ModalSeamTestBase):
 
         self.assertTrue(dpg.does_item_exist(_FILE_MODAL))
         self.assertTrue(dpg.does_item_exist(_FILE_PATH_INPUT))
-        self.assertFalse(dpg.does_item_exist("wrapper_profile_save_as_modal"))
+        self.assertFalse(dpg.does_item_exist(DELETE_PROFILE_MODAL))
 
 
 def _descendants(root: str) -> list[int]:

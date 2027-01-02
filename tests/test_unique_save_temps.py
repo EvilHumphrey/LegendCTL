@@ -15,7 +15,7 @@ from zd_app.models import AppSettings, WrapperProfile
 from zd_app.storage import atomic_write
 from zd_app.storage.settings_store import SettingsStore
 from zd_app.storage.snapshot_codec import snapshot_from_dict
-from zd_app.storage.wrapper_profile_store import WrapperProfileStore
+from zd_app.storage.wrapper_profile_store import WrapperProfileError, WrapperProfileStore
 
 
 class UniqueSaveTempTests(unittest.TestCase):
@@ -76,7 +76,6 @@ class UniqueSaveTempTests(unittest.TestCase):
 
                 payload = record.to_dict()
                 if kind == "settings":
-                    payload["setup_drawer_dismissed"] = False
                     loaded = store.load()
                     self.assertEqual(loaded.diagnostics_bundle_dir, record.diagnostics_bundle_dir)
                     self.assertIsNone(result)
@@ -119,8 +118,13 @@ class UniqueSaveTempTests(unittest.TestCase):
                     raise OSError("cannot wrap descriptor")
 
                 with mock.patch.object(atomic_write.os, "fdopen", side_effect=fail_fdopen):
-                    with self.assertRaisesRegex(OSError, "cannot wrap descriptor"):
+                    with self.assertRaises((OSError, WrapperProfileError)) as raised:
                         store.save(make_record("replacement"))
+                error = raised.exception
+                self.assertEqual(
+                    str(error.__cause__ if kind == "profile" else error),
+                    "cannot wrap descriptor",
+                )
 
                 self.assertEqual(target.read_bytes(), before)
                 self.assertEqual(list(target.parent.glob("*.tmp")), [])

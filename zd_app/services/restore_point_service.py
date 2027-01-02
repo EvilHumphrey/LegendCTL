@@ -9,9 +9,7 @@ Capture flow:
        success signal that the coverage map needs).
     2. If fresh read produces enough fields, build a snapshot at
        ``CaptureSource.FRESH_READ``.
-    3. Otherwise, if a recent cached snapshot was provided (within
-       ``fresh_read_max_age_s``), use it at ``CaptureSource.CACHED_SNAPSHOT``.
-    4. Otherwise log and return ``None``.
+    3. Otherwise log and return ``None``.
 
 Restore flow:
     1. Create a ``before_restore`` restore point of current state.
@@ -35,7 +33,7 @@ import secrets
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Callable, Iterable, Mapping, Optional
+from typing import Callable, Collection, Iterable, Mapping, Optional
 
 from zd_app.services.restore_field_formatting import format_field_value
 from zd_app.services.settings_apply_coordinator import (
@@ -43,11 +41,12 @@ from zd_app.services.settings_apply_coordinator import (
     snapshot_as_sent,
 )
 from zd_app.services.write_verification import (
-    WRITE_ONLY_FIELDS as _PREVIEW_EXCLUDED_FIELDS,
     SENSITIVITY_8POINT_RIDERS as _SENSITIVITY_8POINT_RIDERS,
-    apply_labels_for as _apply_labels_for,
+    apply_label_for_entry,
+    shows_another_curve,
     attempted_fields_as_sent as _attempted_fields_as_sent,
     build_field_outcomes as _build_field_outcomes,
+    count_write_problems,
     fresh_read,
     label_for_restore_result as _label_for,
     mismatched_collection_entries as _mismatched_collection_entries,
@@ -58,15 +57,16 @@ from zd_app.services.write_verification import (
 from zd_app.services.wear_ledger import WearLedgerService
 from zd_app.services.wear_ledger.models import RP_CAPTURE, RP_DELETE, RP_RESTORE
 from zd_app.services.settings_service import (
-    BackPaddleBinding,
     ButtonSlot,
     ControllerSnapshot,
     LightingZone,
     MacroSlot,
     SettingsService,
+    profile_number,
 )
 from zd_app.storage.restore_point_models import (
     KIND,
+    OTHER_PROFILE_SCHEMA_VERSION,
     SCHEMA_VERSION,
     CaptureSource,
     CoverageCategory,
@@ -83,6 +83,7 @@ from zd_app.storage.restore_point_models import (
     RestorePreview,
     RestoreResult,
     SkippedFile,
+    restore_point_to_dict,
 )
 from zd_app.storage.restore_point_store import RestorePointStore
 
@@ -104,6 +105,10 @@ class ControllerPresenceChangedError(RuntimeError):
         self.writes_may_have_occurred = writes_may_have_occurred
 
 
+class RestorePreviewOutdatedError(RuntimeError):
+    """A setting changed between the preview and the restore. Nothing was sent."""
+
+
 def _presence_guard_allows(presence_guard: Callable[[], bool] | None) -> bool:
     return presence_guard is None or presence_guard()
 
@@ -119,9 +124,6 @@ def _require_restore_presence(
         )
 
 
-FRESH_READ_MAX_AGE_S = 30.0
-"""Default staleness threshold per the "Staleness threshold" rule."""
-
 _BEFORE_RESTORE_TITLE_MAX_CHARS = 256
 
 
@@ -134,7 +136,7 @@ _SCALAR_FIELDS: tuple[tuple[str, CoverageCategory, bool], ...] = (
     ("step_size", CoverageCategory.DEVICE, True),
     # Rumble strength is presentation, so
     # vibration sits in COSMETIC matching the Safe-Import buckets. This is
-    # what groups the RP-detail and Device-vs-Profile rows under Cosmetic.
+    # what groups its rows in a restore point under Cosmetic.
     ("vibration", CoverageCategory.COSMETIC, True),
     ("deadzones", CoverageCategory.FEEL, True),
     ("axis_inversion_left", CoverageCategory.FEEL, True),
@@ -202,13 +204,7 @@ class RestorePointService:
         batch_read_budget_s: float = 8.0,
         post_apply_read_settle_s: float = 0.25,
         sleep: Callable[[float], None] = time.sleep,
-        on_back_paddle_apply: Optional[
-            Callable[[MacroSlot, BackPaddleBinding], None]
-        ] = None,
     ) -> None:
-        # Paddles can't be read back, so each one sent has to be reported here or
-        # the caller keeps showing the binding from before the restore.
-        self._on_back_paddle_apply = on_back_paddle_apply
         self._store = store
         self._settings_service = settings_service
         self._apply_coordinator = apply_coordinator
@@ -226,7 +222,7 @@ class RestorePointService:
         # SettingsService.get_all_settings (a misbehaving device burns the
         # full per-read timeout on every getter). Skipped fields are recorded
         # in read_errors (see _BATCH_BUDGET_SKIP_ERROR) so coverage and the
-        # Device-vs-Profile screen see them as unreadable, not absent.
+        # the app see them as unreadable, not absent.
         # 0 or negative disables the budget.
         self._batch_read_budget_s = batch_read_budget_s
         # Settle between restore()'s apply burst and its verify fresh-read.
@@ -260,7 +256,7 @@ class RestorePointService:
     ) -> tuple[ControllerSnapshot, dict[str, object], dict[str, str]]:
         """Public wrapper over :meth:`_do_fresh_read` for non-capture callers.
 
-        The Device-vs-Profile diff screen needs the ``(snapshot, read_success,
+        Who shows it needs the ``(snapshot, read_success,
         read_errors)`` triple — not just the snapshot — so it can honestly
         distinguish a field that was *unreadable* (HID timeout / error) from one
         that is *legitimately absent*. ``_do_fresh_read`` already produces the
@@ -304,22 +300,23 @@ class RestorePointService:
         *,
         title: Optional[str] = None,
         device_identity: Optional[DeviceIdentity] = None,
-        fresh_read_max_age_s: float = FRESH_READ_MAX_AGE_S,
-        cached_snapshot: Optional[ControllerSnapshot] = None,
-        cached_snapshot_ts: Optional[float] = None,
         presence_guard: Callable[[], bool] | None = None,
+        reuse_identical: bool = False,
+        keep: Iterable[str] = (),
     ) -> Optional[RestorePoint]:
         """Capture a restore point. Returns ``None`` if no usable snapshot.
+
+        Making room for the new one never removes the ids in ``keep``.
+
+        With ``reuse_identical``, a launch copy that already holds exactly the
+        same settings is returned instead of saving another.
 
         Tries a fresh-read first (calls each public ``settings_service.get_*``
         method and tracks per-field success). If the fresh read returns
         anything at all, the restore point uses
         :attr:`CaptureSource.FRESH_READ` even when some fields fail (the
-        coverage map honestly reflects which fields didn't read). If every
-        fresh-read attempt fails AND a cached snapshot was provided that is
-        within ``fresh_read_max_age_s``, falls back to
-        :attr:`CaptureSource.CACHED_SNAPSHOT`. Otherwise logs + returns None
-        per the "Fresh-read rule".
+        coverage map honestly reflects which fields didn't read). If nothing
+        was read, logs + returns None: an older read isn't a copy of now.
 
         When ``prune_on_capture`` is enabled (default), store retention
         pruning runs after the save + wear-ledger append; a prune failure is
@@ -341,38 +338,21 @@ class RestorePointService:
         capture_source = CaptureSource.FRESH_READ
         read_success = _restorable_reads(snapshot, read_success)
         if not _any_restorable(read_success):
-            if cached_snapshot is None or cached_snapshot_ts is None:
-                logger.warning(
-                    "restore-point capture: fresh read returned nothing and no "
-                    "cached snapshot available (trigger=%s)",
-                    trigger.type,
-                )
-                return None
-            age = self._clock() - cached_snapshot_ts
-            if age > fresh_read_max_age_s:
-                logger.warning(
-                    "restore-point capture: fresh read failed and cached "
-                    "snapshot is %.1fs old (> %.1fs threshold) — refusing to "
-                    "save a stale snapshot (trigger=%s)",
-                    age,
-                    fresh_read_max_age_s,
-                    trigger.type,
-                )
-                return None
-            snapshot = cached_snapshot
-            read_success = _restorable_reads(
-                snapshot, _read_success_from_snapshot(snapshot)
+            logger.warning(
+                "restore-point capture: the read returned nothing (trigger=%s)",
+                trigger.type,
             )
-            if not _any_restorable(read_success):
-                return None
-            capture_source = CaptureSource.CACHED_SNAPSHOT
+            return None
 
         moment = self._utc_now()
         rp_id = self._id_factory(moment)
         rp_title = title if title else _default_title(trigger, moment)
         coverage = _build_coverage(snapshot, read_success, capture_source)
+        controller_profile = profile_number(self._settings_service)
         rp = RestorePoint(
-            schema_version=SCHEMA_VERSION,
+            schema_version=(
+                SCHEMA_VERSION if controller_profile == 1 else OTHER_PROFILE_SCHEMA_VERSION
+            ),
             kind=KIND,
             id=rp_id,
             created_at=_iso_from_datetime(moment),
@@ -384,7 +364,9 @@ class RestorePointService:
             snapshot=snapshot,
             coverage=coverage,
             last_restore_attempt=None,
+            controller_profile=controller_profile,
         )
+        existing = self._find_identical(rp) if reuse_identical else None
         # Final commit guard: reads and object construction above are harmless;
         # the durable restore input begins here.
         if not _presence_guard_allows(presence_guard):
@@ -394,6 +376,8 @@ class RestorePointService:
                 trigger.type,
             )
             return None
+        if existing is not None:
+            return existing
         self._store.save(rp)
         if self._wear_ledger is not None:
             self._wear_ledger.append(
@@ -417,7 +401,7 @@ class RestorePointService:
             # Callers use this object to admit their dependent write operation.
             # A prune failure must never fail or roll back this saved capture.
             try:
-                pruned = self._store.prune(protect={rp.id})
+                pruned = self._store.prune(protect={rp.id, *keep})
             except Exception:  # noqa: BLE001
                 logger.warning(
                     "restore-point retention prune failed after capture %s",
@@ -432,6 +416,41 @@ class RestorePointService:
                         ", ".join(pruned),
                     )
         return rp
+
+    def _find_identical(self, rp: RestorePoint) -> Optional[RestorePoint]:
+        """The device's oldest or newest launch copy, if it matches exactly.
+
+        Cleanup never removes those two, so the match stays available. Only
+        points from this app version count, so how the settings are stored and
+        interpreted is the same too.
+        """
+
+        wanted = _comparable_content(rp)
+        try:
+            saved, skipped = self._store.list()
+        except OSError:
+            logger.warning("could not look for an identical restore point", exc_info=True)
+            return None
+        if skipped:
+            # One it can't read might be the newest, or share the match's id.
+            return None
+        launches = sorted(
+            (
+                other
+                for other in saved
+                if other.trigger.type == "first_readable_connect"
+                and other.device_identity.product_string
+                == rp.device_identity.product_string
+                and other.controller_profile == rp.controller_profile
+            ),
+            key=lambda other: other.created_at,
+        )
+        ids = [other.id for other in saved]
+        for other in (launches[-1:] + launches[:1]):
+            # Restoring looks a point up by id, so a shared one may be another file.
+            if ids.count(other.id) == 1 and _comparable_content(other) == wanted:
+                return other
+        return None
 
     def _do_fresh_read(
         self,
@@ -453,14 +472,15 @@ class RestorePointService:
         prepared: PreparedRestore,
         *,
         acknowledge_identity_unknown: bool = False,
-        acknowledge_write_only_paddles: bool = False,
         presence_guard: Callable[[], bool] | None = None,
     ) -> RestoreResult:
         """Apply the exact content previously prepared for confirmation.
 
         Flow per the "Apply coordinator interaction" design:
 
-        1. Save a ``before_restore`` restore point of current state.
+        1. Save a ``before_restore`` restore point of current state. If it has
+           another value than the preview showed, stop there with
+           :class:`RestorePreviewOutdatedError`.
         2. Filter the captured snapshot to writable + (not-excluded) fields
            that the original capture actually recorded.
         3. Apply via the injected :class:`SettingsApplyCoordinator`.
@@ -477,12 +497,6 @@ class RestorePointService:
         ``acknowledge_identity_unknown`` must be literal ``True`` before any
         capture, device read, or write. It acknowledges intent to apply to the
         connected compatible controller; it does not establish unit identity.
-
-        A prepared restore containing write-only back-paddle bindings also
-        requires the confirmation UI's dedicated acknowledgement to be the
-        literal boolean ``True``.  Enforcing that at this final service
-        boundary prevents a callback or alternate caller from silently
-        bypassing the disclosure.
 
         Returns a :class:`RestoreResult` describing the outcome.
         """
@@ -503,18 +517,13 @@ class RestorePointService:
 
         return self._run_in_prepared_session(
             prepared,
-            lambda: self._restore_in_session(
-                prepared,
-                acknowledge_write_only_paddles=acknowledge_write_only_paddles,
-                presence_guard=session_guard,
-            ),
+            lambda: self._restore_in_session(prepared, presence_guard=session_guard),
         )
 
     def _restore_in_session(
         self,
         prepared: PreparedRestore,
         *,
-        acknowledge_write_only_paddles: bool,
         presence_guard: Callable[[], bool],
     ) -> RestoreResult:
         _require_restore_presence(presence_guard, writes_may_have_occurred=False)
@@ -536,17 +545,6 @@ class RestorePointService:
                     for slot, mapping in (filtered.button_bindings or {}).items()
                     if slot.name not in promised
                 },
-            )
-        actual_paddle_slots = tuple(
-            slot.name
-            for slot in MacroSlot
-            if slot in (filtered.back_paddle_bindings or {})
-        )
-        if actual_paddle_slots != prepared.write_only_paddle_slots:
-            raise ValueError("prepared restore paddle disclosure does not match payload")
-        if actual_paddle_slots and acknowledge_write_only_paddles is not True:
-            raise PermissionError(
-                "write-only back-paddle bindings require explicit acknowledgement"
             )
 
         # 1. before_restore safety snapshot.
@@ -571,8 +569,32 @@ class RestorePointService:
             # after a firmware change or an intentional cross-device restore.
             device_identity=_unknown_device_identity(),
             presence_guard=presence_guard,
+            keep=(target_rp.id,),
         )
         before_id = before_rp.id if before_rp is not None else None
+        if before_rp is not None and not _shows_what_is_there(
+            prepared.preview,
+            _build_restore_preview(
+                target_rp, before_rp.snapshot, {}, excluded_fields=excluded
+            ),
+        ):
+            raise RestorePreviewOutdatedError("a setting changed since the preview")
+        shown = {delta.field_name: delta.current_value for delta in prepared.preview.fields}
+
+        def macro_not_shown(slot, binding) -> bool:
+            # The preview couldn't read it, so nobody was told there's a macro.
+            return (
+                isinstance(slot, MacroSlot)
+                and binding.macro is not None
+                and shown.get(f"back_paddle_bindings[{slot.name}]") is None
+            )
+
+        writing = filtered.back_paddle_bindings or {}
+        if before_rp is not None and any(
+            slot in writing and macro_not_shown(slot, binding)
+            for slot, binding in (before_rp.snapshot.back_paddle_bindings or {}).items()
+        ):
+            raise RestorePreviewOutdatedError("there's a macro the preview didn't show")
 
         _require_restore_presence(
             presence_guard,
@@ -599,12 +621,20 @@ class RestorePointService:
             presence_guard,
             writes_may_have_occurred=False,
         )
-        if self._on_back_paddle_apply is None:
-            apply_result = self._apply_coordinator.apply_snapshot(filtered)
-        else:
-            apply_result = self._apply_coordinator.apply_snapshot(
-                filtered, on_back_paddle_apply=self._on_back_paddle_apply
-            )
+        # Before it sends anything, the coordinator reads the buttons once more.
+        def button_read(slot, mapping) -> None:
+            field = "back_paddle_bindings" if isinstance(slot, MacroSlot) else "button_bindings"
+            name = f"{field}[{slot.name}]"
+            saved = (getattr(before_rp.snapshot, field) or {}) if before_rp is not None else {}
+            known = format_field_value(name, saved[slot]) if slot in saved else shown.get(name)
+            if macro_not_shown(slot, mapping) or known not in (
+                None, format_field_value(name, mapping)
+            ):
+                raise RestorePreviewOutdatedError("a button changed since the preview")
+
+        apply_result = self._apply_coordinator.apply_snapshot(
+            filtered, on_binding_read=button_read, replacing=tuple(slot.name for slot in writing)
+        )
         # Not if every button was left alone, or nothing could be sent.
         may_have_written = apply_result.nothing_sent is not True
         _require_restore_presence(
@@ -650,7 +680,7 @@ class RestorePointService:
         )
 
         wrote_succeeded = sum(1 for f in field_outcomes if f.write_succeeded)
-        write_failed = sum(1 for f in field_outcomes if not f.write_succeeded)
+        problems = count_write_problems(field_outcomes)
         verified_matched = sum(1 for f in field_outcomes if f.verify_matched is True)
         # A write-failed field was not written by this Restore, so an absent
         # read-back must not inflate the "written but could not verify" count.
@@ -663,7 +693,7 @@ class RestorePointService:
         mismatched = sum(1 for f in field_outcomes if f.verify_matched is False)
         label = _label_for(
             attempted=len(field_outcomes),
-            write_failed=write_failed,
+            write_failed=sum(problems.values()),
             mismatched=mismatched,
             could_not_verify=could_not_verify,
         )
@@ -676,7 +706,7 @@ class RestorePointService:
             label=label,
             attempted=len(field_outcomes),
             wrote_succeeded=wrote_succeeded,
-            write_failed=write_failed,
+            **problems,
             verified_matched=verified_matched,
             could_not_verify=could_not_verify,
             mismatched=mismatched,
@@ -686,7 +716,20 @@ class RestorePointService:
             sensitivity_downgrades=apply_result.sensitivity_downgrades,
             unverified_writes=unverified_writes,
             kept_bindings=kept_bindings,
-            readback_snapshot=(readback if _any_read_succeeded(read_success) else None),
+            left_out_curves=apply_result.left_out_curves,
+            missing_before=(
+                _not_in(
+                    before_rp.snapshot,
+                    [f.field_name for f in field_outcomes if f.write_problem != "not_sent"],
+                    verified_snapshot,
+                    {f.setting_label for f in apply_result.failed if f.problem == "not_sent"},
+                )
+                if before_rp is not None
+                else ()
+            ),
+            nothing_sent=not may_have_written,
+            readback_snapshot=(readback if any_read_succeeded(read_success) else None),
+            controller_profile=target_rp.controller_profile,
         )
 
         # 6. Persist RestoreAttemptRecord onto the restore point.
@@ -695,7 +738,7 @@ class RestorePointService:
             label=label,
             attempted=len(field_outcomes),
             wrote_succeeded=wrote_succeeded,
-            write_failed=write_failed,
+            **problems,
             verified_matched=verified_matched,
             could_not_verify=could_not_verify,
             mismatched=mismatched,
@@ -704,7 +747,7 @@ class RestorePointService:
         # a committed write is best effort and never rewrites source content.
         _require_restore_presence(presence_guard, writes_may_have_occurred=may_have_written)
         if result.nothing_written:
-            return result  # No attempt to record: every setting was left alone.
+            return result  # Nothing reached the controller, so there's no restore to record.
         try:
             self._store.record_restore_attempt(target_rp, record)
         except Exception:  # noqa: BLE001 - preserve the committed result/rollback
@@ -726,7 +769,7 @@ class RestorePointService:
                     "result_label": label.value,
                     "attempted": len(field_outcomes),
                     "wrote_succeeded": wrote_succeeded,
-                    "write_failed": write_failed,
+                    **problems,
                     "verified_matched": verified_matched,
                     "could_not_verify": could_not_verify,
                     "mismatched": mismatched,
@@ -798,6 +841,9 @@ class RestorePointService:
     def _prepare_restore_in_session(self, rp_id, excluded_fields, admission) -> PreparedRestore:
         excluded = set(excluded_fields or ())
         target_rp = self._store.load(rp_id)
+        if target_rp.controller_profile != profile_number(self._settings_service):
+            # What's there now would be another profile's, and so would the restore.
+            raise ValueError(f"restore point is from profile {target_rp.controller_profile}")
         current_snapshot, _read_success, read_errors = self._do_fresh_read()
         preview = _build_restore_preview(
             target_rp,
@@ -805,21 +851,10 @@ class RestorePointService:
             read_errors,
             excluded_fields=excluded,
         )
-        filtered, _attempted_fields = _filter_snapshot_for_restore(
-            target_rp.snapshot,
-            target_rp.coverage,
-            excluded,
-        )
-        paddle_slots = tuple(
-            slot.name
-            for slot in MacroSlot
-            if slot in (filtered.back_paddle_bindings or {})
-        )
         prepared = PreparedRestore.from_restore_point(
             target_rp,
             preview=preview,
             excluded_fields=tuple(excluded),
-            write_only_paddle_slots=paddle_slots,
             session_admission=admission,
         )
         if not self.prepared_session_is_current(prepared):
@@ -833,8 +868,7 @@ class RestorePointService:
         Reads the live controller via the same :meth:`_do_fresh_read`
         machinery used by :meth:`capture` and :meth:`restore`, then walks
         the same writable-and-captured field set :func:`_filter_snapshot_for_restore`
-        identifies for the restore — minus the write-only fields the device
-        can't read back (see :data:`_PREVIEW_EXCLUDED_FIELDS`).
+        identifies for the restore.
 
         On a per-field read failure (HID timeout, exception, or a clean
         ``None`` return), the impacted entry's ``current_value`` is ``None``
@@ -853,7 +887,7 @@ class RestorePointService:
 # ---------------------------------------------------------------------------
 
 
-def _any_read_succeeded(read_success: Mapping[str, object]) -> bool:
+def any_read_succeeded(read_success: Mapping[str, object]) -> bool:
     for value in read_success.values():
         if isinstance(value, bool):
             if value:
@@ -867,7 +901,7 @@ def _any_read_succeeded(read_success: Mapping[str, object]) -> bool:
 def _any_restorable(read_success: Mapping[str, object]) -> bool:
     """Whether a restore point of these reads could put anything back."""
 
-    return _any_read_succeeded(
+    return any_read_succeeded(
         {k: v for k, v in read_success.items() if k in _STATIC_WRITABLE_FIELDS}
     )
 
@@ -875,12 +909,16 @@ def _any_restorable(read_success: Mapping[str, object]) -> bool:
 def _restorable_reads(
     snapshot: ControllerSnapshot, read_success: Mapping[str, object]
 ) -> dict[str, object]:
-    """``read_success`` without the buttons this app can't write back.
+    """``read_success`` for what can be put back.
 
-    They were read, but the saved file leaves them out.
+    Buttons this app can't write back were read, but the saved file leaves them
+    out. And a stick's curve can be put back if only the 8-point one was read.
     """
 
     reads = dict(read_success)
+    for rider, host in _SENSITIVITY_8POINT_RIDERS:
+        if getattr(snapshot, rider, None) is not None:
+            reads[host] = True
     slots = reads.get("button_bindings")
     if isinstance(slots, set):
         reads["button_bindings"] = {
@@ -889,34 +927,11 @@ def _restorable_reads(
     return reads
 
 
-def _read_success_from_snapshot(snapshot: ControllerSnapshot) -> dict[str, object]:
-    """Derive a per-field success map from an already-built snapshot.
-
-    Used when falling back to a cached snapshot: we can't tell from the
-    snapshot alone whether a None was "didn't read" vs "legitimate None", so
-    we conservatively treat non-None as captured and None as not_captured.
-    This is the explicit honesty trade-off the cached-snapshot mode makes —
-    documented at :attr:`CaptureSource.CACHED_SNAPSHOT`.
-    """
-
-    bindings = snapshot.button_bindings or {}
-    paddles = snapshot.back_paddle_bindings or {}
-    zones = snapshot.lighting_zones or {}
+def _comparable_content(rp: RestorePoint) -> dict[str, object]:
+    payload = restore_point_to_dict(rp)
     return {
-        "polling_rate": snapshot.polling_rate is not None,
-        "step_size": snapshot.step_size is not None,
-        "vibration": snapshot.vibration is not None,
-        "deadzones": snapshot.deadzones is not None,
-        "axis_inversion_left": snapshot.axis_inversion_left is not None,
-        "axis_inversion_right": snapshot.axis_inversion_right is not None,
-        "sensitivity_left": snapshot.sensitivity_left is not None,
-        "sensitivity_right": snapshot.sensitivity_right is not None,
-        "trigger_left": snapshot.trigger_left is not None,
-        "trigger_right": snapshot.trigger_right is not None,
-        "motion_settings": snapshot.motion_settings is not None,
-        "button_bindings": set(bindings.keys()),
-        "back_paddle_bindings": set(paddles.keys()),
-        "lighting_zones": set(zones.keys()),
+        key: payload[key]
+        for key in ("app_version", "app_build_commit", "device_identity", "snapshot", "coverage")
     }
 
 
@@ -987,16 +1002,6 @@ def _build_coverage(
     )
 
 
-def restored_field_names(prepared: PreparedRestore) -> tuple[str, ...]:
-    """The snapshot fields a confirmed ``prepared`` restore will write."""
-
-    target = prepared.materialize()
-    _filtered, attempted = _filter_snapshot_for_restore(
-        target.snapshot, target.coverage, set(prepared.excluded_fields)
-    )
-    return tuple(attempted)
-
-
 def _filter_snapshot_for_restore(
     snapshot: ControllerSnapshot,
     coverage: RestorePointCoverage,
@@ -1055,9 +1060,9 @@ def _filter_snapshot_for_restore(
         attempted.append(name)
 
     # 8-point sensitivity riders (see _SENSITIVITY_8POINT_RIDERS). A rider is
-    # carried and initially verified only when its 3-point host is restore-eligible
-    # (writable, captured, not excluded — i.e. present in ``attempted``) AND the
-    # capture actually recorded an 8-point curve for that stick. When it applies,
+    # carried and initially verified when the capture recorded an 8-point curve for
+    # that stick and its host isn't excluded. A capture can have missed the 3-point
+    # one; then there is just no fallback. When it applies,
     # the rider REPLACES the host in ``attempted`` so the verify pass compares
     # the 0x86 read-back the coordinator normally writes; a later recorded
     # downgrade converts the verification target back to the host. The host's
@@ -1065,18 +1070,47 @@ def _filter_snapshot_for_restore(
     # fallback. Honoring the rider name in ``excluded`` lets a caller force the
     # 3-point path for a stick.
     for rider_name, host_name in _SENSITIVITY_8POINT_RIDERS:
-        if rider_name in excluded:
-            continue
-        if host_name not in attempted:
+        if rider_name in excluded or host_name in excluded:
             continue
         rider_value = getattr(snapshot, rider_name)
         if rider_value is None:
             continue
         kwargs[rider_name] = rider_value
-        attempted[attempted.index(host_name)] = rider_name
+        if host_name in attempted:
+            attempted[attempted.index(host_name)] = rider_name
+        else:
+            attempted.append(rider_name)
 
     filtered = ControllerSnapshot(**kwargs)  # type: ignore[arg-type]
     return filtered, attempted
+
+
+def _not_in(
+    saved: ControllerSnapshot,
+    names: Iterable[str],
+    sent: ControllerSnapshot,
+    not_sent: Collection[str] = (),
+) -> tuple[str, ...]:
+    """Which of the fields that were sent ``saved`` can't put back.
+
+    ``not_sent`` has the labels of the buttons and zones that never went out.
+    """
+
+    collections = {name for name, *_ in _COLLECTION_FIELDS}
+    missing: list[str] = []
+    for name in names:
+        if name in collections:
+            held = getattr(saved, name) or {}
+            missing += [
+                f"{name}[{key.name}]"
+                for key in getattr(sent, name)
+                if key not in held and apply_label_for_entry(name, key) not in not_sent
+            ]
+            continue
+        stick = name.removesuffix("_8point")
+        if getattr(saved, stick) is None and getattr(saved, f"{stick}_8point", None) is None:
+            missing.append(name)
+    return tuple(missing)
 
 
 def restorable_field_names(rp: RestorePoint) -> tuple[str, ...]:
@@ -1112,8 +1146,7 @@ def verify_applied_snapshot(
     * mismatched — the device read back a value that differs from what was
       applied;
     * unverifiable — no honest read-back exists: a scalar (or rider), slot or
-      zone read back nothing, or a ``back_paddle_bindings`` entry — a write-only HID
-      surface (see :data:`_PREVIEW_EXCLUDED_FIELDS`) the device cannot echo.
+      zone read back nothing.
 
     Both lists empty == every written field was positively confirmed.
     """
@@ -1134,6 +1167,8 @@ def verify_applied_snapshot(
             unverifiable.append(name)
         elif _readback_differs(name, getattr(applied, name), read_value):
             mismatched.append(name)
+        elif shows_another_curve(name, readback):
+            unverifiable.append(name)
 
     for name, _category, writable in _SCALAR_FIELDS:
         if not writable:
@@ -1168,8 +1203,7 @@ def _build_restore_preview(
 ) -> RestorePreview:
     """Walk the field surface restore() would write and compare RP vs live.
 
-    Excludes :data:`_PREVIEW_EXCLUDED_FIELDS` (write-only HID surfaces
-    that can't be read back). Collections (``button_bindings``,
+    Collections (``button_bindings``, ``back_paddle_bindings``,
     ``lighting_zones``) expand to one delta per RP-captured slot/zone so
     the modal can call out exactly which binding or zone changed —
     aggregate-level "button_bindings: <huge dict> -> <huge dict>" would
@@ -1181,12 +1215,24 @@ def _build_restore_preview(
     _, attempted_fields = _filter_snapshot_for_restore(
         target_snapshot,
         rp.coverage,
-        excluded=set(_PREVIEW_EXCLUDED_FIELDS) | set(excluded_fields or ()),
+        excluded=set(excluded_fields or ()),
     )
 
     deltas: list[RestoreFieldDelta] = []
     kept: list[str] = []
+    finer_curves = {host: rider for rider, host in _SENSITIVITY_8POINT_RIDERS}
+    rough_curves = dict(_SENSITIVITY_8POINT_RIDERS)
     for name in attempted_fields:
+        rough = rough_curves.get(name)
+        if (
+            rough is not None
+            and getattr(current_snapshot, name) is None
+            and getattr(current_snapshot, rough) is not None
+            and getattr(target_snapshot, rough) is not None
+        ):
+            # A fresh read only has that one alone if the controller has no 8-point
+            # curves. Then it's also the one that will be replaced.
+            name = rough
         if name == "button_bindings":
             target_collection = target_snapshot.button_bindings or {}
             current_collection = current_snapshot.button_bindings or {}
@@ -1205,26 +1251,28 @@ def _build_restore_preview(
                         aggregate_read_error=agg_err,
                     )
                 )
-        elif name == "lighting_zones":
-            target_collection = target_snapshot.lighting_zones or {}
-            current_collection = current_snapshot.lighting_zones or {}
-            agg_err = read_errors.get("lighting_zones")
-            for zone, target_value in target_collection.items():
+        elif name in ("back_paddle_bindings", "lighting_zones"):
+            current_collection = getattr(current_snapshot, name) or {}
+            for key, target_value in (getattr(target_snapshot, name) or {}).items():
                 deltas.append(
                     _collection_field_delta(
-                        field_name=f"lighting_zones[{zone.name}]",
+                        field_name=f"{name}[{key.name}]",
                         target_value=target_value,
-                        current_value=current_collection.get(zone),
-                        current_present=zone in current_collection,
-                        aggregate_read_error=agg_err,
+                        current_value=current_collection.get(key),
+                        current_present=key in current_collection,
+                        aggregate_read_error=read_errors.get(name),
                     )
                 )
         else:
+            # A 3-point curve also replaces the 8-point one, which has more in it.
+            finer = getattr(current_snapshot, finer_curves.get(name, name))
             deltas.append(
                 _scalar_field_delta(
                     field_name=name,
                     target_value=getattr(target_snapshot, name),
-                    current_value=getattr(current_snapshot, name),
+                    current_value=(
+                        finer if finer is not None else getattr(current_snapshot, name)
+                    ),
                     read_error=read_errors.get(name),
                 )
             )
@@ -1238,6 +1286,23 @@ def _build_restore_preview(
         fields_unchanged=fields_unchanged,
         fields_unreadable=fields_unreadable,
         kept_bindings=tuple(kept),
+    )
+
+
+def _shows_what_is_there(shown: RestorePreview, now: RestorePreview) -> bool:
+    """Whether each setting that could be read both times still has the value shown."""
+
+    def values(preview: RestorePreview) -> dict[str, Optional[str]]:
+        # A stick has one curve, whichever kind was read.
+        return {
+            delta.field_name.removesuffix("_8point"): delta.current_value
+            for delta in preview.fields
+        }
+
+    before = values(shown)
+    return all(
+        None in (value, before.get(name)) or value == before[name]
+        for name, value in values(now).items()
     )
 
 
@@ -1344,7 +1409,7 @@ def _unknown_device_identity() -> DeviceIdentity:
 
 
 __all__ = [
-    "FRESH_READ_MAX_AGE_S",
     "RestorePointService",
+    "RestorePreviewOutdatedError",
     "verify_applied_snapshot",
 ]

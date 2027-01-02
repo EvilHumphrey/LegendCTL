@@ -15,6 +15,7 @@ block_cipher = None
 datas = [
     ("assets/fonts/*.ttf", "assets/fonts"),
     ("assets/fonts/*.otf", "assets/fonts"),
+    ("assets/pictures/*.png", "assets/pictures"),
     ("assets/licenses/*.txt", "assets/licenses"),
     ("zd_app/i18n/locales/*.json", "zd_app/i18n/locales"),
     ("LICENSE", "."),

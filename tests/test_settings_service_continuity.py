@@ -237,10 +237,10 @@ class TestIoAdmissionAndLeases(unittest.TestCase):
         worker.join(timeout=1.0)
 
         self.assertFalse(worker.is_alive())
-        self.assertEqual(results[0].outcome, WriteOutcome.WRITE_FAILED)
+        self.assertEqual(results[0].outcome, WriteOutcome.NOT_SENT)
         self.assertEqual([e for e in rec.events if e[0] == "write_file"], [])
 
-    def test_active_lease_defers_close_and_reports_stale_success_as_failure(self) -> None:
+    def test_active_lease_defers_close_and_reports_a_stale_success_as_unclear(self) -> None:
         rec = _Recorder(paths=[_FAKE_PATH], open_result=(_HANDLE, 0))
         entered = threading.Event()
         release = threading.Event()
@@ -271,7 +271,7 @@ class TestIoAdmissionAndLeases(unittest.TestCase):
 
         release.set()
         worker.join(timeout=1.0)
-        self.assertEqual(results[0].outcome, WriteOutcome.WRITE_FAILED)
+        self.assertEqual(results[0].outcome, WriteOutcome.UNKNOWN)
         self.assertIn(("close_handle", _HANDLE), rec.events)
         self.assertEqual(service.start(), SetPollingRateOutcome.OK)
         self.assertEqual(len([e for e in rec.events if e[0] == "write_file"]), 1)
@@ -346,11 +346,11 @@ class TestIoAdmissionAndLeases(unittest.TestCase):
         release = threading.Event()
         original = service._write_payload
 
-        def blocked(admission, payload, *, context="payload"):
+        def blocked(admission, payload, **how):
             entered.set()
             if not release.wait(timeout=1.0):
                 raise AssertionError("test failed to release read query")
-            return original(admission, payload, context=context)
+            return original(admission, payload, **how)
 
         service._write_payload = blocked  # type: ignore[method-assign]
         results = []

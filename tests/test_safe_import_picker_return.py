@@ -35,6 +35,7 @@ class _Shell:
 
     def __init__(self):
         self._defer_ui_armed = True
+        self._window_closing = False
         self._deferred_ui_calls = queue.Queue()
         self._pending_modal_swap_keys = set()
         self._modal_swap_lock = threading.Lock()

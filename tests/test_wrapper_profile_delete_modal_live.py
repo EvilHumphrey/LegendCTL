@@ -14,18 +14,13 @@ The visibility law itself only manifests with a real viewport + render loop
 do against a real DPG context is prove the *cure's mechanism*: the fix routes
 the create through ``_defer_modal_swap``, which splits teardown and create
 across two drain passes (the rendered frame between them is what makes the
-fresh modal interactive). With deferral armed:
+fresh modal interactive). With deferral armed, an inline create would have the
+Confirm button there the instant the call returns. With the seam it isn't: the
+prior popup is torn down on the first drain pass, and the fresh Confirm button
+only appears on the second.
 
-  * BASE (inline ``with dpg.window``): the Confirm button is created
-    synchronously inside the call -- it exists the instant the call returns.
-  * FIX (``_defer_modal_swap``): the create is deferred; the Confirm button
-    does NOT exist when the call returns, the prior popup is torn down on the
-    first drain pass, and the fresh Confirm button only appears on the second.
-
-So ``test_delete_confirm_create_is_split_from_teardown`` FAILS on base (the
-button exists too early) and PASSES on the fix. The companion test then drives
-the real Confirm callback and asserts the profile is removed from the store and
-the footer combo -- the end-to-end wiring the dead button blocked.
+The other tests press the real buttons and look at the saved profiles -- the
+end-to-end wiring the dead button blocked.
 
 A real-DPG context can segfault on interpreter teardown on Windows
 (exit-139 != FAIL -- re-run); each test creates/destroys its own context,
@@ -43,16 +38,16 @@ import dearpygui.dearpygui as dpg
 from tests.r2_shell_test_helpers import make_shell
 from zd_app import i18n
 from zd_app.i18n import t
+from zd_app.storage.wrapper_profile_store import WrapperProfileError
 from zd_app.ui import diagnostic_bundle_preview
 from zd_app.ui.app_shell import (
     CLEAR_DIAGNOSTIC_LOGS_CONFIRM_BUTTON,
     CLEAR_DIAGNOSTIC_LOGS_CONFIRM_MODAL,
     CLEAR_DIAGNOSTIC_LOGS_MODAL_SWAP_DELETE_TAGS,
+    DELETE_PROFILE_MODAL,
 )
 
-_POPUP = "wrapper_profile_delete_popup"
-_CONFIRM_BTN = "wrapper_profile_delete_confirm_button"
-_COMBO = "wrapper_profile_combo"
+_CONFIRM_BTN = f"{DELETE_PROFILE_MODAL}_yes"
 
 
 class _FakeWrapperStore:
@@ -79,25 +74,24 @@ class WrapperProfileDeleteModalLiveTests(unittest.TestCase):
     def _build_shell(self, names):
         """A real-context shell wired for the delete flow.
 
-        The combo + a host window are real DPG items; the store is a stateful
-        fake; the screen-rebuild / status-record side paths (orthogonal to the
-        modal bug) are stubbed so the test stays focused on the seam + wiring.
+        The store is a stateful fake; the screen-rebuild / status-record side
+        paths (orthogonal to the modal bug) are stubbed so the test stays
+        focused on the seam + wiring.
         """
 
         shell = make_shell(settings_service=mock.MagicMock())
         shell.wrapper_profile_store = _FakeWrapperStore(names)
         shell._dpg_context_ready = True
-        shell._footer_profile_combo_ready = True
         # Drive the deferred-UI machinery by hand, as a render loop would.
         shell._defer_ui_armed = True
         # Side paths the dead button never reached; not what this guards.
         shell.rebuild_current_screen = mock.MagicMock()
-        shell._record_settings_apply_result = mock.MagicMock()
+        shell._record_local_result = mock.MagicMock()
         shell.refresh_shell = mock.MagicMock()
-
-        with dpg.window(tag="live_host_window"):
-            dpg.add_combo(tag=_COMBO, items=list(names), default_value=names[0])
         return shell
+
+    def _names(self, shell) -> list[str]:
+        return [p.name for p in shell.wrapper_profile_store.list_profiles()]
 
     def _drain(self, shell) -> None:
         """One render-thread drain pass (one rendered frame)."""
@@ -114,7 +108,7 @@ class WrapperProfileDeleteModalLiveTests(unittest.TestCase):
             # A prior delete popup is already up -- the "Save + Apply then open
             # delete" shape. The seam must tear it down a frame BEFORE the fresh
             # create; the inline bug would delete + recreate in one pass.
-            with dpg.window(tag=_POPUP, modal=True):
+            with dpg.window(tag=DELETE_PROFILE_MODAL, modal=True):
                 dpg.add_text("stale popup")
 
             shell.confirm_delete_named_wrapper_profile("Apex")
@@ -138,56 +132,67 @@ class WrapperProfileDeleteModalLiveTests(unittest.TestCase):
 
             # Pass 2: the fresh popup + Confirm button are created.
             self._drain(shell)
-            self.assertTrue(dpg.does_item_exist(_POPUP))
+            self.assertTrue(dpg.does_item_exist(DELETE_PROFILE_MODAL))
             self.assertTrue(dpg.does_item_exist(_CONFIRM_BTN))
         finally:
             dpg.destroy_context()
 
-    def test_confirm_click_deletes_profile_from_store_and_combo(self) -> None:
-        # End-to-end: drive the seam to completion, then invoke the real Confirm
-        # callback (the "click") and assert the delete actually happens -- the
-        # behavior the dead button blocked on base.
+    def _ask(self, shell, name: str) -> None:
+        shell.confirm_delete_named_wrapper_profile(name)
+        # Drain both passes (teardown, then create) so the real button lands.
+        self._drain(shell)
+        self._drain(shell)
+        self.assertTrue(dpg.does_item_exist(_CONFIRM_BTN))
+
+    def test_only_a_yes_deletes_it(self) -> None:
         dpg.create_context()
         try:
             shell = self._build_shell(["Apex", "Boreas"])
 
-            shell.confirm_delete_named_wrapper_profile("Apex")
-            # Drain both passes (teardown, then create) so the real button lands.
-            self._drain(shell)
-            self._drain(shell)
-            self.assertTrue(dpg.does_item_exist(_CONFIRM_BTN))
+            self._ask(shell, "Apex")
+            self.assertIn(t("footer.delete_confirm.body", name="Apex"), _all_text_values())
+            self.assertEqual(self._names(shell), ["Apex", "Boreas"])
+            cancel = next(
+                item
+                for item in dpg.get_all_items()
+                if dpg.get_item_label(item) == t("actions.cancel")
+            )
+            dpg.get_item_callback(cancel)()
+            self.assertFalse(dpg.does_item_exist(DELETE_PROFILE_MODAL))
+            self.assertEqual(self._names(shell), ["Apex", "Boreas"])
 
-            # Invoke the real button's callback with its real user_data -- the
-            # headless equivalent of the click the modal law would have eaten.
-            config = dpg.get_item_configuration(_CONFIRM_BTN)
-            callback = config["callback"]
-            user_data = dpg.get_item_user_data(_CONFIRM_BTN)
-            self.assertEqual(user_data, "Apex")
-            callback(_CONFIRM_BTN, None, user_data)
-
-            # Profile gone from the store and from the live footer combo.
-            remaining = [p.name for p in shell.wrapper_profile_store.list_profiles()]
-            self.assertEqual(remaining, ["Boreas"])
-            self.assertEqual(dpg.get_item_configuration(_COMBO)["items"], ["Boreas"])
-            # The popup was dismissed by the confirmed-delete path.
-            self.assertFalse(dpg.does_item_exist(_POPUP))
+            self._ask(shell, "Apex")
+            dpg.get_item_callback(_CONFIRM_BTN)()
+            self.assertFalse(dpg.does_item_exist(DELETE_PROFILE_MODAL))
+            self.assertEqual(self._names(shell), ["Boreas"])
+            shell._record_local_result.assert_called_once_with(
+                True, t("apply.profile.deleted", name="Apex")
+            )
+            shell.rebuild_current_screen.assert_called_once_with()
         finally:
             dpg.destroy_context()
 
-    def test_no_selection_records_failure_and_opens_no_popup(self) -> None:
-        # Empty selection short-circuits before any modal work (unchanged
-        # behavior, guarded here against the seam refactor).
+    def test_one_that_was_not_deleted_is_not_called_deleted(self) -> None:
         dpg.create_context()
         try:
             shell = self._build_shell(["Apex"])
 
-            shell.confirm_delete_named_wrapper_profile("")
-            self._drain(shell)
-            self._drain(shell)
+            self._ask(shell, "Gone")
+            dpg.get_item_callback(_CONFIRM_BTN)()
+            shell._record_local_result.assert_called_once_with(
+                False, t("apply.profile.delete.not_found", name="Gone")
+            )
 
-            self.assertFalse(dpg.does_item_exist(_CONFIRM_BTN))
-            shell._record_settings_apply_result.assert_called_once()
-            self.assertIs(shell._record_settings_apply_result.call_args.args[0], False)
+            shell._record_local_result.reset_mock()
+            shell.wrapper_profile_store.delete = mock.MagicMock(
+                side_effect=WrapperProfileError("file is in use")
+            )
+            self._ask(shell, "Apex")
+            dpg.get_item_callback(_CONFIRM_BTN)()
+            shell._record_local_result.assert_called_once_with(
+                False, t("apply.profile.delete.failed", reason="file is in use")
+            )
+            self.assertEqual(self._names(shell), ["Apex"])
         finally:
             dpg.destroy_context()
 
@@ -219,7 +224,6 @@ class ClearDiagnosticLogsModalLiveTests(unittest.TestCase):
             shell.clear_diagnostic_logs()
 
             self.assertFalse(dpg.does_item_exist(CLEAR_DIAGNOSTIC_LOGS_CONFIRM_BUTTON))
-            shell.diagnostics_service.clear_event_log.assert_not_called()
             shell.device_service.clear_event_log.assert_not_called()
 
             self._drain(shell)
@@ -271,7 +275,6 @@ class ClearDiagnosticLogsModalLiveTests(unittest.TestCase):
             shell = self._build_shell()
 
             shell.clear_diagnostic_logs()
-            shell.diagnostics_service.clear_event_log.assert_not_called()
             shell.device_service.clear_event_log.assert_not_called()
 
             self._drain(shell)
@@ -281,7 +284,6 @@ class ClearDiagnosticLogsModalLiveTests(unittest.TestCase):
             ]
             callback(CLEAR_DIAGNOSTIC_LOGS_CONFIRM_BUTTON, None, None)
 
-            shell.diagnostics_service.clear_event_log.assert_called_once_with()
             shell.device_service.clear_event_log.assert_called_once_with()
             shell.device_service.log_i18n_event.assert_called_with(
                 "log.diagnostics.logs_cleared"

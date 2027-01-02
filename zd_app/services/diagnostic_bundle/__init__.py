@@ -2,8 +2,8 @@
 
 The bundle is a single Markdown report (plus optional ZIP with raw JSON)
 that aggregates already-existing wrapper records into one shareable
-artifact: module-passport data (current + archived), recent Health Report
-exports, and a privacy-conservative wear-ledger summary.
+artifact: module-passport data (current + archived) with their Stick Checks,
+and a privacy-conservative wear-ledger summary.
 
 Operator use case: when a module shows real wear and the
 operator wants to share concrete evidence with ZD as something other than

@@ -19,6 +19,8 @@ from zd_app.services.settings_service import (
     MotionMappingMode,
     MotionMappingTarget,
     MotionSettings,
+    PADDLE_MAX_STEPS,
+    PaddleStep,
     PollingRate,
     RgbColor,
     SensitivityAnchor,
@@ -48,6 +50,7 @@ def snapshot_to_dict(
     """Serialize a :class:`ControllerSnapshot` using the explicit field table.
 
     Buttons this app can't write back are left out, unless it's ``for_display``.
+    Then the extra buttons are all in one place too.
     """
 
     payload = {
@@ -58,6 +61,23 @@ def snapshot_to_dict(
         payload["button_bindings"] = _enum_map_to_dict(
             snapshot.button_bindings, _button_mapping_to_dict
         )
+        payload["back_paddle_bindings"] = {
+            slot.name: _paddle_steps_to_dict(binding)
+            if binding.macro is not None
+            else {
+                "target": binding.target.name if binding.target is not None else None,
+                "press_ms": binding.press_ms,
+                "gap_ms": binding.gap_ms,
+            }
+            for slot, binding in (snapshot.back_paddle_bindings or {}).items()
+        }
+    elif extra := {
+        slot.name: _paddle_steps_to_dict(binding)
+        for slot, binding in (snapshot.back_paddle_bindings or {}).items()
+        if not _is_plain(binding)
+    }:
+        # The website's name for it, from when only the website could use these.
+        payload[WEB_ONLY_KEY] = {"buttons": {}, "extra_buttons": extra}
     return payload
 
 
@@ -101,6 +121,10 @@ def _build_snapshot(payload: dict[str, Any]) -> ControllerSnapshot:
         field_name: decoder(payload.get(field_name))
         for field_name, _encoder, decoder in _SNAPSHOT_FIELD_SPECS
     }
+    with_steps = _paddle_steps_from_dict(payload.get(WEB_ONLY_KEY))
+    if both := set(with_steps) & set(decoded["back_paddle_bindings"]):
+        raise ValueError(f"extra buttons set twice: {sorted(slot.name for slot in both)}")
+    decoded["back_paddle_bindings"].update(with_steps)
     return ControllerSnapshot(**decoded)
 
 
@@ -448,19 +472,86 @@ def paddles_with_changed_names(snapshot: ControllerSnapshot) -> tuple[str, ...]:
     return tuple(
         slot.name
         for slot, binding in (getattr(snapshot, "back_paddle_bindings", None) or {}).items()
-        if binding.target is not None and binding.target.name in BUTTON_NAMES_BEFORE
+        # Anything else is stored by number.
+        if _is_plain(binding)
+        and binding.target is not None
+        and binding.target.name in BUTTON_NAMES_BEFORE
+    )
+
+
+# What ``back_paddle_bindings`` has no room for is stored next to it, the way the
+# website does, so each can open the other's files and older versions skip it.
+WEB_ONLY_KEY = "web_only"
+
+
+def _is_plain(binding: BackPaddleBinding) -> bool:
+    """Whether it's nothing, or a controller button pressed the usual way."""
+
+    return binding.target is None and binding.macro is None or (
+        isinstance(binding.target, ControllerButtonTarget)
+        and binding == BackPaddleBinding(binding.target)
     )
 
 
 def _back_paddle_bindings_to_dict(
     bindings: dict[MacroSlot, BackPaddleBinding] | None,
 ) -> dict[str, Any]:
-    if not bindings:
-        return {}
     return {
         slot.name: {"target": binding.target.name if binding.target is not None else None}
-        for slot, binding in bindings.items()
+        for slot, binding in (bindings or {}).items()
+        if _is_plain(binding)
     }
+
+
+def _paddle_steps_to_dict(binding: BackPaddleBinding) -> dict[str, Any]:
+    sequence = binding.sequence
+    return {
+        "steps": [
+            {
+                "key": step.key,
+                "hold": step.hold_ms,
+                "cycle": step.cycle_ms,
+                "keyboard": step.keyboard,
+            }
+            for step in sequence.steps
+        ],
+        "click": sequence.click,
+        "loop": sequence.loop,
+    }
+
+
+def _paddle_steps_from_dict(payload: Any) -> dict[MacroSlot, BackPaddleBinding]:
+    if payload is None:
+        return {}
+    extra = payload.get("extra_buttons") or {}
+    return {
+        MacroSlot[name]: BackPaddleBinding.from_steps(
+            _paddle_steps(value["steps"]),
+            click=_strict_bool(value["click"], "extra button click"),
+            loop=_strict_bool(value["loop"], "extra button loop"),
+        )
+        for name, value in extra.items()
+    }
+
+
+def _paddle_steps(steps: Any) -> tuple[PaddleStep, ...]:
+    if not isinstance(steps, list) or len(steps) > PADDLE_MAX_STEPS:
+        raise ValueError(f"extra button steps must be a list of up to {PADDLE_MAX_STEPS}")
+    return tuple(
+        PaddleStep(
+            key=_bounded_int(step["key"], "extra button key", 1, 0xFF),
+            hold_ms=_bounded_int(step["hold"], "extra button hold", 0, 0xFFFF),
+            cycle_ms=_bounded_int(step["cycle"], "extra button cycle", 0, 0xFFFF),
+            keyboard=_strict_bool(step["keyboard"], "extra button keyboard"),
+        )
+        for step in steps
+    )
+
+
+def _strict_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a bool, got {value!r}")
+    return value
 
 
 def _back_paddle_bindings_from_dict(

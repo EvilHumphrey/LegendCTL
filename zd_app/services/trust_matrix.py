@@ -72,12 +72,12 @@ class TrustMatrixSignals:
     # ``summary_sources`` values ("unknown" / "official_app_ui" / "protocol")
     # for the firmware and active-profile fields. These decide whether a KNOWN
     # value earns the "Verified from device" chip: only a genuine device read
-    # (source "protocol") may. The sole current firmware source is an official
-    # ZD app UI scrape ("official_app_ui") — NOT a device read — so it carries a
+    # (source "protocol") may. The official ZD app UI scrape
+    # ("official_app_ui") is NOT a device read, so it carries a
     # distinct "From the official app" chip instead of overclaiming verified.
     firmware_source: str
     profile_source: str
-    # True only while a genuine protocol profile switch (0xd0 0x0f readback) is
+    # True only while what the controller itself said about the profile in use is
     # still valid for the CURRENTLY-connected session. A ``profile_source`` of
     # "protocol" is STICKY across a disconnect (it is cleared only on an
     # identity change), so the source alone cannot distinguish a live-verified
@@ -94,8 +94,8 @@ class TrustMatrixSignals:
     fingerprint_present: bool
     fingerprint_complete: bool
     fingerprint_short_digest: str | None = None
-    # An edit made since the last read is shown as sent, not as read back.
-    settings_edited_since_read: bool = False
+    # The firmware version is sticky across a disconnect too.
+    firmware_read_this_connection: bool = True
 
 
 @dataclass(frozen=True)
@@ -138,8 +138,8 @@ def build_trust_matrix(signals: TrustMatrixSignals) -> tuple[TrustMatrixRow, ...
 
 def _identity_row(signals: TrustMatrixSignals) -> TrustMatrixRow:
     # Connected -> the identity is read live right now. Disconnected but
-    # previously connected (data_freshness stale is set ONLY on
-    # connected->no_device) -> we are showing a retained identity. Otherwise
+    # previously connected (every connected->no_device sets data_freshness
+    # stale) -> we are showing a retained identity. Otherwise
     # nothing has ever been recognized.
     if signals.connection_state == "connected":
         provenance = VERIFIED
@@ -153,15 +153,15 @@ def _identity_row(signals: TrustMatrixSignals) -> TrustMatrixRow:
 def _firmware_row(signals: TrustMatrixSignals) -> TrustMatrixRow:
     # SOURCE-AWARE: the chip must reflect HOW the value was obtained, not merely
     # that it is known + connected. Only a genuine device read (source
-    # "protocol") earns "Verified from device". The only firmware source that
-    # exists today is the official ZD app UI scrape ("official_app_ui") — a read
-    # of another app's window, NOT the controller — so it gets a distinct
+    # "protocol") earns "Verified from device". The official ZD app UI scrape
+    # ("official_app_ui") is a read of another app's window, NOT the controller,
+    # for when the controller doesn't say, so it gets a distinct
     # "From the official app" chip (amber, INFERRED color) with honest why-copy.
     # A known value while disconnected is the retained "(last read)" class.
-    connected = signals.connection_state == "connected"
+    connected = (
+        signals.connection_state == "connected" and signals.firmware_read_this_connection
+    )
     if signals.firmware_source == SOURCE_PROTOCOL and connected:
-        # Future-proof: no protocol firmware read exists today. If one ever
-        # lands, a live device read is genuinely verified.
         return _keyed_row("firmware", VERIFIED)
     if signals.firmware_source == SOURCE_OFFICIAL and connected:
         return _official_app_row("firmware")
@@ -237,14 +237,6 @@ def _settings_row(signals: TrustMatrixSignals) -> TrustMatrixRow:
                 "trust_matrix.row.settings.qualifier.partial",
                 count=signals.settings_skipped_fields,
             )
-        if signals.settings_edited_since_read:
-            return TrustMatrixRow(
-                key="settings",
-                claim=t("trust_matrix.row.settings.claim"),
-                provenance=INFERRED,
-                why=t("apply.result.write_unverified"),
-                qualifier=qualifier,
-            )
     elif signals.has_retained_settings:
         # A snapshot survives from a previous read but does not belong to the
         # unit connected now (or nothing is connected) -> retained, not current.
@@ -285,10 +277,9 @@ def _applied_row() -> TrustMatrixRow:
     # verification-SCOPE statement, so it must wear the non-evidence POLICY chip
     # and render muted.
     #
-    # Restore, Safe Import, settled inline-deadzone changes, and profile Apply
+    # Restore, Safe Import and Apply
     # now read every readable field back after writing. Profile Apply exposes
-    # its per-field outcomes in apply details; write-only settings are reported
-    # honestly as sent because they cannot be read back.
+    # its per-field outcomes in apply details.
     #
     # DO NOT make this evidence or accept ApplyResult here until Phase 3 derives
     # a real per-run matrix signal from the sweep.

@@ -1,4 +1,4 @@
-"""Reusable layout components — cards, titled sections, and metric rows.
+"""Reusable layout components — cards, titled sections and tables.
 
 Dear PyGui has no CSS or cascade, so a "component" here is a small Python
 builder that composes ``dpg`` primitives with the theme tokens (``themes.py``)
@@ -12,7 +12,6 @@ Four builders, meant to compose:
   ``dpg.child_window(border=True)`` blocks. Yields the child-window id.
 - ``section()`` -> a ``section_title`` heading + a consistent gap, then the
   caller's content (context manager). ``card=True`` wraps it in a ``card()``.
-- ``metric()``  -> a label + value stat row (muted label, prominent value).
 - ``table()``   -> a themed data table (context manager). Replaces hand-rolled
   ``dpg.table`` + ``add_table_column`` blocks across the report / ledger /
   restore-point / profile screens with one chrome decision: tinted header,
@@ -33,7 +32,7 @@ when the resource is loaded, never require it. The table and destructive-button
 themes (``register_table_theme()`` / ``register_destructive_theme()``) follow
 the exact same register-once / guarded-bind pattern.
 
-i18n: ``metric`` and ``card`` content render at body size through the globally
+i18n: ``card`` content renders at body size through the globally
 bound default font (``bind_default_font`` selects the locale's body font), so
 CJK labels/values render correctly with no per-item font binding. Only the
 ``section`` title binds an explicit type-scale font (via ``section_title``,
@@ -61,7 +60,7 @@ from typing import Iterable, Iterator, Optional, Union
 
 import dearpygui.dearpygui as dpg
 
-from zd_app.ui.themes import COLORS, SPACE_LG, SPACE_MD
+from zd_app.ui.themes import COLORS, SPACE_LG, SPACE_MD, faded
 from zd_app.ui.typography import section_title
 
 
@@ -79,7 +78,7 @@ _CARD_ROUNDING = 6.0
 # (a 1-2 line muted caveat plus its SPACE_LG lead spacer) stays visible without
 # the page (the autosize_y screen root) growing a SECOND scrollbar alongside the
 # list's own. Used by screens whose dominant content is one long list/table with
-# a caveat below it (restore_points, device_vs_profile): the list card takes
+# a caveat below it (restore_points): the list card takes
 # ``card(height=-FOOTER_RESERVE_PX)`` so it fills the remaining height MINUS this
 # reserve (ImGui negative-size semantics) and scrolls INTERNALLY on overflow,
 # while the footer renders in the reserved band — one scrollbar, footer visible.
@@ -187,11 +186,11 @@ def card(
       PyGui 2.x means "FILL the parent's remaining height" (ImGui ``size.y==0``),
       NOT "fit content". A default card therefore expands to fill its parent and
       scrolls internally if its content overflows — which is what the bounded
-      scroll lists (restore-points table, wear-ledger event log) deliberately
+      scroll lists (the restore-points table) deliberately
       rely on. It is the WRONG choice for a stacked card that should fit; that is
       what ``fit=True`` is for. (DPG 2.x split content-fit into the separate
-      ``auto_resize_y`` = ``ImGuiChildFlags_AutoResizeY``; see live_verify's
-      ``_fit_card`` and tools/diag_dpg_card_clip.py, which measured the
+      ``auto_resize_y`` = ``ImGuiChildFlags_AutoResizeY``; see
+      tools/diag_dpg_card_clip.py, which measured the
       distinction on a real viewport.)
 
     Extra kwargs forward to ``dpg.child_window``.
@@ -210,6 +209,9 @@ def card(
         # DPG-2.x content-fit: shrink to content, suppress the legacy fill flag.
         kwargs["auto_resize_y"] = True
         kwargs.setdefault("autosize_y", False)
+        # Otherwise one that's below the fold keeps the height of its first frame,
+        # where text that wraps to the card was still one letter wide.
+        kwargs.setdefault("always_auto_resize", True)
     else:
         kwargs.setdefault("autosize_y", True)
     if parent:
@@ -275,32 +277,6 @@ def section(
             )
         _emit_heading()
         yield None
-
-
-def metric(
-    label: str,
-    value,
-    *,
-    value_color=None,
-    label_color=None,
-    value_tag: ItemId = 0,
-    **value_kwargs,
-) -> ItemId:
-    """A label + value stat row (muted label, prominent value), laid out inline.
-
-    Both render at body size through the bound default font, so CJK is handled
-    without per-item binding. ``value`` is coerced to ``str``. Returns the value
-    text item id — tag it via ``value_tag`` to update it later. The horizontal
-    group's item spacing supplies the gap between label and value.
-    """
-
-    with dpg.group(horizontal=True):
-        dpg.add_text(label, color=label_color or COLORS["text.secondary"])
-        kwargs = dict(value_kwargs)
-        kwargs["color"] = value_color or COLORS["text.primary"]
-        if value_tag:
-            kwargs["tag"] = value_tag
-        return dpg.add_text(str(value), **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -381,12 +357,12 @@ def register_table_theme() -> Optional[int]:
             dpg.add_theme_color(dpg.mvThemeCol_TableHeaderBg, COLORS["bg.raised"])
             dpg.add_theme_color(dpg.mvThemeCol_TableBorderStrong, COLORS["border.strong"])
             dpg.add_theme_color(dpg.mvThemeCol_TableBorderLight, COLORS["border.subtle"])
-            # Zebra: transparent base row + a faint translucent-white overlay on
+            # Zebra: transparent base row + a faint see-through overlay on
             # alternate rows, so the striping adapts to whatever container the
             # table sits in (card bg, surface bg, content region) instead of a
             # fixed opaque colour that only looks right on one of them.
             dpg.add_theme_color(dpg.mvThemeCol_TableRowBg, (0, 0, 0, 0))
-            dpg.add_theme_color(dpg.mvThemeCol_TableRowBgAlt, (255, 255, 255, 12))
+            dpg.add_theme_color(dpg.mvThemeCol_TableRowBgAlt, faded("text.primary", 12))
             dpg.add_theme_style(
                 dpg.mvStyleVar_CellPadding, _TABLE_CELL_PAD_X, _TABLE_CELL_PAD_Y
             )
@@ -405,20 +381,12 @@ def register_destructive_theme() -> Optional[int]:
     """
 
     global _DESTRUCTIVE_THEME
-    er, eg, eb, _ = COLORS["error"]
-
-    def _scaled(factor: float) -> tuple:
-        # Darkened shades of the error red — keeps the destructive palette tied
-        # to the theme token instead of three free-floating magic tuples.
-        return (int(er * factor), int(eg * factor), int(eb * factor), 255)
-
     with dpg.theme() as theme_id:
         with dpg.theme_component(dpg.mvButton):
-            dpg.add_theme_color(dpg.mvThemeCol_Button, _scaled(0.32))
-            dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, _scaled(0.52))
-            dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, _scaled(0.72))
-            # Near-white text stays legible across the muted-to-bright red range.
-            dpg.add_theme_color(dpg.mvThemeCol_Text, (250, 224, 224, 255))
+            dpg.add_theme_color(dpg.mvThemeCol_Button, COLORS["danger"])
+            dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, COLORS["danger.hover"])
+            dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, COLORS["danger.active"])
+            dpg.add_theme_color(dpg.mvThemeCol_Text, COLORS["danger.text"])
     _DESTRUCTIVE_THEME = theme_id
     return theme_id
 
@@ -600,7 +568,7 @@ def table_empty_state(message: str, *, tag: ItemId = 0) -> ItemId:
     """A clean "no rows yet" placeholder for an empty / sparse table.
 
     Use in a screen's existing ``if not rows:`` branch instead of a bare
-    ``dpg.add_text``, so low-content screens (the Wear Ledger especially) read
+    ``dpg.add_text``, so low-content screens read
     as intentionally-empty rather than broken. Renders the message in muted text
     with a small leading gap for breathing room; returns the text item id.
     """

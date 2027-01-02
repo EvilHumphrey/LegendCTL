@@ -13,6 +13,7 @@ import json
 import tempfile
 import unittest
 import zipfile
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
@@ -28,9 +29,6 @@ from zd_app.services.module_passport import ModulePassportService
 from zd_app.services.wear_ledger import WearLedgerService
 from zd_app.services.wear_ledger.models import (
     DIAGNOSTIC_BUNDLE_GENERATED,
-    HEALTH_REPORT,
-    MODULE_CHARACTERIZED,
-    READINESS_CHECK,
     RP_RESTORE,
     SERVICE_NOTE,
     SESSION_START,
@@ -43,9 +41,24 @@ from zd_app.storage.module_passport_models import (
     STATUS_WATCH,
     STATUS_WEAR_OBSERVED,
 )
+from zd_app.storage.stick_check_models import (
+    CheckSettings,
+    Circle,
+    Releases,
+    Rest,
+    StickRecord,
+    Trigger,
+)
 
 
-_DEEP_JSON = "[" * 20000 + "]" * 20000
+CHECK = StickRecord(
+    measured_at_utc="2027-01-01T12:00:00Z",
+    rest=Rest(0.14, 0.5, 1.2, False),
+    releases=Releases(8, 0.8, 3.0, False),
+    circle=Circle(2.9, 95.0, 101.0, (None, *[1.0] * 71)),
+    trigger=Trigger(0.0, 100.0),
+    settings=CheckSettings(8000, 1, 0, 5),
+)
 
 
 def _frozen_clock(start: datetime) -> Callable[[], datetime]:
@@ -84,32 +97,11 @@ def _fingerprint(**overrides) -> ModuleFingerprint:
     return ModuleFingerprint(**base)
 
 
-def _seed_health_report(
-    directory: Path,
-    *,
-    stamp: str = "2026-05-26_180000",
-    overall_status: str = "ready",
-) -> Path:
-    """Write a Health Report (.md + .json siblings) into ``directory``."""
+def _add_old_test(passports: ModulePassportService, side: str, old: ModuleFingerprint) -> None:
+    """What the 60-second test of version 2.6 and older left in the record."""
 
-    directory.mkdir(parents=True, exist_ok=True)
-    md_path = directory / f"zd_health_report_{stamp}.md"
-    json_path = directory / f"zd_health_report_{stamp}.json"
-    md_path.write_text(
-        f"# Controller Health Report\n\nOverall: {overall_status}\n",
-        encoding="utf-8",
-    )
-    payload = {
-        "overall_status": overall_status,
-        "captured_at_utc": f"{stamp[:10]}T{stamp[11:13]}:{stamp[13:15]}:00Z",
-        "sample_count": 12_000,
-        "device": {"controller_name": "ZD Ultimate Legend"},
-    }
-    json_path.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    return md_path
+    passport = passports.get(side)
+    passports._persist(replace(passport, fingerprints=passport.fingerprints + (old,)))
 
 
 # ---------------------------------------------------------------------------
@@ -134,29 +126,19 @@ class GenerateMarkdownFullDataTests(unittest.TestCase):
             utc_now=self.clock,
         )
         self.passports.assign(SIDE_LEFT, "STOCK_BASELINE_LEFT", notes="bench baseline")
-        self.passports.append_fingerprint(SIDE_LEFT, _fingerprint())
+        _add_old_test(self.passports, SIDE_LEFT, _fingerprint())
         self.passports.assign(SIDE_RIGHT, "STOCK_BASELINE_RIGHT", notes="")
-        self.passports.append_fingerprint(
-            SIDE_RIGHT,
+        _add_old_test(self.passports, SIDE_RIGHT,
             _fingerprint(side=SIDE_RIGHT, overall_status=STATUS_WATCH),
         )
-        self.health_dir = self.root / "health_reports"
-        _seed_health_report(self.health_dir, stamp="2026-05-26_180000")
-        _seed_health_report(
-            self.health_dir, stamp="2026-05-25_120000", overall_status="warn"
-        )
+        self.passports.append_check(SIDE_LEFT, replace(CHECK, measured_at_utc="2026-12-01T12:00:00Z"))
+        self.passports.append_check(SIDE_LEFT, CHECK)
         # Drive a few ledger events so the lifecycle counts are non-zero.
         self.ledger.append(SESSION_START, summary="boot")
-        self.ledger.append(HEALTH_REPORT, summary="hr-1")
         self.ledger.append(
             RP_RESTORE,
             summary="restored",
             details={"result_label": "verified"},
-        )
-        self.ledger.append(
-            READINESS_CHECK,
-            summary="readiness",
-            details={"verdict": "green"},
         )
         self.ledger.append(
             SERVICE_NOTE,
@@ -166,7 +148,6 @@ class GenerateMarkdownFullDataTests(unittest.TestCase):
         self.service = DiagnosticBundleService(
             base_dir=self.root / "bundles",
             module_passport_service=self.passports,
-            health_report_dir=self.health_dir,
             wear_ledger=self.ledger,
             app_data_dir=self.root,
             utc_now=self.clock,
@@ -178,9 +159,8 @@ class GenerateMarkdownFullDataTests(unittest.TestCase):
             "# ZD Ultimate Legend - Diagnostic Bundle",
             "## What this is (claim boundary)",
             "## Hardware",
-            "## Module Passports",
-            "## Recent Health Reports",
-            "## Lifecycle summary (Wear Ledger)",
+            "## Stick modules",
+            "## Event summary",
             "## What was NOT included",
         ):
             self.assertIn(heading, md, f"section missing: {heading}")
@@ -195,19 +175,64 @@ class GenerateMarkdownFullDataTests(unittest.TestCase):
         md = self.service.generate_markdown()
         self.assertIn("STOCK_BASELINE_LEFT", md)
         self.assertIn("STOCK_BASELINE_RIGHT", md)
-        # 8-metric block lines for at least one passport.
-        for snippet in (
-            "Noise floor:",
-            "Centering offset:",
-            "Circularity coverage:",
-            "Outer deadzone:",
-            "Asymmetry:",
-            "Bitness:",
-            "Tremor:",
-            "Linearity:",
-            "Overall:",
+        self.assertEqual(md.count("60-second tests from older versions: 1 "), 2)
+
+    def test_markdown_gives_the_newest_stick_check(self) -> None:
+        md = self.service.generate_markdown()
+        left, right = md.split("### Left")[1].split("### Right")
+        for line in (
+            "- Stick Checks: 2 (oldest 2026-12-01T12:00:00Z, newest 2027-01-01T12:00:00Z)",
+            "- Jitter at rest: 0.14%",
+            "- Spikes at rest: 0.5 per second, up to 1.2%",
+            "- Off center after letting go: 0.8% on average, 3.0% at most, 8 times",
+            "- Circle: 2.9% average error, reaching 95% to 101%, leaving out 1 of 72",
+            "- Trigger travel: 0% to 100%",
+            "- Settings then: polling 8000 Hz, step size 1, center deadzone 0%, outer deadzone 5%",
         ):
-            self.assertIn(snippet, md, f"metric line missing: {snippet}")
+            self.assertIn(line, left)
+        self.assertIn("- Stick Checks: (none saved)", right)
+
+    def test_markdown_says_when_a_circle_has_gaps(self) -> None:
+        self.passports.append_check(SIDE_RIGHT, StickRecord(
+            "2027-01-02T12:00:00Z", circle=Circle(0.0, 100.0, 100.0, (None,) * 7 + (1.0,) * 65),
+        ))
+        self.passports.append_check(SIDE_LEFT, StickRecord(
+            "2027-01-03T12:00:00Z", circle=Circle(1.0, 98.0, 100.0, (1.0,) * 72),
+        ))
+        right = self.service.generate_markdown().split("### Right")[1]
+        self.assertIn(
+            "- Circle: 0.0% average error, reaching 100% to 100%, leaving out 7 of 72 "
+            "directions where the stick didn't get far enough out", right,
+        )
+        self.assertIn("reaching 98% to 100%\n", self.service.generate_markdown())
+
+    def test_markdown_says_what_a_stick_check_could_not_measure(self) -> None:
+        self.passports.append_check(
+            SIDE_RIGHT,
+            StickRecord("2027-01-02T12:00:00Z", rest=Rest(0.0, 0.0, 0.0, True)),
+        )
+        right = self.service.generate_markdown().split("### Right")[1]
+        hidden = "exactly 0, as a center deadzone makes it"
+        self.assertIn(f"- Jitter at rest: {hidden}", right)
+        self.assertIn("- Spikes at rest: not measured", right)
+        self.assertIn("- Off center after letting go: not measured", right)
+        self.assertIn("- Circle: not measured", right)
+        self.assertIn("- Trigger travel: not measured", right)
+        self.assertIn("- Settings then: not read", right)
+        self.assertNotIn("0.00%", right)
+        self.passports.append_check(
+            SIDE_RIGHT,
+            StickRecord("2027-01-03T12:00:00Z", releases=Releases(8, 0.0, 0.0, True)),
+        )
+        right = self.service.generate_markdown().split("### Right")[1]
+        self.assertIn(f"- Off center after letting go: {hidden}, 8 times", right)
+
+    def test_markdown_gives_no_verdict(self) -> None:
+        # The old test did. Its word stays in the JSON it was saved in.
+        md = self.service.generate_markdown()
+        records = md.split("## Stick modules")[1].split("## Event summary")[0].lower()
+        for word in ("good", "watch", "wear", "overall", "replace", "pass,", "fail"):
+            self.assertNotIn(word, records)
 
     def test_markdown_escapes_freeform_passport_fields(self) -> None:
         self.passports.assign(
@@ -227,24 +252,12 @@ class GenerateMarkdownFullDataTests(unittest.TestCase):
         self.assertNotIn("[link](file:///note)", md)
         self.assertNotIn("\nsecond", md)
 
-    def test_markdown_includes_recent_health_reports(self) -> None:
-        md = self.service.generate_markdown(health_report_limit=2)
-        # Both seeded reports surface (newest first).
-        self.assertIn("zd_health_report_2026-05-26_180000.md", md)
-        self.assertIn("zd_health_report_2026-05-25_120000.md", md)
-        # Health-report metadata extracted from the JSON sibling.
-        self.assertIn("Overall: ready", md)
-        self.assertIn("Overall: warn", md)
-
     def test_markdown_lifecycle_counts_match_emitted_events(self) -> None:
         md = self.service.generate_markdown()
         self.assertIn("Total sessions: 1", md)
-        self.assertIn("Total Health Reports: 1", md)
         self.assertIn("Total RP restores: 1", md)
-        self.assertIn("Total Readiness Checks: 1", md)
         self.assertIn("Total service notes: 1", md)
-        # Module characterizations: one per side seed = 2.
-        self.assertIn("Total module characterizations: 2", md)
+        self.assertIn("Total module assignments: 2", md)
 
     def test_markdown_excludes_service_note_text(self) -> None:
         md = self.service.generate_markdown()
@@ -253,11 +266,6 @@ class GenerateMarkdownFullDataTests(unittest.TestCase):
         self.assertIn(
             "Service-note text and timestamps: excluded (counts only)", md
         )
-
-    def test_markdown_health_report_limit_respected(self) -> None:
-        md = self.service.generate_markdown(health_report_limit=1)
-        self.assertIn("zd_health_report_2026-05-26_180000.md", md)
-        self.assertNotIn("zd_health_report_2026-05-25_120000.md", md)
 
 
 # ---------------------------------------------------------------------------
@@ -279,12 +287,10 @@ class GenerateMarkdownMissingDataTests(unittest.TestCase):
         *,
         passports: ModulePassportService | None = None,
         ledger: WearLedgerService | None = None,
-        health_dir: Path | None = None,
     ) -> DiagnosticBundleService:
         return DiagnosticBundleService(
             base_dir=self.root / "bundles",
             module_passport_service=passports,
-            health_report_dir=health_dir,
             wear_ledger=ledger,
             app_data_dir=self.root,
             utc_now=self.clock,
@@ -299,32 +305,6 @@ class GenerateMarkdownMissingDataTests(unittest.TestCase):
         md = service.generate_markdown()
         # Both sides present + both empty.
         self.assertEqual(md.count("- Not assigned"), 2)
-
-    def test_missing_health_report_dir_renders_no_exports(self) -> None:
-        service = self._service(health_dir=None)
-        md = service.generate_markdown()
-        self.assertIn("## Recent Health Reports", md)
-        self.assertIn("No exports found", md)
-
-    def test_empty_health_report_dir_renders_no_exports(self) -> None:
-        empty_dir = self.root / "empty_health_reports"
-        empty_dir.mkdir()
-        service = self._service(health_dir=empty_dir)
-        md = service.generate_markdown()
-        self.assertIn("No exports found", md)
-
-    def test_deeply_nested_health_report_json_renders_unreadable_summary(self) -> None:
-        health_dir = self.root / "health_reports"
-        health_dir.mkdir()
-        md_path = health_dir / "zd_health_report_2026-05-26_180000.md"
-        md_path.write_text("# Health Report\n", encoding="utf-8")
-        md_path.with_suffix(".json").write_text(_DEEP_JSON, encoding="utf-8")
-        service = self._service(health_dir=health_dir)
-
-        with self.assertLogs("zd_app.services.diagnostic_bundle.service", level="ERROR"):
-            summary = service._summarize_health_report(md_path)
-
-        self.assertEqual(summary["lines"], ["(JSON sibling unreadable)"])
 
     def test_empty_wear_ledger_renders_zero_counts(self) -> None:
         ledger = WearLedgerService(
@@ -354,7 +334,7 @@ class GenerateMarkdownMissingDataTests(unittest.TestCase):
         service = self._service(passports=passports)
         md_no_archive = service.generate_markdown(include_archived=False)
         self.assertIn(
-            "Not included (set 'Include archived passports'",
+            "Not included (they were left out of this export)",
             md_no_archive,
         )
         self.assertNotIn("M_A", md_no_archive)
@@ -595,41 +575,20 @@ class ReportMarkdownEscapingTests(unittest.TestCase):
                 ),
             },
         )
-        self.health_dir = self.root / "health_reports"
-        self.health_dir.mkdir(parents=True, exist_ok=True)
-        stamp = "2026-05-26_180000"
-        (self.health_dir / f"zd_health_report_{stamp}.md").write_text(
-            "# Controller Health Report\n\nOverall: ready\n",
-            encoding="utf-8",
+        self.passports = ModulePassportService(
+            base_dir=self.root / "passports", utc_now=self.clock
         )
-        (self.health_dir / f"zd_health_report_{stamp}.json").write_text(
-            json.dumps(
-                {
-                    "overall_status": (
-                        "ready | [overall](file:///overall) `overall`\n"
-                        "# overall heading "
-                        r"C:\Users\Jane Doe\AppData\Roaming\ZDUltimateLegend\overall.json"
-                    ),
-                    "captured_at_utc": (
-                        "Captured | [captured](file:///captured) `captured`\n"
-                        "# captured heading"
-                    ),
-                    "sample_count": 12000,
-                    "device": {
-                        "controller_name": (
-                            "Pad | [controller](file:///controller) `controller`\n"
-                            "# controller heading "
-                            r"C:\Users\Jane Doe\AppData\Roaming\ZDUltimateLegend\controllers\pad.json"
-                        ),
-                    },
-                },
-                indent=2,
+        self.passports.assign(
+            SIDE_LEFT,
+            "ready | [module](file:///module) `module`",
+            notes=(
+                "Kept | [kept](file:///kept) `kept`\n# kept heading "
+                r"C:\Users\Jane Doe\AppData\Roaming\ZDUltimateLegend\controllers\pad.json"
             ),
-            encoding="utf-8",
         )
         self.service = DiagnosticBundleService(
             base_dir=self.root / "bundles",
-            health_report_dir=self.health_dir,
+            module_passport_service=self.passports,
             wear_ledger=self.ledger,
             app_data_dir=Path(
                 r"C:\Users\Jane Doe\AppData\Roaming\ZDUltimateLegend"
@@ -669,42 +628,36 @@ class ReportMarkdownEscapingTests(unittest.TestCase):
             r"ZD \| \[product\]",
             r"v1.18 \| \[firmware\]",
             r"USB \| \[connection\]",
-            r"Captured \| \[captured\]",
-            r"Pad \| \[controller\]",
-            r"ready \| \[overall\]",
+            r"Kept \| \[kept\]",
+            r"ready \| \[module\]",
         ):
             self.assertIn(escaped, report_md)
         for raw_link in (
             "[product](file:///product)",
             "[firmware](file:///firmware)",
             "[connection](file:///connection)",
-            "[captured](file:///captured)",
-            "[controller](file:///controller)",
-            "[overall](file:///overall)",
+            "[kept](file:///kept)",
+            "[module](file:///module)",
             "[product](file:/product)",
             "[firmware](file:/firmware)",
             "[connection](file:/connection)",
-            "[captured](file:/captured)",
-            "[controller](file:/controller)",
-            "[overall](file:/overall)",
+            "[kept](file:/kept)",
+            "[module](file:/module)",
         ):
             self.assertNotIn(raw_link, report_md)
         for raw_code in (
             "`product`",
             "`firmware`",
             "`connection`",
-            "`captured`",
-            "`controller`",
-            "`overall`",
+            "`kept`",
+            "`module`",
         ):
             self.assertNotIn(raw_code, report_md)
         for heading in (
             "\n# product heading",
             "\n# firmware heading",
             "\n# connection heading",
-            "\n# captured heading",
-            "\n# controller heading",
-            "\n# overall heading",
+            "\n# kept heading",
         ):
             self.assertNotIn(heading, report_md)
 
@@ -714,7 +667,6 @@ class ReportMarkdownEscapingTests(unittest.TestCase):
         escaped_placeholder = APP_DATA_PLACEHOLDER.replace("<", r"\<").replace(">", r"\>")
         self.assertIn(f"{escaped_placeholder}/device/product.json", report_md)
         self.assertIn(f"{escaped_placeholder}/controllers/pad.json", report_md)
-        self.assertIn(f"{escaped_placeholder}/overall.json", report_md)
         self.assertNotIn("note.txt", report_md)
         self.assertNotIn("Service note", report_md)
         self.assertEqual(wear_summary["recent_service_notes"], [])
@@ -742,16 +694,14 @@ class GenerateBundleZipTests(unittest.TestCase):
             utc_now=self.clock,
         )
         self.passports.assign(SIDE_LEFT, "STOCK_LEFT")
-        self.passports.append_fingerprint(SIDE_LEFT, _fingerprint())
+        _add_old_test(self.passports, SIDE_LEFT, _fingerprint())
+        self.passports.append_check(SIDE_LEFT, CHECK)
         # Force one archived passport.
         self.passports.assign(SIDE_LEFT, "STOCK_LEFT_V2")
         self.passports.assign(SIDE_RIGHT, "STOCK_RIGHT")
-        self.health_dir = self.root / "health_reports"
-        _seed_health_report(self.health_dir, stamp="2026-05-26_180000")
         self.service = DiagnosticBundleService(
             base_dir=self.root / "bundles",
             module_passport_service=self.passports,
-            health_report_dir=self.health_dir,
             wear_ledger=self.ledger,
             app_data_dir=self.root,
             utc_now=self.clock,
@@ -770,13 +720,6 @@ class GenerateBundleZipTests(unittest.TestCase):
         # Archived passport is in the archive subfolder.
         archive_names = [n for n in names if n.startswith("module_passports/archive/")]
         self.assertEqual(len(archive_names), 1)
-        # Health report MD + JSON siblings landed.
-        self.assertIn(
-            "health_reports/zd_health_report_2026-05-26_180000.md", names
-        )
-        self.assertIn(
-            "health_reports/zd_health_report_2026-05-26_180000.json", names
-        )
         # Wear-ledger summary entry exists and is valid JSON.
         self.assertIn("wear_ledger_summary.json", names)
         with zipfile.ZipFile(target, "r") as zf:
@@ -809,12 +752,7 @@ class GenerateBundleZipTests(unittest.TestCase):
         self.assertEqual(
             items["module_passports"].metadata["archived_count"], 1
         )
-        self.assertEqual(items["health_reports"].count, 1)
-        self.assertEqual(items["health_reports"].member_count, 2)
-        self.assertEqual(
-            items["health_reports"].metadata["markdown_count"], 1
-        )
-        self.assertEqual(items["health_reports"].metadata["json_count"], 1)
+        self.assertEqual(items["module_passports"].metadata["check_count"], 1)
         self.assertEqual(items["wear_ledger"].count, 1)
         excluded = {item.key: item for item in manifest.excluded_items}
         self.assertEqual(excluded["raw_event_log"].count, 0)
@@ -860,25 +798,23 @@ class GenerateBundleZipTests(unittest.TestCase):
         result = self.service.generate_bundle_zip(target)
         self.assertIsNone(result)
 
-    def test_malformed_health_json_is_omitted_without_blocking_bundle(self) -> None:
-        json_path = (
-            self.health_dir / "zd_health_report_2026-05-26_180000.json"
-        )
-        json_path.write_text("{not valid json", encoding="utf-8")
-        target = self.root / "malformed_health.zip"
-
-        self.assertIsNotNone(self.service.generate_bundle_zip(target))
-
+    def test_zip_keeps_stick_checks_and_old_tests_whole(self) -> None:
+        target = self.root / "out.zip"
+        self.service.generate_bundle_zip(target)
         with zipfile.ZipFile(target, "r") as zf:
-            names = zf.namelist()
-        self.assertIn(
-            "health_reports/zd_health_report_2026-05-26_180000.md",
-            names,
-        )
-        self.assertNotIn(
-            "health_reports/zd_health_report_2026-05-26_180000.json",
-            names,
-        )
+            (name,) = [n for n in zf.namelist() if "/archive/" in n]
+            saved = json.loads(zf.read(name).decode("utf-8"))
+        self.assertEqual([StickRecord.from_dict(raw) for raw in saved["checks"]], [CHECK])
+        self.assertEqual(saved["fingerprints"], [_fingerprint().to_dict()])
+
+    def test_files_of_the_removed_health_report_stay_out(self) -> None:
+        folder = self.root / "health_reports"
+        folder.mkdir()
+        (folder / "zd_health_report_2026-05-26_180000.md").write_text("old", encoding="utf-8")
+        target = self.root / "out.zip"
+        self.service.generate_bundle_zip(target)
+        with zipfile.ZipFile(target, "r") as zf:
+            self.assertFalse([n for n in zf.namelist() if "health" in n])
 
 
 class ServiceNoteExportPrivacyTests(unittest.TestCase):
@@ -966,7 +902,7 @@ class BundlePreviewEmptySourcesTests(unittest.TestCase):
         items = {item.key: item for item in manifest.items}
         self.assertEqual(items["report"].count, 1)
         self.assertEqual(items["module_passports"].count, 0)
-        self.assertEqual(items["health_reports"].count, 0)
+        self.assertEqual(items["module_passports"].metadata["check_count"], 0)
         self.assertEqual(items["wear_ledger"].count, 1)
         self.assertEqual(items["wear_ledger"].metadata["event_count"], 0)
         self.assertEqual(
@@ -1002,7 +938,6 @@ class EmitGeneratedEventTests(unittest.TestCase):
             output_filename="diagnostic_bundle_2026-05-26_180000.md",
             bundle_format="md",
             include_archived=True,
-            health_report_limit=5,
             wear_ledger_days=90,
         )
         events = self.ledger.read_events()
@@ -1028,7 +963,6 @@ class EmitGeneratedEventTests(unittest.TestCase):
             output_filename="x.md",
             bundle_format="md",
             include_archived=False,
-            health_report_limit=1,
             wear_ledger_days=30,
         )
 
@@ -1055,8 +989,7 @@ class FullGenerationLifecycleTests(unittest.TestCase):
             utc_now=self.clock,
         )
         self.passports.assign(SIDE_LEFT, "M_LIFE")
-        self.passports.append_fingerprint(
-            SIDE_LEFT,
+        _add_old_test(self.passports, SIDE_LEFT,
             _fingerprint(overall_status=STATUS_WEAR_OBSERVED),
         )
         self.service = DiagnosticBundleService(
@@ -1076,7 +1009,6 @@ class FullGenerationLifecycleTests(unittest.TestCase):
             output_filename=result.name,
             bundle_format="zip",
             include_archived=True,
-            health_report_limit=5,
             wear_ledger_days=90,
         )
         events = self.ledger.read_events()
@@ -1117,14 +1049,11 @@ class PassportPathSanitizationTests(unittest.TestCase):
             r"C:\Users\secretuser\modules\left.bin",
             notes=r"backup saved to C:\Users\secretuser\Documents\profile.json",
         )
-        self.passports.append_fingerprint(SIDE_LEFT, _fingerprint())
+        _add_old_test(self.passports, SIDE_LEFT, _fingerprint())
         self.passports.assign(SIDE_RIGHT, "STOCK_RIGHT")
-        self.health_dir = self.root / "health_reports"
-        _seed_health_report(self.health_dir, stamp="2026-05-26_180000")
         self.service = DiagnosticBundleService(
             base_dir=self.root / "bundles",
             module_passport_service=self.passports,
-            health_report_dir=self.health_dir,
             wear_ledger=self.ledger,
             app_data_dir=self.root,
             utc_now=self.clock,
@@ -1167,78 +1096,6 @@ class PassportPathSanitizationTests(unittest.TestCase):
                 self.assertIn("left.bin", body)
 
 
-class HealthReportPathSanitizationTests(unittest.TestCase):
-    """A1: health-report artifacts in the shareable bundle are path-scrubbed —
-    the verbatim ``health_reports/*.md`` + ``*.json`` entries AND the report.md
-    summary that echoes their JSON fields — so a home/username path inside a
-    health report never ships in the diagnostic bundle.
-    """
-
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.root = Path(self._tmp.name)
-        self.clock = _frozen_clock(
-            datetime(2026, 5, 26, 18, 0, 0, tzinfo=timezone.utc)
-        )
-        self.ledger = WearLedgerService(
-            base_dir=self.root / "ledger", utc_now=self.clock
-        )
-        self.passports = ModulePassportService(
-            base_dir=self.root / "passports",
-            wear_ledger=self.ledger,
-            utc_now=self.clock,
-        )
-        # Clean passports — this test isolates the health-report leak.
-        self.passports.assign(SIDE_LEFT, "STOCK_LEFT")
-        self.passports.assign(SIDE_RIGHT, "STOCK_RIGHT")
-        self.health_dir = self.root / "health_reports"
-        self.health_dir.mkdir(parents=True, exist_ok=True)
-        stamp = "2026-05-26_180000"
-        # A health report whose body + JSON carry an absolute home path.
-        (self.health_dir / f"zd_health_report_{stamp}.md").write_text(
-            "# Controller Health Report\n\n"
-            r"Saved from C:\Users\secretuser\AppData\Roaming\ZDUltimateLegend\hr.md"
-            "\n\nOverall: ready\n",
-            encoding="utf-8",
-        )
-        (self.health_dir / f"zd_health_report_{stamp}.json").write_text(
-            json.dumps(
-                {
-                    "overall_status": "ready",
-                    "captured_at_utc": "2026-05-26T18:00:00Z",
-                    "sample_count": 12000,
-                    "device": {"controller_name": r"C:\Users\secretuser\dev\ZD"},
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        self.service = DiagnosticBundleService(
-            base_dir=self.root / "bundles",
-            module_passport_service=self.passports,
-            health_report_dir=self.health_dir,
-            wear_ledger=self.ledger,
-            app_data_dir=self.root,
-            utc_now=self.clock,
-        )
-
-    def test_bundle_scrubs_username_from_all_health_report_artifacts(self) -> None:
-        target = self.root / "out.zip"
-        self.service.generate_bundle_zip(target)
-        with zipfile.ZipFile(target, "r") as zf:
-            names = zf.namelist()
-            for name in names:
-                body = zf.read(name).decode("utf-8", errors="replace")
-                self.assertNotIn(
-                    "secretuser", body, f"username leaked in bundle entry {name}"
-                )
-            # Content is preserved (sanitized), not dropped.
-            md_entry = f"health_reports/zd_health_report_2026-05-26_180000.md"
-            self.assertIn(md_entry, names)
-            self.assertIn("Overall: ready", zf.read(md_entry).decode("utf-8"))
-
-
 class RecursivePrivacyBoundaryTests(unittest.TestCase):
     _INSTANCE = r"HID\VID_413D&PID_2104&MI_02\UNIT-SERIAL-123"
 
@@ -1262,8 +1119,7 @@ class RecursivePrivacyBoundaryTests(unittest.TestCase):
             self._INSTANCE,
             notes=r"saved at C:\Users\Jane Doe\modules\left.bin",
         )
-        self.passports.append_fingerprint(
-            SIDE_LEFT,
+        _add_old_test(self.passports, SIDE_LEFT,
             _fingerprint(
                 notes=(
                     f"nested {self._INSTANCE}; "
@@ -1274,31 +1130,6 @@ class RecursivePrivacyBoundaryTests(unittest.TestCase):
         # Archive the path-bearing / instance-bearing passport so both the
         # archive name and its recursive JSON body are exercised.
         self.passports.assign(SIDE_LEFT, "STOCK_LEFT_CLEAN")
-
-        self.health_dir = self.root / "health_reports"
-        self.health_dir.mkdir(parents=True)
-        stamp = "2026-05-26_180000"
-        (self.health_dir / f"zd_health_report_{stamp}.md").write_text(
-            f"# Controller Health Report\n\n{self._INSTANCE}\n"
-            r"C:\Users\Jane Doe\health\health-note.txt",
-            encoding="utf-8",
-        )
-        (self.health_dir / f"zd_health_report_{stamp}.json").write_text(
-            json.dumps(
-                {
-                    "device": {"controller_name": self._INSTANCE},
-                    "nested": [
-                        {
-                            "note": (
-                                r"C:\Users\Jane Doe\health\health.json "
-                                + self._INSTANCE
-                            )
-                        }
-                    ],
-                }
-            ),
-            encoding="utf-8",
-        )
         self.ledger.append(
             SERVICE_NOTE,
             summary="serviced",
@@ -1307,7 +1138,6 @@ class RecursivePrivacyBoundaryTests(unittest.TestCase):
         self.service = DiagnosticBundleService(
             base_dir=self.root / "bundles",
             module_passport_service=self.passports,
-            health_report_dir=self.health_dir,
             wear_ledger=self.ledger,
             app_data_dir=self.root,
             utc_now=self.clock,
@@ -1336,7 +1166,6 @@ class RecursivePrivacyBoundaryTests(unittest.TestCase):
         self.assertIn("VID_413D&PID_2104", combined)
         self.assertIn("left.bin", combined)
         self.assertIn("trace.json", combined)
-        self.assertIn("health.json", combined)
 
     def test_raw_member_is_sanitized_by_final_zip_choke(self) -> None:
         target = self.root / "raw.zip"
@@ -1354,7 +1183,7 @@ class RecursivePrivacyBoundaryTests(unittest.TestCase):
                     ]
                 }
             ),
-            class_key="health_report",
+            class_key="report",
         )
         with patch.object(self.service, "_bundle_members", return_value=[raw]):
             self.assertIsNotNone(self.service.generate_bundle_zip(target))
@@ -1369,7 +1198,7 @@ class RecursivePrivacyBoundaryTests(unittest.TestCase):
         raw = _BundleMember(
             path="raw.json",
             text="{not valid json",
-            class_key="health_report",
+            class_key="report",
         )
         with patch.object(self.service, "_bundle_members", return_value=[raw]):
             self.assertIsNone(self.service.generate_bundle_zip(target))
@@ -1380,7 +1209,7 @@ class RecursivePrivacyBoundaryTests(unittest.TestCase):
         raw = _BundleMember(
             path=r"C:\Users\Jane Doe\raw.json",
             text="{}",
-            class_key="health_report",
+            class_key="report",
         )
         with patch.object(self.service, "_bundle_members", return_value=[raw]):
             self.assertIsNone(self.service.generate_bundle_zip(target))
@@ -1392,13 +1221,12 @@ class BundleScrubsSpacedDisplayNameAcrossAllMembersTests(unittest.TestCase):
     SPACED display-name account (``C:\\Users\\Jane Doe\\...``) — the dangerous
     leak class where a stop-at-first-whitespace regex truncated the path and
     shipped the first name ("Jane") verbatim. A single bundle carries the
-    home path in the passport ``module_id`` + ``notes``, a legacy health-report
-    ``.md`` + ``.json`` pair, and a local-only service note; NO ZIP member may
-    contain "Jane", ``C:\\Users``, or ``C:/Users``.
+    home path in the passport ``module_id`` + ``notes`` and a local-only service
+    note; NO ZIP member may contain "Jane", ``C:\\Users``, or ``C:/Users``.
 
     Passes today — ``generate_bundle_zip`` scrubs every copied member on write
-    (health reports via the final member choke, passports via the recursively
-    sanitized passport dict, the wear summary's note previews). This pins that
+    (passports via the recursively sanitized passport dict, and every member again
+    at the final choke). This pins that
     contract against a future copy-without-scrub regression, across all members
     at once and for the spaced-username case the earlier per-member tests
     (which use a space-free ``secretuser``) don't cover.
@@ -1424,30 +1252,8 @@ class BundleScrubsSpacedDisplayNameAcrossAllMembersTests(unittest.TestCase):
             r"C:\Users\Jane Doe\modules\left.bin",
             notes=r"backup saved to C:\Users\Jane Doe\Documents\profile.json",
         )
-        self.passports.append_fingerprint(SIDE_LEFT, _fingerprint())
+        _add_old_test(self.passports, SIDE_LEFT, _fingerprint())
         self.passports.assign(SIDE_RIGHT, "STOCK_RIGHT")
-        # A legacy health report whose .md body AND .json fields carry the path.
-        self.health_dir = self.root / "health_reports"
-        self.health_dir.mkdir(parents=True, exist_ok=True)
-        self.stamp = "2026-05-26_180000"
-        (self.health_dir / f"zd_health_report_{self.stamp}.md").write_text(
-            "# Controller Health Report\n\n"
-            r"Saved from C:\Users\Jane Doe\AppData\Roaming\ZDUltimateLegend\hr.md"
-            "\n\nOverall: ready\n",
-            encoding="utf-8",
-        )
-        (self.health_dir / f"zd_health_report_{self.stamp}.json").write_text(
-            json.dumps(
-                {
-                    "overall_status": "ready",
-                    "captured_at_utc": "2026-05-26T18:00:00Z",
-                    "sample_count": 12000,
-                    "device": {"controller_name": r"C:\Users\Jane Doe\dev\ZD"},
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
         # A service note whose text must not surface in wear_ledger_summary.json.
         self.ledger.append(
             SERVICE_NOTE,
@@ -1457,7 +1263,6 @@ class BundleScrubsSpacedDisplayNameAcrossAllMembersTests(unittest.TestCase):
         self.service = DiagnosticBundleService(
             base_dir=self.root / "bundles",
             module_passport_service=self.passports,
-            health_report_dir=self.health_dir,
             wear_ledger=self.ledger,
             app_data_dir=self.root,
             utc_now=self.clock,
@@ -1468,8 +1273,6 @@ class BundleScrubsSpacedDisplayNameAcrossAllMembersTests(unittest.TestCase):
         self.assertIsNotNone(self.service.generate_bundle_zip(target))
 
         forbidden = ("Jane", r"C:\Users", "C:/Users")
-        md_member = f"health_reports/zd_health_report_{self.stamp}.md"
-        json_member = f"health_reports/zd_health_report_{self.stamp}.json"
         with zipfile.ZipFile(target, "r") as zf:
             names = zf.namelist()
             # Every member the spec enumerates is actually present (so the scrub
@@ -1478,8 +1281,6 @@ class BundleScrubsSpacedDisplayNameAcrossAllMembersTests(unittest.TestCase):
                 "report.md",
                 "module_passports/left.json",
                 "module_passports/right.json",
-                md_member,
-                json_member,
                 "wear_ledger_summary.json",
             ):
                 self.assertIn(expected, names, f"bundle missing {expected}")
@@ -1494,7 +1295,6 @@ class BundleScrubsSpacedDisplayNameAcrossAllMembersTests(unittest.TestCase):
             left_json = zf.read("module_passports/left.json").decode("utf-8")
             self.assertIn("left.bin", left_json)
             self.assertIn("profile.json", left_json)
-            self.assertIn("Overall: ready", zf.read(md_member).decode("utf-8"))
 
 
 if __name__ == "__main__":

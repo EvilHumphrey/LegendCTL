@@ -53,7 +53,7 @@ class KnownEnvelopeTests(unittest.TestCase):
         # Feed exactly one sample at each bin centre with a known radius so
         # max-per-bin == that radius and avg_error is exactly mean(|r-1|).
         sweep = CircularitySweep(bin_count=8)
-        radii = [1.0, 0.8, 1.0, 0.6, 1.0, 0.8, 1.0, 0.6]
+        radii = [1.0, 0.8, 1.0, 0.75, 1.0, 0.8, 1.0, 0.75]
         step = 2.0 * math.pi / 8
         for idx, r in enumerate(radii):
             angle = (idx + 0.5) * step
@@ -68,7 +68,7 @@ class KnownEnvelopeTests(unittest.TestCase):
         # envelope, even though it arrived first.
         sweep.add_sample(1.0, 0.0)
         sweep.add_sample(0.5, 0.0)
-        radii = sweep.bin_radii()
+        radii = sweep.reach
         self.assertEqual(max(radii), 1.0)
         self.assertEqual(sweep.visited_bins, 1)
 
@@ -117,6 +117,16 @@ class ThresholdAndResetTests(unittest.TestCase):
         self.assertEqual(sweep.visited_bins, 0)
         self.assertEqual(sweep.sample_count, 0)
         self.assertEqual(sweep.avg_error_pct, 0.0)
+
+    def test_a_push_out_and_back_is_not_part_of_the_edge(self) -> None:
+        # Out to the right along a curve, and back to the middle.
+        sweep = CircularitySweep()
+        for i in range(201):
+            r = 1.0 - abs(i / 100 - 1.0)
+            angle = (1.0 - r) * 1.2
+            sweep.add_sample(r * math.cos(angle), r * math.sin(angle))
+        self.assertLess(sweep.visited_bins, 7)
+        self.assertLess(sweep.avg_error_pct, 20.0)
 
     def test_sample_at_threshold_boundary_counts(self) -> None:
         sweep = CircularitySweep()

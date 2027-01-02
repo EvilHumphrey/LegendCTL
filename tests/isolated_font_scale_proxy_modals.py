@@ -12,9 +12,12 @@ from tests.isolated_font_scale_proxy_common import (
     assert_modal_within_client_and_reachable,
     boot_cell,
     install_crash_review_fixture,
-    make_profile_delete_store,
     render_frames,
 )
+from zd_app.ui.app_shell import DELETE_PROFILE_MODAL
+
+
+_DELETE = f"{DELETE_PROFILE_MODAL}_yes"
 
 
 class IsolatedFontScaleProxyModalTest(unittest.TestCase):
@@ -80,16 +83,15 @@ class IsolatedFontScaleProxyModalTest(unittest.TestCase):
     def _assert_profile_delete_swap(self, cell: MatrixCell, shell) -> None:
         surface = "profile-delete modal swap"
         cell.announce(surface)
-        shell.wrapper_profile_store = make_profile_delete_store()
         shell._dpg_context_ready = True
         shell._defer_ui_armed = True
-        with dpg.window(tag="wrapper_profile_delete_popup", modal=True):
+        with dpg.window(tag=DELETE_PROFILE_MODAL, modal=True):
             dpg.add_text("stale profile-delete modal")
         render_frames(3)
 
-        shell.confirm_delete_named_wrapper_profile("Font Pressure Matrix Profile")
+        shell.confirm_delete_named_wrapper_profile("Apex")
         self.assertFalse(
-            dpg.does_item_exist("wrapper_profile_delete_confirm_button"),
+            dpg.does_item_exist(_DELETE),
             f"{cell.describe(surface)}: confirm button was created in the stale-modal pass",
         )
 
@@ -98,11 +100,11 @@ class IsolatedFontScaleProxyModalTest(unittest.TestCase):
         render_frames(1)
         shell._drain_deferred_ui_calls()
         self.assertFalse(
-            dpg.does_item_exist("wrapper_profile_delete_popup"),
+            dpg.does_item_exist(DELETE_PROFILE_MODAL),
             f"{cell.describe(surface)}: stale modal survived the teardown pass",
         )
         self.assertFalse(
-            dpg.does_item_exist("wrapper_profile_delete_confirm_button"),
+            dpg.does_item_exist(_DELETE),
             f"{cell.describe(surface)}: confirm button appeared before frame separation",
         )
         render_frames(1)
@@ -111,8 +113,8 @@ class IsolatedFontScaleProxyModalTest(unittest.TestCase):
 
         assert_modal_within_client_and_reachable(
             self,
-            "wrapper_profile_delete_popup",
-            ("wrapper_profile_delete_confirm_button",),
+            DELETE_PROFILE_MODAL,
+            (_DELETE,),
             case=cell,
             surface=surface,
         )

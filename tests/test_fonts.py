@@ -120,28 +120,17 @@ class FontTests(unittest.TestCase):
             ), patch.object(fonts, "_needs_explicit_cjk_range", return_value=True):
                 handles = fonts.register_fonts()
 
-        self.assertIn(("header", "en"), handles)
-        self.assertIn(("h2", "en"), handles)
-        self.assertIn(("body", "en"), handles)
-        self.assertIn(("helper", "en"), handles)
-        self.assertIn(("header", "zh-CN"), handles)
-        self.assertIn(("h2", "zh-CN"), handles)
-        self.assertIn(("body", "zh-CN"), handles)
-        self.assertIn(("helper", "zh-CN"), handles)
-        self.assertIn(("header", "ko"), handles)
-        self.assertIn(("h2", "ko"), handles)
-        self.assertIn(("body", "ko"), handles)
-        self.assertIn(("helper", "ko"), handles)
-        self.assertIn(("mono", "en"), handles)
-        self.assertIn(("mono", "zh-CN"), handles)
+        purposes = ("title", "header", "h2", "body", "helper")
+        for purpose in purposes:
+            for locale in ("en", "zh-CN", "ko"):
+                self.assertIn((purpose, locale), handles)
         self.assertEqual(handles[("mono", "en")], handles[("mono", "zh-CN")])
         # Noto Sans SC and Noto Sans KR both receive Chinese_Full + Korean:
         # SC for picker autonyms; KR so General Punctuation (em dash, ellipsis)
-        # in ko strings renders instead of tofu. Four rows each, both ranges.
-        self.assertEqual(fake_dpg.add_font_range_hint.call_count, 16)
+        # in ko strings renders instead of tofu. Both ranges for every size.
         self.assertEqual(
             [call.args[0] for call in fake_dpg.add_font_range_hint.call_args_list],
-            [123, 456, 123, 456, 123, 456, 123, 456, 123, 456, 123, 456, 123, 456, 123, 456],
+            [123, 456] * 2 * len(purposes),
         )
 
     def test_register_fonts_handles_missing_file_gracefully(self) -> None:
@@ -190,7 +179,9 @@ class FontTests(unittest.TestCase):
         self.assertIn(("body", "en"), handles)
         self.assertIn(("body", "zh-CN"), handles)
         self.assertNotIn(("body", "ko"), handles)
-        self.assertIn("Noto Sans KR", "\n".join(captured.output))
+        self.assertTrue(captured.output)
+        for warning in captured.output:
+            self.assertIn("NotoSansKR", warning)
 
     def test_zh_fonts_force_ranges_when_version_gate_is_false(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

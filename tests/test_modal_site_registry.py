@@ -75,12 +75,11 @@ from tests.modal_site_walker import (
 
 APP_SHELL = "zd_app/ui/app_shell.py"
 ABOUT = "zd_app/ui/screens/about.py"
+PROFILES_PAGE = "zd_app/ui/pages/profiles.py"
 BUNDLE_PREVIEW = "zd_app/ui/diagnostic_bundle_preview.py"
-MODULES = "zd_app/ui/screens/modules.py"
 RESTORE_POINTS = "zd_app/ui/screens/restore_points.py"
 SAFE_IMPORT = "zd_app/ui/screens/safe_import.py"
 TRUST_RITUAL = "zd_app/ui/widgets/trust_ritual.py"
-WEAR_LEDGER = "zd_app/ui/screens/wear_ledger.py"
 
 SEAM = "SEAM"
 CALLER_SEAM = "CALLER_SEAM"
@@ -110,8 +109,8 @@ class RegistryEntry:
     # How many constructions in this owner share this tag. >1 means one
     # function builds the same modal on more than one branch.
     sites: int = 1
-    # Registered dead code: asserted to have zero callers anywhere in zd_app.
-    dead_code: bool = False
+    # The tags its callers give it, for an owner that gets the tag as an argument.
+    given_tags: tuple[str, ...] = ()
 
     @property
     def key(self) -> str:
@@ -135,64 +134,37 @@ MODAL_SITE_REGISTRY: tuple[RegistryEntry, ...] = (
     ),
     RegistryEntry(
         relpath=APP_SHELL,
+        owner="AppShell._ask_first",
+        tag=None,
+        modality=Modality.MODAL,
+        tag_source=TagSource.UNRESOLVED,
+        bucket=SEAM,
+        given_tags=("delete_profile_modal", "replace_profile_modal"),
+    ),
+    RegistryEntry(
+        relpath=APP_SHELL,
         owner="AppShell._open_no_restore_point_confirm_now",
         tag="apply_no_restore_point_modal",
         modality=Modality.MODAL,
         tag_source=TagSource.MODULE_CONST,
         bucket=EXEMPT,
         reason=(
-            "Was DEFECT. Two limbs, cured 2026-10-17 with the front-door rule "
-            "(AppShell._modal_open_needs_seam): _open_no_restore_point_confirm "
-            "builds inline only when no copy exists, its key is not pending and "
-            "no transition holds the create slot, and goes through the seam "
-            "otherwise. The live limb was the held slot: a manual Device write "
-            "(Controller sliders, the Diagnostics deadzone) made in the tick a "
-            "job's outcome modal was requested. The stale-copy branch is "
-            "defensive: this modal's on_close deletes it, so the titlebar X "
-            "leaves nothing behind. Entries, pinned by "
-            "test_front_door_gates_have_their_known_callers: the manual-write "
-            "gate (screen-scoped, so it passes owner_screen and gets the drop "
-            "notice) and the profile-apply job hop, which names this tag in its "
-            "own delete_tags. Not law-safe in every case: that job hop's create "
-            "can still land while a user-opened modal whose button no job "
-            "disables (the footer's Save As, for one) stands -- the "
-            "landed-modal limit in _defer_modal_swap's "
-            "docstring. EXEMPT, not SEAM, because a fresh open is not seamed; "
-            "seam_via keeps both seamed routes enforced."
+            "The front-door rule (AppShell._modal_open_needs_seam): "
+            "_open_no_restore_point_confirm builds inline only when no copy "
+            "exists, its key is not pending and no transition holds the create "
+            "slot, and goes through the seam otherwise. Its one entry, pinned by "
+            "test_front_door_gates_have_their_known_callers, is the job hop in "
+            "apply_changes, which names this tag in its own delete_tags. Not "
+            "law-safe in every case: that hop's create can still land while a "
+            "modal stands that the user opened from a button no job disables "
+            "(Import on the Profiles page, for one) -- the landed-modal limit in "
+            "_defer_modal_swap's docstring. EXEMPT, not SEAM, because the gate "
+            "can build inline; seam_via keeps both seamed routes enforced."
         ),
         seam_via=(
             f"{APP_SHELL}::AppShell._open_no_restore_point_confirm",
-            f"{APP_SHELL}::AppShell._apply_wrapper_profile_resolved.on_done",
+            f"{APP_SHELL}::AppShell.apply_changes.on_done",
         ),
-    ),
-    RegistryEntry(
-        relpath=APP_SHELL,
-        owner="AppShell._open_apply_device_confirm_now",
-        tag="apply_device_confirm_modal",
-        modality=Modality.MODAL,
-        tag_source=TagSource.MODULE_CONST,
-        bucket=EXEMPT,
-        reason=(
-            "Was DEFECT: a same-pass delete+create with no on_close, gating a "
-            "controller-global write; dismissing the confirm with the X (which "
-            "only hides it) and pressing Apply again reached it. Cured "
-            "2026-10-17 with the front-door rule: _open_apply_device_confirm "
-            "builds inline only when nothing can precede the create and goes "
-            "through the seam otherwise, binding the controller presence at the "
-            "click and refusing (with the device-changed status) a seamed "
-            "create whose controller changed. Its entries are the footer Apply "
-            "and the Controller > Profiles row Apply, both via "
-            "apply_named_wrapper_profile. Both are disabled while a HID job runs "
-            "(footer via _HID_FLOW_BUTTON_TAGS, the row via the disabled "
-            "settings editor), and apply_named_wrapper_profile also refuses "
-            "while busy, as a backstop. No standing modal lets either button "
-            "through. Pinned by "
-            "test_front_door_gates_have_their_known_callers. This cures the hop "
-            "only; ownership of the whole Apply flow (pre-write confirm, job, "
-            "post-write result) is still an open design question, and the slot "
-            "check narrows the landed-modal race without closing it."
-        ),
-        seam_via=(f"{APP_SHELL}::AppShell._open_apply_device_confirm",),
     ),
     RegistryEntry(
         relpath=APP_SHELL,
@@ -274,59 +246,6 @@ MODAL_SITE_REGISTRY: tuple[RegistryEntry, ...] = (
     ),
     RegistryEntry(
         relpath=APP_SHELL,
-        owner="AppShell.confirm_delete_named_wrapper_profile",
-        tag="wrapper_profile_delete_popup",
-        modality=Modality.MODAL,
-        tag_source=TagSource.LITERAL,
-        bucket=SEAM,
-    ),
-    RegistryEntry(
-        relpath=APP_SHELL,
-        owner="AppShell._open_save_as_modal",
-        tag="wrapper_profile_save_as_modal",
-        modality=Modality.MODAL,
-        tag_source=TagSource.LITERAL,
-        bucket=SEAM,
-    ),
-    RegistryEntry(
-        relpath=APP_SHELL,
-        owner="AppShell.open_rename_profile_modal",
-        tag="rename_profile_modal",
-        modality=Modality.MODAL,
-        tag_source=TagSource.LITERAL,
-        bucket=EXEMPT,
-        dead_code=True,
-        reason=(
-            "Unreachable: no caller anywhere in the package, and the screen it "
-            "belonged to no longer exists. Kept (not deleted) pending a "
-            "maintainer decision; the dead_code flag asserts the caller count "
-            "stays zero, so wiring it up without curing the same-pass shape "
-            "fails this gate."
-        ),
-    ),
-    RegistryEntry(
-        relpath=APP_SHELL,
-        owner="AppShell.open_import_profile_modal",
-        tag="import_profile_modal",
-        modality=Modality.MODAL,
-        tag_source=TagSource.LITERAL,
-        bucket=EXEMPT,
-        dead_code=True,
-        reason=(
-            "Unreachable: no caller anywhere in the package. Same disposition "
-            "as rename_profile_modal above."
-        ),
-    ),
-    RegistryEntry(
-        relpath=APP_SHELL,
-        owner="AppShell.open_support_guide",
-        tag="support_guide_modal",
-        modality=Modality.MODAL,
-        tag_source=TagSource.LITERAL,
-        bucket=SEAM,
-    ),
-    RegistryEntry(
-        relpath=APP_SHELL,
         owner="AppShell.clear_diagnostic_logs",
         tag="clear_diagnostic_logs_confirm_modal",
         modality=Modality.MODAL,
@@ -369,9 +288,24 @@ MODAL_SITE_REGISTRY: tuple[RegistryEntry, ...] = (
             "slot; export_rich_diagnostic_bundle then takes the seam (the "
             "front-door rule) instead of building inline."
         ),
-        seam_via=(
-            f"{MODULES}::_open_zip_preview",
-            f"{APP_SHELL}::AppShell.export_rich_diagnostic_bundle",
+        seam_via=(f"{APP_SHELL}::AppShell.export_rich_diagnostic_bundle",),
+    ),
+    # -- pages ---------------------------------------------------------------
+    RegistryEntry(
+        relpath=PROFILES_PAGE,
+        owner="_saved",
+        tag=None,
+        modality=Modality.POPUP,
+        tag_source=TagSource.UNRESOLVED,
+        bucket=EXEMPT,
+        reason=(
+            "A saved profile's 'More' menu. It creates no modal itself, but both "
+            "its entries ask a question through _ask_first. Unlike the restore "
+            "row's menu below, these are menu items: Dear PyGui closes the popup "
+            "on the click, so it is gone when the question is made. Checked in a "
+            "real window on 2027-01-01: Delete closed the menu, and the question "
+            "came up and took input. A button in there would leave the popup up, "
+            "and the question would never open."
         ),
     ),
     # -- screens -------------------------------------------------------------
@@ -379,30 +313,6 @@ MODAL_SITE_REGISTRY: tuple[RegistryEntry, ...] = (
         relpath=ABOUT,
         owner="_open_license_view",
         tag="about_license_modal",
-        modality=Modality.MODAL,
-        tag_source=TagSource.MODULE_CONST,
-        bucket=SEAM,
-    ),
-    RegistryEntry(
-        relpath=MODULES,
-        owner="_open_assign_modal",
-        tag="modules_assign_modal",
-        modality=Modality.MODAL,
-        tag_source=TagSource.MODULE_CONST,
-        bucket=SEAM,
-    ),
-    RegistryEntry(
-        relpath=MODULES,
-        owner="_open_notes_modal",
-        tag="modules_notes_modal",
-        modality=Modality.MODAL,
-        tag_source=TagSource.MODULE_CONST,
-        bucket=SEAM,
-    ),
-    RegistryEntry(
-        relpath=MODULES,
-        owner="_open_export_modal",
-        tag="modules_export_modal",
         modality=Modality.MODAL,
         tag_source=TagSource.MODULE_CONST,
         bucket=SEAM,
@@ -417,7 +327,7 @@ MODAL_SITE_REGISTRY: tuple[RegistryEntry, ...] = (
         reason=(
             "The row 'More' menu: dpg.popup anchored to the button, no tag, no "
             "modal= keyword anywhere on the call -- found only by searching the "
-            "constructor family, and still the only dpg.popup in the app. "
+            "constructor family. "
             "PROBED LIVE 2026-08-01 and the optimistic reading was WRONG: "
             "clicking Delete inside this popup left the popup standing and the "
             "confirm modal never appeared, so a destructive action silently did "
@@ -463,9 +373,10 @@ MODAL_SITE_REGISTRY: tuple[RegistryEntry, ...] = (
             "holds the create slot. Registered EXEMPT rather than SEAM because "
             "SEAM would claim every create is seamed, and a fresh open is not. "
             "The inline branch is law-safe: its pass has no teardown, and its "
-            "only entry button (Controller > Profiles > Import) sits inside the "
-            "settings editor, which cannot be clicked while any modal stands or "
-            "while a HID job is in flight. The slot check covers the one "
+            "only entry button (Import on the Profiles page) cannot be clicked "
+            "while any modal stands. It can be while a HID job is in flight, so "
+            "that job's outcome modal can still land beside an open front door "
+            "(the landed-modal limit). The slot check covers the one "
             "predecessor that could still be coming -- another transition's "
             "create queued for the next pass, typically a threaded job's "
             "outcome modal -- which narrows, but does not close, the window for "
@@ -503,7 +414,7 @@ MODAL_SITE_REGISTRY: tuple[RegistryEntry, ...] = (
             "visible flips to False PERMANENTLY while it keeps existing, and "
             "closing the dialog never restores it. open_browse never touched "
             "that tag, so it was DPG's doing. Live symptom: Browse -> Cancel "
-            "left the user on the bare Profiles tab with the import flow gone. "
+            "left the user on the bare Profiles page with the import flow gone. "
             "Cured by re-showing the front door through the seam on BOTH dialog "
             "exits (cancel_callback was absent entirely). Confirmed live on a "
             "build carrying the fix: cancel brings the front door back "
@@ -567,14 +478,6 @@ MODAL_SITE_REGISTRY: tuple[RegistryEntry, ...] = (
         ),
     ),
     RegistryEntry(
-        relpath=WEAR_LEDGER,
-        owner="_open_note_modal",
-        tag="wear_ledger_note_modal",
-        modality=Modality.MODAL,
-        tag_source=TagSource.MODULE_CONST,
-        bucket=SEAM,
-    ),
-    RegistryEntry(
         relpath=TRUST_RITUAL,
         owner="_build_trust_ritual_card",
         tag="trust_ritual_card",
@@ -631,21 +534,10 @@ SWEEP_LIST_KNOWN_GAPS: dict[str, str] = {
         "whose stale instance drives the live Safe Import defect limb."
     ),
     "about_license_modal": "About -> Licenses; never added when the screen gained it.",
-    "modules_assign_modal": (
-        "Now on the seam, but a stale instance still survives a Clear Logs sweep."
-    ),
-    "modules_notes_modal": "Same as modules_assign_modal.",
     "safe_import_file_dialog": (
         "The Browse file dialog; a dialog item outlives the sweep like any other."
     ),
-    "wear_ledger_note_modal": "Wear Ledger service note; never added.",
 }
-
-# Tags the sweep tuple carries whose modal cannot be opened by any code path.
-# Deliberately left in place; the gate asserts they stay unreachable.
-SWEEP_LIST_UNREACHABLE_ENTRIES: frozenset[str] = frozenset(
-    {"rename_profile_modal", "import_profile_modal"}
-)
 
 
 # Every seam call site's drop-notice setting, keyed ``file::function::key``
@@ -657,32 +549,24 @@ SWEEP_LIST_UNREACHABLE_ENTRIES: frozenset[str] = frozenset(
 # over a failure report invites a repeat write. A new seam site must be
 # classified here, deliberately.
 MODAL_SWAP_NOTIFY_FLAGS: dict[str, str] = {
-    "zd_app/ui/app_shell.py::AppShell._apply_wrapper_profile_resolved.on_done::apply_profile_no_restore_point_confirm": "-",
+    "zd_app/ui/app_shell.py::AppShell._ask_first::<tag>": "True",
     "zd_app/ui/app_shell.py::AppShell._finish_safe_import_abort::safe_import_open_result": "-",
     "zd_app/ui/app_shell.py::AppShell._finish_safe_import_apply::safe_import_open_result": "-",
-    "zd_app/ui/app_shell.py::AppShell._open_apply_device_confirm::<swap_key>": "True",
-    "zd_app/ui/app_shell.py::AppShell._open_no_restore_point_confirm::<swap_key>": "user_request",
+    "zd_app/ui/app_shell.py::AppShell._open_no_restore_point_confirm::<swap_key>": "-",
     "zd_app/ui/app_shell.py::AppShell._open_profile_apply_readback_details_modal::profile_apply_details": "user_request",
-    "zd_app/ui/app_shell.py::AppShell._open_save_as_modal::wrapper_profile_save_as": "True",
     "zd_app/ui/app_shell.py::AppShell._reoffer_first_run_gate::first_run_consent_reoffer": "-",
     "zd_app/ui/app_shell.py::AppShell._settle_consent_reoffer::first_run_consent_restore": "-",
+    "zd_app/ui/app_shell.py::AppShell.apply_changes.on_done::apply_profile_no_restore_point_confirm": "-",
     "zd_app/ui/app_shell.py::AppShell.clear_diagnostic_logs::clear_diagnostic_logs_confirm": "True",
-    "zd_app/ui/app_shell.py::AppShell.confirm_delete_named_wrapper_profile::wrapper_profile_delete": "True",
     "zd_app/ui/app_shell.py::AppShell.export_rich_diagnostic_bundle::<swap_key>": "True",
-    "zd_app/ui/app_shell.py::AppShell.open_support_guide::support_guide": "True",
     "zd_app/ui/app_shell.py::AppShell.safe_import_apply::safe_import_open_result": "-",
     "zd_app/ui/app_shell.py::AppShell.safe_import_cancel_apply_confirm::safe_import_cancel_confirm": "True",
     "zd_app/ui/app_shell.py::AppShell.safe_import_request_apply_to_controller::safe_import_open_confirm": "True",
     "zd_app/ui/app_shell.py::AppShell.safe_import_scan_path::safe_import_open_preview": "True",
     "zd_app/ui/screens/about.py::_open_license_view::about_license_view": "True",
-    "zd_app/ui/screens/modules.py::_open_assign_modal::modules_assign_modal": "True",
-    "zd_app/ui/screens/modules.py::_open_export_modal::modules_export_modal": "True",
-    "zd_app/ui/screens/modules.py::_open_notes_modal::modules_notes_modal": "True",
-    "zd_app/ui/screens/modules.py::_open_zip_preview::modules_export_zip_preview": "True",
     "zd_app/ui/screens/restore_points.py::_on_open_delete_confirm::restore_points_delete_confirm": "True",
     "zd_app/ui/screens/safe_import.py::open_browse._close_and_restore::safe_import_browse_close": "True",
     "zd_app/ui/screens/safe_import.py::open_file_select::<swap_key>": "True",
-    "zd_app/ui/screens/wear_ledger.py::_open_note_modal::wear_ledger_note_modal": "True",
 }
 
 
@@ -1025,30 +909,8 @@ class SeamClaimTests(unittest.TestCase):
                     "mentions AppShell._defer_modal_swap",
                 )
 
-    def test_dead_code_entries_still_have_no_callers(self) -> None:
-        """Registered-dead modals must stay unreachable while they survive.
-
-        They are kept rather than deleted pending a maintainer decision. If
-        anything ever wires one up, it becomes a live modal with an uncured
-        same-pass shape, and this fails. ``_references_to`` rather than
-        ``find_callers``, because the likeliest wiring is a button's
-        ``callback=shell.fn``, which is a reference with no call.
-        """
-
-        for entry in MODAL_SITE_REGISTRY:
-            if not entry.dead_code:
-                continue
-            function_name = entry.owner.split(".")[-1]
-            callers = _references_to(function_name)
-            self.assertEqual(
-                callers,
-                [],
-                f"{entry.key}: registered as dead code but now called from "
-                f"{callers}. Route it through the seam before wiring it up.",
-            )
-
-    def test_inline_builders_have_one_entry(self) -> None:
-        """The two front-door builders are reached only through their gate.
+    def test_inline_builder_has_one_entry(self) -> None:
+        """The front-door builder is reached only through its gate.
 
         ``_open_*_now`` builds inline with no seam check of its own; the check
         lives in the wrapper. A second caller wired straight to the builder
@@ -1059,13 +921,33 @@ class SeamClaimTests(unittest.TestCase):
             _references_to("_open_no_restore_point_confirm_now"),
             [f"{APP_SHELL}::AppShell._open_no_restore_point_confirm"],
         )
+    def test_shared_question_gets_the_registered_tags(self) -> None:
+        """``_ask_first`` gets its tag as an argument, so its callers are read."""
+
+        entry = _registry_by_key()[f"{APP_SHELL}::AppShell._ask_first::<untagged>"]
         self.assertEqual(
-            _references_to("_open_apply_device_confirm_now"),
+            _references_to("_ask_first"),
             [
-                f"{APP_SHELL}::AppShell._open_apply_device_confirm",
-                f"{APP_SHELL}::AppShell._open_apply_device_confirm.open_if_still_current",
+                f"{APP_SHELL}::AppShell._ask_before_replacing",
+                f"{APP_SHELL}::AppShell.confirm_delete_named_wrapper_profile",
             ],
         )
+        tree = ast.parse((REPO_ROOT / APP_SHELL).read_text(encoding="utf-8"))
+        constants = {
+            node.targets[0].id: node.value.value
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Constant)
+        }
+        given = [
+            constants[node.args[0].id]
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "_ask_first"
+        ]
+        self.assertEqual(sorted(given), sorted(entry.given_tags))
 
     def test_every_seam_site_has_a_deliberate_drop_notice_setting(self) -> None:
         self.assertEqual(_modal_swap_notify_flags(), MODAL_SWAP_NOTIFY_FLAGS)
@@ -1074,7 +956,7 @@ class SeamClaimTests(unittest.TestCase):
         """The details hop passes its caller's ``user_request`` through.
 
         The flag table above records only the pass-through, so the callers are
-        pinned here: the footer button is a click and asks for the notice; the
+        pinned here: the Details button is a click and asks for the notice; the
         apply and retry completions have just written their own result line
         and must not.
         """
@@ -1102,8 +984,8 @@ class SeamClaimTests(unittest.TestCase):
         self.assertEqual(
             found,
             {
-                "AppShell._build_footer": "True",
-                "AppShell._apply_wrapper_profile_snapshot.on_done": "-",
+                "AppShell.show_apply_details": "True",
+                "AppShell._send_changes.on_done": "-",
                 "AppShell._retry_failed_settings.on_done": "-",
             },
         )
@@ -1125,49 +1007,24 @@ class SeamClaimTests(unittest.TestCase):
         )
 
     def test_front_door_gates_have_their_known_callers(self) -> None:
-        """The EXEMPT reasons for the two Apply confirms argue from callers.
+        """The EXEMPT reason for the question before Apply argues from callers.
 
-        Their inline branch is law-safe because each entry is a button no
-        standing modal lets through (or, for the job hop, a create already
-        paced by the seam). A new caller -- a button inside a modal, a timer
-        -- would need its own argument, so the caller sets are pinned.
+        Its inline branch is law-safe because the one entry is a create already
+        paced by the seam. A new caller -- a button inside a modal, a timer --
+        would need its own argument, so the callers are pinned.
         """
 
         self.assertEqual(
             _references_to("_open_no_restore_point_confirm"),
-            [
-                f"{APP_SHELL}::AppShell._apply_wrapper_profile_resolved.on_done"
-                ".open_no_restore_point_if_current",
-                f"{APP_SHELL}::AppShell._manual_device_write_gate",
-            ],
-        )
-        self.assertEqual(
-            _references_to("_manual_device_write_gate"),
-            [
-                f"{APP_SHELL}::AppShell.apply_deadzone_settings",
-                f"{APP_SHELL}::AppShell.apply_diagnostics_deadzone",
-                f"{APP_SHELL}::AppShell.apply_polling_rate",
-                f"{APP_SHELL}::AppShell.apply_step_size",
-            ],
-        )
-        self.assertEqual(
-            _references_to("_open_apply_device_confirm"),
-            [f"{APP_SHELL}::AppShell.apply_named_wrapper_profile"],
-        )
-        self.assertEqual(
-            _references_to("apply_named_wrapper_profile"),
-            [
-                f"{APP_SHELL}::AppShell.apply_selected_wrapper_profile",
-                "zd_app/ui/screens/controller.py::_render_profiles_tab",
-            ],
+            [f"{APP_SHELL}::AppShell.apply_changes.on_done.ask"],
         )
 
     def test_safe_import_front_door_has_one_entry(self) -> None:
         """The EXEMPT reason for ``open_file_select`` rests on caller topology.
 
         Its inline branch is law-safe only because the one way in is the
-        Controller > Profiles > Import button, inside an editor that cannot be
-        clicked while a modal stands. Wiring the front door to a button inside
+        Import button on the Profiles page, which cannot be clicked while a
+        modal stands. Wiring the front door to a button inside
         a modal (an "Import another" in the result modal, say) would run that
         inline branch over a standing modal, and neither SEAM nor EXEMPT would
         notice. So every reference counts here, calls and bare callbacks alike:
@@ -1180,7 +1037,7 @@ class SeamClaimTests(unittest.TestCase):
         )
         self.assertEqual(
             _references_to("open_safe_import"),
-            ["zd_app/ui/screens/controller.py::_render_profiles_tab"],
+            [f"{PROFILES_PAGE}::profiles"],
         )
 
 
@@ -1199,9 +1056,11 @@ class SweepListDriftTests(unittest.TestCase):
 
     def _registered_modal_tags(self) -> set[str]:
         return {
-            entry.tag
+            tag
             for entry in MODAL_SITE_REGISTRY
-            if entry.tag is not None and entry.modality is Modality.MODAL
+            if entry.modality is Modality.MODAL
+            for tag in (entry.tag, *entry.given_tags)
+            if tag is not None
         }
 
     def test_sweep_list_matches_registry_minus_known_gaps(self) -> None:
@@ -1239,18 +1098,6 @@ class SweepListDriftTests(unittest.TestCase):
                 actual,
                 f"{tag}: now present in the sweep tuple -- remove it from "
                 "SWEEP_LIST_KNOWN_GAPS",
-            )
-
-    def test_unreachable_entries_are_still_listed_and_still_unreachable(self) -> None:
-        actual = set(self._sweep_tags())
-        registered = {entry.tag: entry for entry in MODAL_SITE_REGISTRY}
-        for tag in SWEEP_LIST_UNREACHABLE_ENTRIES:
-            self.assertIn(tag, actual, f"{tag}: expected in the sweep tuple")
-            entry = registered.get(tag)
-            self.assertIsNotNone(entry, f"{tag}: not in the registry")
-            self.assertTrue(
-                entry.dead_code,
-                f"{tag}: swept but no longer registered as dead code",
             )
 
     def test_every_swept_tag_maps_to_a_real_construction(self) -> None:
@@ -1569,11 +1416,6 @@ class SeamDetectorCoverageTests(unittest.TestCase):
     """
 
     GETATTR_HOPS = (
-        (MODULES, "_open_assign_modal"),
-        (MODULES, "_open_notes_modal"),
-        (MODULES, "_open_export_modal"),
-        (MODULES, "_open_zip_preview"),
-        (WEAR_LEDGER, "_open_note_modal"),
         (SAFE_IMPORT, "open_file_select"),
         (RESTORE_POINTS, "_on_open_delete_confirm"),
         (ABOUT, "_open_license_view"),
@@ -1591,9 +1433,7 @@ class SeamDetectorCoverageTests(unittest.TestCase):
 
     def test_an_attribute_call_hop_is_recognised(self) -> None:
         # The in-shell shape, so the two forms are pinned side by side.
-        self.assertIs(
-            function_uses_seam(APP_SHELL, "AppShell._open_save_as_modal"), True
-        )
+        self.assertIs(function_uses_seam(APP_SHELL, "AppShell._ask_first"), True)
 
 
 if __name__ == "__main__":

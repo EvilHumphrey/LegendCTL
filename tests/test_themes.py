@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import unittest
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import dearpygui.dearpygui as dpg
 
 from zd_app.ui import themes
 
@@ -61,46 +62,14 @@ class ThemeTests(unittest.TestCase):
         self.assertTrue(required.issubset(themes.COLORS))
 
     def test_legacy_color_aliases_resolve(self) -> None:
-        self.assertEqual(themes.LEGACY_COLOR_ALIASES["accent"], (46, 155, 255, 255))
+        self.assertEqual(themes.LEGACY_COLOR_ALIASES["accent"], themes.COLORS["accent.text"])
         self.assertEqual(themes.LEGACY_COLOR_ALIASES["good"], themes.COLORS["success"])
         self.assertEqual(themes.LEGACY_COLOR_ALIASES["bad"], themes.COLORS["error"])
 
     def test_register_global_theme_runs_without_error(self) -> None:
-        fake_dpg = SimpleNamespace(
-            theme=MagicMock(return_value=_Context(42)),
-            theme_component=MagicMock(return_value=_Context()),
-            add_theme_color=MagicMock(),
-            add_theme_style=MagicMock(),
-            bind_theme=MagicMock(),
-            mvAll=1,
-            mvThemeCol_WindowBg=2,
-            mvThemeCol_ChildBg=3,
-            mvThemeCol_FrameBg=4,
-            mvThemeCol_FrameBgHovered=5,
-            mvThemeCol_FrameBgActive=6,
-            mvThemeCol_Button=7,
-            mvThemeCol_ButtonHovered=8,
-            mvThemeCol_ButtonActive=9,
-            mvThemeCol_Text=10,
-            mvThemeCol_TextDisabled=11,
-            mvThemeCol_Border=12,
-            mvThemeCol_Separator=13,
-            mvThemeCol_SliderGrab=14,
-            mvThemeCol_SliderGrabActive=15,
-            mvThemeCol_CheckMark=16,
-            mvThemeCol_Header=17,
-            mvThemeCol_HeaderHovered=18,
-            mvThemeCol_HeaderActive=19,
-            mvThemeCol_Tab=20,
-            mvThemeCol_TabHovered=21,
-            mvThemeCol_TabActive=22,
-            mvStyleVar_WindowRounding=23,
-            mvStyleVar_FrameRounding=24,
-            mvStyleVar_ChildRounding=25,
-            mvStyleVar_ItemSpacing=26,
-            mvStyleVar_FramePadding=27,
-            mvStyleVar_WindowPadding=28,
-        )
+        fake_dpg = MagicMock()
+        fake_dpg.theme.return_value = _Context(42)
+        fake_dpg.theme_component.return_value = _Context()
 
         with patch.object(themes, "dpg", fake_dpg):
             self.assertEqual(themes.register_global_theme(), 42)
@@ -131,40 +100,92 @@ class ReadabilityFloorTests(unittest.TestCase):
             themes.FONT_SIZE["header.h1"], themes.FONT_SIZE["header.h2"]
         )
 
-    def test_secondary_text_clears_wcag_aa_on_dark_surfaces(self) -> None:
-        # Secondary carries operational data; require >= 4.5:1 against the base
-        # background and both card fills (raised is the brightest container).
-        for surface in ("bg.base", "bg.card", "bg.raised"):
-            cr = _contrast(themes.COLORS["text.secondary"], themes.COLORS[surface])
-            self.assertGreaterEqual(
-                cr, 4.5,
-                f"text.secondary vs {surface} = {cr:.2f}:1, below WCAG-AA 4.5:1",
+    def test_text_can_be_read_on_every_surface_in_both_palettes(self) -> None:
+        # 4.5:1 is WCAG AA. The dimmest tier is only for captions.
+        floors = {
+            "text.primary": 7.0,
+            "text.secondary": 4.5,
+            "text.muted": 3.8,
+            "accent.text": 4.5,
+            "accent.hover": 4.5,
+            "success": 4.5,
+            "warning": 4.5,
+            "error": 4.5,
+        }
+        for palette, colors in themes.PALETTES.items():
+            for surface in ("bg.base", "bg.surface", "bg.card", "bg.raised"):
+                for name, floor in floors.items():
+                    with self.subTest(palette=palette, text=name, on=surface):
+                        contrast = _contrast(colors[name], colors[surface])
+                        self.assertGreaterEqual(contrast, floor, f"{contrast:.2f}:1")
+            for text, fill in (("on.accent", "accent.primary"), ("danger.text", "danger")):
+                with self.subTest(palette=palette, text=text, on=fill):
+                    self.assertGreaterEqual(_contrast(colors[text], colors[fill]), 4.5)
+
+    def test_the_text_tiers_stay_apart_in_both_palettes(self) -> None:
+        for palette, colors in themes.PALETTES.items():
+            with self.subTest(palette=palette):
+                tiers = [
+                    _contrast(colors[name], colors["bg.card"])
+                    for name in ("text.primary", "text.secondary", "text.muted")
+                ]
+                self.assertEqual(tiers, sorted(tiers, reverse=True))
+
+
+class SwitchingColorsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.addCleanup(themes.use_palette, "dark")
+        themes.use_palette("dark")
+        dpg.create_context()
+        self.addCleanup(dpg.destroy_context)
+
+    def test_a_color_always_says_which_role_it_has(self) -> None:
+        dark, light = themes.PALETTES["dark"], themes.PALETTES["light"]
+        self.assertEqual(dark.keys(), light.keys())
+        for one in dark:
+            self.assertEqual(dark[one][3], 255, one)
+            for other in dark:
+                with self.subTest(one=one, other=other):
+                    self.assertEqual(dark[one] == dark[other], light[one] == light[other])
+
+    def test_what_is_on_screen_changes_in_place_and_back(self) -> None:
+        with dpg.theme(), dpg.theme_component(dpg.mvAll):
+            ground = dpg.add_theme_color(dpg.mvThemeCol_WindowBg, themes.COLORS["bg.base"])
+            nothing = dpg.add_theme_color(dpg.mvThemeCol_Button, (0, 0, 0, 0))
+        with dpg.window():
+            text = dpg.add_text("x", color=themes.LEGACY_COLOR_ALIASES["warn"])
+            plain = dpg.add_text("y")
+            own = dpg.add_color_edit((21, 22, 25, 255))
+            edit = dpg.add_slider_int(default_value=7)
+            with dpg.drawlist(9, 9):
+                shape = dpg.draw_circle(
+                    (4, 4), 3, color=(1, 2, 3, 255), fill=themes.faded("glass", 30)
+                )
+
+        def colors(item) -> dict:
+            config = dpg.get_item_configuration(item)
+            return {
+                key: tuple(round(part * 255) for part in config[key])
+                for key in ("color", "fill")
+                if key in config
+            }
+
+        before = colors(plain)
+        for name in ("light", "dark"):
+            themes.repaint(name)
+            palette = themes.PALETTES[name]
+            self.assertEqual(themes.is_dark(), name == "dark")
+            self.assertEqual(themes.COLORS, palette)
+            self.assertEqual(themes.LEGACY_COLOR_ALIASES["warn"], palette["warning"])
+            self.assertEqual(tuple(dpg.get_value(ground)), palette["bg.base"])
+            self.assertEqual(tuple(dpg.get_value(nothing)), (0, 0, 0, 0))
+            self.assertEqual(colors(text), {"color": palette["warning"]})
+            self.assertEqual(colors(plain), before)
+            self.assertEqual(
+                colors(shape), {"color": (1, 2, 3, 255), "fill": (*palette["glass"][:3], 30)}
             )
-
-    def test_muted_text_is_legible_but_below_secondary(self) -> None:
-        # Muted is the dimmer caption tier: legible (>= 3:1 on the card fill)
-        # yet clearly lower-contrast than secondary so the hierarchy reads.
-        muted_cr = _contrast(themes.COLORS["text.muted"], themes.COLORS["bg.card"])
-        secondary_cr = _contrast(
-            themes.COLORS["text.secondary"], themes.COLORS["bg.card"]
-        )
-        self.assertGreaterEqual(
-            muted_cr, 3.0,
-            f"text.muted vs bg.card = {muted_cr:.2f}:1, below the 3:1 floor",
-        )
-        self.assertLess(
-            muted_cr, secondary_cr,
-            f"text.muted ({muted_cr:.2f}:1) must stay below text.secondary "
-            f"({secondary_cr:.2f}:1) so the tiers stay distinguishable",
-        )
-
-    def test_primary_text_is_brightest_tier(self) -> None:
-        # Sanity: primary > secondary > muted by luminance, the intended scale.
-        prim = _relative_luminance(themes.COLORS["text.primary"])
-        sec = _relative_luminance(themes.COLORS["text.secondary"])
-        muted = _relative_luminance(themes.COLORS["text.muted"])
-        self.assertGreater(prim, sec)
-        self.assertGreater(sec, muted)
+            self.assertEqual(tuple(dpg.get_value(own)), (21, 22, 25, 255))
+            self.assertEqual(dpg.get_value(edit), 7)
 
 
 if __name__ == "__main__":

@@ -1,13 +1,8 @@
 """Single source of truth for the Diagnostic Bundle claim-boundary text.
 
-The Diagnostic Bundle aggregates records from three wrapper subsystems
-(module passport, Health Report, wear ledger). Each of those subsystems
-already carries its own claim-boundary paragraph in its own exporter
-(see ``health_report/boundary.py`` and ``restore_points/boundary.py``).
-The bundle paragraph below is the umbrella boundary specific to the
-aggregated view — it tells a reader what the *combined* artifact can and
-cannot prove, distinct from the per-subsystem boundaries which the
-embedded records carry on their own.
+The Diagnostic Bundle aggregates records from two wrapper subsystems
+(module passports with their Stick Checks, and the wear ledger). The paragraph
+below tells a reader what the *combined* artifact can and cannot prove.
 
 The text is intentionally English-only. The bundle is a shareable
 evidence artifact; translating the claim-boundary would dilute its
@@ -15,24 +10,21 @@ shareability with ZD's (most likely English-speaking) technical contact
 path. The UI modal that triggers bundle generation IS localized — only
 the report content stays English.
 
-Following the same pattern (cf. ``health_report/boundary.py`` §"Report
-claim-boundary statement"): verbatim, single source of truth, never
-paraphrased, never split.
+Verbatim, single source of truth, never paraphrased, never split.
 """
 
 from __future__ import annotations
 
 
 # Long-form claim-boundary paragraph rendered at the top of every bundle.
-# Mirrors the pattern used by Health Report and Restore Points. Do
-# not paraphrase, do not split, do not localize.
+# Do not paraphrase, do not split, do not localize.
 CLAIM_BOUNDARY_PARAGRAPH = (
     "This Diagnostic Bundle aggregates records this Windows app produced "
-    "during local use of the controller: stick-module characterization "
-    "fingerprints, exported Health Reports, and a summary of the wrapper's "
-    "wear-ledger lifecycle log. Each record reflects only what the app could "
-    "observe through Windows HID input reports and the wrapper's own "
-    "operations — operator-assigned module IDs and event counts the wrapper "
+    "during local use of the controller: Stick Check measurements saved "
+    "with each stick module, and a summary of the app's own "
+    "event log. Each record reflects only what the app could "
+    "observe through Windows HID input reports and the app's own "
+    "operations — operator-assigned module IDs and event counts the app "
     "itself emitted, including service-note event counts but not service-note "
     "text. The bundle cannot "
     "prove true USB bus polling rate, firmware correctness, manufacturing "
@@ -46,8 +38,8 @@ CLAIM_BOUNDARY_PARAGRAPH = (
 
 # Short variant for the UI modal footer / confirmation copy.
 CLAIM_BOUNDARY_SHORT = (
-    "This bundle aggregates local wrapper records (module passports, "
-    "Health Reports, wear-ledger summary). It is observational evidence "
+    "This bundle aggregates local app records (stick modules with "
+    "their Stick Checks, a summary of events). It is observational evidence "
     "from this Windows app, not a hardware test or factory-grade audit."
 )
 

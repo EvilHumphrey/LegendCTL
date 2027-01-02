@@ -46,7 +46,6 @@ _REVIEWED_AMBIGUOUS: dict[str, frozenset[str]] = {
     ),
     "Controller": frozenset(
         {
-            "nav.controller",
             "controller.title",
             "compat_report.section.controller",
         }
@@ -54,8 +53,6 @@ _REVIEWED_AMBIGUOUS: dict[str, frozenset[str]] = {
     # Lighting-zone Home 区域 is context-distinct from navigation/diagram Home.
     "Home": frozenset(
         {
-            "ui.home_70f8bb9a",
-            "nav.home",
             "restore_field.lighting_zone.home",
             "diagnostics.live_verify.face_diagram.home",
             "controller.choice.lighting_zone.home",
@@ -63,7 +60,6 @@ _REVIEWED_AMBIGUOUS: dict[str, frozenset[str]] = {
     ),
     "Instant": frozenset(
         {
-            "ui.instant_e5dd7083",
             "controller.sticks.preset.instant",
             "controller.motion.mode.instant",
         }
@@ -72,16 +68,14 @@ _REVIEWED_AMBIGUOUS: dict[str, frozenset[str]] = {
         {
             "safe_import.categories.layout",
             "restore_points.detail.field_category.layout",
-            "device_vs_profile.section.layout",
         }
     ),
     # Lighting-zone 左侧灯 is context-distinct from directional/deadzone Left.
     "Left": frozenset(
         {
             "apply.side.left",
-            "health_report.table.col.left",
+            "page.left",
             "restore_field.deadzones.left",
-            "modules.side.left",
             "controller.choice.lighting_zone.left",
         }
     ),
@@ -98,25 +92,16 @@ _REVIEWED_AMBIGUOUS: dict[str, frozenset[str]] = {
     "Right": frozenset(
         {
             "apply.side.right",
-            "health_report.table.col.right",
+            "page.right",
             "restore_field.deadzones.right",
-            "modules.side.right",
             "controller.choice.lighting_zone.right",
         }
     ),
     # Trigger-stroke 短行程 is context-distinct from the generic length 短.
     "Short": frozenset(
         {
-            "ui.short_0fe7d82f",
             "restore_field.trigger_mode.short",
             "controller.choice.trigger_mode.short",
-        }
-    ),
-    # Lighting-mode 常亮 is context-distinct from the setting-state 始终开启.
-    "Always On": frozenset(
-        {
-            "ui.always_on_d50f042b",
-            "controller.choice.lighting_mode.always_on",
         }
     ),
     # NOTE: The Phase-2 profile-Apply field-label literals (Deadzones, Left/Right
@@ -139,22 +124,10 @@ _REVIEWED_AMBIGUOUS: dict[str, frozenset[str]] = {
             "ui.actions_c3cd636a",
         }
     ),
-    "Device vs Profile": frozenset(
-        {
-            "device_vs_profile.title",
-            "nav.device_vs_profile",
-        }
-    ),
     "Generated": frozenset(
         {
             "compat_report.generated_label",
             "trust_self_check.generated_label",
-        }
-    ),
-    "No diagnostics events yet.": frozenset(
-        {
-            "diagnostics.event_log.empty",
-            "ui.no_diagnostics_events_yet_3957ece8",
         }
     ),
     "This file contained unsupported automation fields. They were blocked and will not be saved or written to the controller.": frozenset(

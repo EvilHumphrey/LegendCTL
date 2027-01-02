@@ -1,22 +1,14 @@
 """Exercise export boundaries with real source files and ZIP serialization."""
 
 import json
-import os
-import dataclasses
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 import zipfile
 
-from zd_app.models import DeviceState
 from zd_app.services.diagnostic_bundle.service import DiagnosticBundleService, _BundleMember
-from zd_app.services.diagnostics_service import DiagnosticsService
 from zd_app.services.module_passport import ModulePassportService
-from zd_app.storage._import_guards import MAX_IMPORT_BYTES
-
-
-HEALTH_REPORT_STEM = "zd_health_report_2026-10-20_120000"
 
 
 class ExportBoundaryTests(unittest.TestCase):
@@ -24,16 +16,17 @@ class ExportBoundaryTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.reports = self.root / "health"
-        self.reports.mkdir()
-        self.service = DiagnosticBundleService(
-            base_dir=self.root / "bundles", health_report_dir=self.reports
-        )
+        self.service = DiagnosticBundleService(base_dir=self.root / "bundles")
 
-    def report(self, stem=HEALTH_REPORT_STEM, payload=None):
-        (self.reports / f"{stem}.md").write_text("# Health\n", encoding="utf-8")
-        if payload is not None:
-            (self.reports / f"{stem}.json").write_text(payload, encoding="utf-8")
+    def export(self, *members):
+        """Write these members to a ZIP through the real final boundary."""
+
+        target = self.root / "export.zip"
+        members = [_BundleMember(path, text, "report") for path, text in members]
+        with patch.object(self.service, "_bundle_members", return_value=members):
+            self.assertEqual(self.service.generate_bundle_zip(target), target)
+        with zipfile.ZipFile(target) as archive:
+            return {name: archive.read(name).decode() for name in archive.namelist()}
 
     def test_copied_json_decodes_escaped_keys_and_preserves_scalar_types(self):
         raw = {
@@ -45,12 +38,9 @@ class ExportBoundaryTests(unittest.TestCase):
             }]
         }
         # Literal JSON Unicode escapes evade a text-only path scrubber.
-        self.report(payload=json.dumps(raw).replace("\\\\", "\\u005c"))
-        target = self.root / "export.zip"
-        self.assertEqual(self.service.generate_bundle_zip(target), target)
-        with zipfile.ZipFile(target) as archive:
-            text = archive.read(f"health_reports/{HEALTH_REPORT_STEM}.json").decode()
-            result = json.loads(text)
+        escaped = json.dumps(raw).replace("\\\\", "\\u005c")
+        text = self.export(("copied.json", escaped))["copied.json"]
+        result = json.loads(text)
         self.assertNotIn("secretuser", text)
         self.assertNotIn("UNIT-PRIVATE", text)
         row = result["key.json"][0]
@@ -62,45 +52,10 @@ class ExportBoundaryTests(unittest.TestCase):
         self.assertIs(row["ready"], True)
         self.assertIsNone(row["missing"])
 
-    def test_invalid_oversized_deep_nonfinite_and_colliding_copied_json_omitted_honestly(self):
-        cases = [
-            "{invalid", '"' + "a" * MAX_IMPORT_BYTES + '"',
-            "[" * 100 + "]" * 100, '{"value":NaN}',
-            json.dumps({r"C:\one\same.json": 1, r"D:\two\same.json": 2}),
-        ]
-        for payload in cases:
-            with self.subTest(payload_size=len(payload)):
-                self.report(payload=payload)
-                target = self.root / "export.zip"
-                self.assertEqual(self.service.generate_bundle_zip(target), target)
-                with zipfile.ZipFile(target) as archive:
-                    self.assertNotIn(f"health_reports/{HEALTH_REPORT_STEM}.json", archive.namelist())
-                    self.assertIn("JSON sibling unreadable", archive.read("report.md").decode())
-                    self.assertIn(f"health_reports/{HEALTH_REPORT_STEM}.md", archive.namelist())
-
-    def test_noncanonical_health_filenames_colliding_after_sanitation_are_excluded(self):
-        self.report(payload="{}")
-        for stem in ("VID_413D&PID_2104#UNIT-A", "VID_413D&PID_2104#UNIT-B"):
-            self.report(stem, payload='{"private": "EXCLUDED-PRIVATE-CONTENT"}')
-            (self.reports / f"{stem}.md").write_text("EXCLUDED-PRIVATE-CONTENT", encoding="utf-8")
-        target = self.root / "export.zip"
-        self.assertEqual(self.service.generate_bundle_zip(target), target)
-        manifest = self.service.preview_bundle_manifest()
-        with zipfile.ZipFile(target) as archive:
-            self.assertEqual(tuple(archive.namelist()), manifest.member_paths)
-            self.assertEqual(
-                {name for name in archive.namelist() if name.startswith("health_reports/")},
-                {f"health_reports/{HEALTH_REPORT_STEM}.{ext}" for ext in ("md", "json")},
-            )
-            self.assertNotIn("UNIT-", repr(manifest))
-            for name in archive.namelist():
-                self.assertNotIn("EXCLUDED-PRIVATE-CONTENT", archive.read(name).decode())
-
     def test_final_member_filename_collisions_after_sanitation_preserve_target(self):
-        # Canonical source-name admission now excludes these on disk. A future
-        # producer must still be unable to introduce sanitized ZIP collisions.
+        # No producer may introduce sanitized ZIP collisions.
         members = [
-            _BundleMember(f"health_reports/VID_413D&PID_2104#{tail}.md", "# Health\n", "health_report")
+            _BundleMember(f"copied/VID_413D&PID_2104#{tail}.md", "# Copied\n", "report")
             for tail in ("UNIT-A", "UNIT-B")
         ]
         with patch.object(self.service, "_bundle_members", return_value=members):
@@ -109,17 +64,15 @@ class ExportBoundaryTests(unittest.TestCase):
                 self.service.preview_bundle_manifest()
 
     def test_member_filename_instance_tail_removed_and_extension_preserved(self):
-        # Exercise final member sanitation directly; imported health filenames
-        # containing identifiers are rejected before this boundary.
         for tail in ("UNIT-PRIVATE", "UNIT`PRIVATE"):
             with self.subTest(tail=tail):
                 members = self.service._validated_bundle_members([
-                    _BundleMember(f"health_reports/VID_413D&PID_2104#{tail}.{ext}", text, "health_report")
-                    for ext, text in (("md", "# Health\n"), ("json", "{}"))
+                    _BundleMember(f"copied/VID_413D&PID_2104#{tail}.{ext}", text, "report")
+                    for ext, text in (("md", "# Copied\n"), ("json", "{}"))
                 ])
                 self.assertEqual(
                     tuple(member.path for member in members),
-                    ("health_reports/VID_413D&PID_2104.md", "health_reports/VID_413D&PID_2104.json"),
+                    ("copied/VID_413D&PID_2104.md", "copied/VID_413D&PID_2104.json"),
                 )
                 self.assertNotIn("PRIVATE", repr(members))
 
@@ -137,7 +90,7 @@ class ExportBoundaryTests(unittest.TestCase):
     def test_final_zip_boundary_rejects_unsafe_paths_casefold_and_invalid_text(self):
         # Supply a prospective producer, retaining the real final validation,
         # serialization and ZipFile path. Do not mock the changed boundary.
-        cases = [[_BundleMember(path, "{}", "health_report")] for path in (
+        cases = [[_BundleMember(path, "{}", "report")] for path in (
             "../outside.json", "health/../outside.json", "/absolute.json",
             r"\rooted.json", r"C:\absolute.json", "C:relative.json",
             "health/file.json:stream", "health//file.json", "health/./file.json",
@@ -154,16 +107,6 @@ class ExportBoundaryTests(unittest.TestCase):
             with self.subTest(paths=[m.path for m in members]):
                 with patch.object(self.service, "_bundle_members", return_value=members):
                     self.assert_failed_export_preserves_target()
-
-    def test_legacy_json_export_sanitizes_other_device_fields(self):
-        state = DeviceState(firmware_version=r"HID\VID_413D&PID_2104\UNIT-PRIVATE")
-        with patch.dict(os.environ, {"ZDUL_DATA_DIR": str(self.root)}):
-            path = DiagnosticsService().export_bundle(state, 0.5, None, str(self.root))
-        text = path.read_text(encoding="utf-8")
-        self.assertNotIn("UNIT-PRIVATE", text)
-        data = json.loads(text)
-        self.assertEqual(data["snapshot"]["last_read_duration_ms"], 0.5)
-        self.assertIsNone(data["snapshot"]["last_write_duration_ms"])
 
 
 class ClipboardBoundaryTests(unittest.TestCase):
@@ -194,7 +137,7 @@ class ClipboardBoundaryTests(unittest.TestCase):
 
 class ReviewedPrivacyBypassTests(unittest.TestCase):
     setUp = ExportBoundaryTests.setUp
-    report = ExportBoundaryTests.report
+    export = ExportBoundaryTests.export
 
     def test_qualified_instance_tails_removed_from_copied_markdown_and_nested_json(self):
         identifiers = [
@@ -205,18 +148,16 @@ class ReviewedPrivacyBypassTests(unittest.TestCase):
         ]
         for identifier in identifiers:
             with self.subTest(identifier=identifier):
-                self.report(payload=json.dumps({"nested": [{"device": identifier}]}))
-                (self.reports / f"{HEALTH_REPORT_STEM}.md").write_text(identifier, encoding="utf-8")
-                target = self.root / "qualified.zip"
-                self.assertEqual(self.service.generate_bundle_zip(target), target)
-                with zipfile.ZipFile(target) as archive:
-                    for member in (f"health_reports/{HEALTH_REPORT_STEM}.md", f"health_reports/{HEALTH_REPORT_STEM}.json"):
-                        with self.subTest(member=member):
-                            text = archive.read(member).decode()
-                            self.assertNotIn("PRIVATEHASH", text)
-                            self.assertIn("vid_413d&pid_2104", text.lower())
-                    parsed = json.loads(archive.read(f"health_reports/{HEALTH_REPORT_STEM}.json"))
-                    self.assertIn("vid_413d&pid_2104", parsed["nested"][0]["device"].lower())
+                files = self.export(
+                    ("copied.md", identifier),
+                    ("copied.json", json.dumps({"nested": [{"device": identifier}]})),
+                )
+                for member, text in files.items():
+                    with self.subTest(member=member):
+                        self.assertNotIn("PRIVATEHASH", text)
+                        self.assertIn("vid_413d&pid_2104", text.lower())
+                parsed = json.loads(files["copied.json"])
+                self.assertIn("vid_413d&pid_2104", parsed["nested"][0]["device"].lower())
 
     def test_qualifier_recognition_keeps_adjacent_ordinary_status(self):
         from zd_app.services.path_scrub import sanitize_shareable_text
@@ -255,7 +196,7 @@ class ReviewedPrivacyBypassTests(unittest.TestCase):
 
 class IdentifierCharacterBoundaryTests(unittest.TestCase):
     setUp = ExportBoundaryTests.setUp
-    report = ExportBoundaryTests.report
+    export = ExportBoundaryTests.export
 
     def test_every_legal_windows_identifier_character_is_consumed_in_tail(self):
         from zd_app.services.path_scrub import sanitize_shareable_text
@@ -269,52 +210,35 @@ class IdentifierCharacterBoundaryTests(unittest.TestCase):
                 self.assertEqual(sanitize_shareable_text(identifier), r"HID\VID_413D&PID_2104")
 
     def test_pipe_and_backtick_do_not_leak_through_actual_export_boundaries(self):
-        from tests.test_health_report_exporters import _fixture_report
-        from zd_app.services.health_report.json_export import to_json
-        from zd_app.services.health_report.markdown_export import to_markdown
-
-        fixture = _fixture_report()
         for delimiter in ("|", "`"):
             with self.subTest(delimiter=delimiter):
                 identifier = "HID\\VID_413D&PID_2104&IG_00\\UNIT" + delimiter + "PRIVATE"
-                self.report(payload=json.dumps({"nested": [{"id": identifier}]}))
-                # Already-formatted imported Markdown gets the same privacy
-                # priority; a punctuation character is not proof of a boundary.
-                (self.reports / f"{HEALTH_REPORT_STEM}.md").write_text("`" + identifier + "`", encoding="utf-8")
-                target = self.root / "punctuation.zip"
-                self.assertEqual(self.service.generate_bundle_zip(target), target)
-                with zipfile.ZipFile(target) as archive:
-                    for name in (f"health_reports/{HEALTH_REPORT_STEM}.md", f"health_reports/{HEALTH_REPORT_STEM}.json"):
-                        with self.subTest(boundary=name):
-                            text = archive.read(name).decode()
-                            self.assertNotIn("PRIVATE", text)
-                            self.assertIn("VID_413D&PID_2104", text)
-                report = dataclasses.replace(fixture, device=dataclasses.replace(fixture.device, controller_name=identifier))
-                for text in (to_json(report), to_markdown(report)):
-                    with self.subTest(boundary="standalone", text=text[:20]):
+                # Already-formatted Markdown gets the same privacy priority; a
+                # punctuation character is not proof of a boundary.
+                files = self.export(
+                    ("copied.md", "`" + identifier + "`"),
+                    ("copied.json", json.dumps({"nested": [{"id": identifier}]})),
+                )
+                for name, text in files.items():
+                    with self.subTest(boundary=name):
                         self.assertNotIn("PRIVATE", text)
                         self.assertIn("VID_413D&PID_2104", text)
 
-    def test_noncanonical_backtick_filename_is_excluded_in_zip_and_preview(self):
-        self.report(payload="{}")
-        stem = "VID_413D&PID_2104#UNIT`PRIVATE"
-        self.report(stem, payload='{"private": "EXCLUDED-PRIVATE-CONTENT"}')
-        (self.reports / f"{stem}.md").write_text("EXCLUDED-PRIVATE-CONTENT", encoding="utf-8")
-        target = self.root / "filename.zip"
-        self.assertEqual(self.service.generate_bundle_zip(target), target)
+    def test_pipe_and_backtick_do_not_leak_from_a_module_record(self):
+        passports = ModulePassportService(base_dir=self.root / "passports")
+        for delimiter in ("|", "`"):
+            identifier = "HID\\VID_413D&PID_2104&IG_00\\UNIT" + delimiter + "PRIVATE"
+            passports.assign("left", identifier, notes=identifier)
+        service = DiagnosticBundleService(
+            base_dir=self.root / "bundles", module_passport_service=passports
+        )
+        target = self.root / "module.zip"
+        self.assertEqual(service.generate_bundle_zip(target), target)
         with zipfile.ZipFile(target) as archive:
-            with self.subTest(boundary="zip"):
-                self.assertNotIn("PRIVATE", repr(archive.namelist()))
-                self.assertEqual(
-                    {name for name in archive.namelist() if name.startswith("health_reports/")},
-                    {f"health_reports/{HEALTH_REPORT_STEM}.{ext}" for ext in ("md", "json")},
-                )
-                for name in archive.namelist():
-                    self.assertNotIn("EXCLUDED-PRIVATE-CONTENT", archive.read(name).decode())
-            with self.subTest(boundary="preview"):
-                paths = self.service.preview_bundle_manifest().member_paths
-                self.assertNotIn("PRIVATE", repr(paths))
-                self.assertEqual(tuple(archive.namelist()), paths)
+            self.assertEqual(len([n for n in archive.namelist() if "module_passports/" in n]), 2)
+            for name in archive.namelist():
+                with self.subTest(member=name):
+                    self.assertNotIn("PRIVATE", name + archive.read(name).decode())
 
     def test_real_boundaries_and_unrelated_prose_remain_intact(self):
         from zd_app.services.path_scrub import sanitize_shareable_text

@@ -15,10 +15,9 @@ plain floats and returns plain numbers / point lists, which makes the metric
 fully unit-testable without a render context or a controller. The panel owns
 all drawing; this owns all math.
 
-Circularity error is a *preference*, not a defect: a stock controller
-typically reads ~5-12% because of its deadzone and gate shape. Lower values
-come from a smaller deadzone, not from a "better" controller. Callers must
-frame the percentage neutrally and never imply lower is better.
+The percentage isn't a verdict. An outer deadzone pushes the edge out, pressing
+harder moves it, and a square gate reads high in the corners, so callers say what
+it measures and not what it should be.
 """
 
 from __future__ import annotations
@@ -27,16 +26,13 @@ import math
 from typing import List, Tuple
 
 
-# 72 bins -> 5 degrees per bin, matching the health-report sector
-# granularity (measurements sector approach).
+# 72 bins -> 5 degrees per bin, the same as in a Stick Check.
 DEFAULT_BIN_COUNT = 72
 
-# Samples below this radius are ignored entirely: a stick resting near
-# center (or transiting through it between edge pushes) would otherwise
-# stamp arbitrary bins with a near-zero envelope radius and inflate the
-# error. The threshold sits well above any realistic deadzone yet far
-# below full deflection, so genuine edge sweeps are never dropped.
-DEFAULT_MIN_RADIUS = 0.30
+# Samples below this radius are ignored: a stick on its way out or back would
+# otherwise count as a direction whose edge is right there, and one push out and
+# back along a curve would look like a badly dented circle.
+DEFAULT_MIN_RADIUS = 0.70
 
 # Reference radius for a perfectly circular full-deflection envelope.
 REFERENCE_RADIUS = 1.0
@@ -156,8 +152,9 @@ class CircularitySweep:
             points.append((r * math.cos(angle), r * math.sin(angle)))
         return points
 
-    def bin_radii(self) -> List[float]:
-        """Return the per-bin max-radius array (0.0 for unvisited bins)."""
+    @property
+    def reach(self) -> List[float]:
+        """How far it got in each direction, 0.0 where it never did."""
 
         return list(self._max_radius)
 

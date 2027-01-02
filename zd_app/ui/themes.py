@@ -5,44 +5,75 @@ from __future__ import annotations
 import dearpygui.dearpygui as dpg
 
 
-COLORS = {
-    "bg.base": (14, 17, 22, 255),
-    "bg.surface": (26, 31, 42, 255),
-    # Card surface sits one subtle step above bg.surface (the content-region
-    # fill) so component cards read as raised panels, while staying below
-    # bg.raised so buttons/frames inside a card still lift against it.
-    "bg.card": (32, 38, 50, 255),
-    "bg.raised": (38, 44, 58, 255),
-    "border.subtle": (45, 51, 64, 255),
-    "border.strong": (61, 70, 88, 255),
-    "text.primary": (229, 233, 240, 255),
-    # Readability floor (2026-05-31 UX pass). Secondary carries operational
-    # data (table rows, metric values, diagnostics prose) so it clears WCAG-AA
-    # 4.5:1 against every container with headroom — measured vs bg.base/surface/
-    # card/raised: 8.6 / 7.5 / 6.9 / 6.4:1. Muted is the dimmer caption tier;
-    # raised to stay legible (~4.0–5.5:1) while still reading clearly below
-    # secondary so the three-tier hierarchy (primary > secondary > muted) holds.
-    "text.secondary": (166, 176, 191, 255),
-    "text.muted": (128, 139, 156, 255),
-    "accent.primary": (46, 155, 255, 255),
-    "accent.hover": (91, 184, 255, 255),
-    "accent.muted": (16, 60, 100, 255),
-    "success": (74, 222, 128, 255),
-    "warning": (251, 191, 36, 255),
-    "error": (248, 113, 113, 255),
+# The same colors as the website's, in web/app.css. Two roles may only share a color
+# in one palette if they share it in the other one too: see repaint().
+PALETTES = {
+    "dark": {
+        "bg.base": (21, 22, 25, 255),
+        "bg.surface": (21, 22, 25, 255),
+        "bg.card": (29, 30, 34, 255),
+        "bg.raised": (42, 43, 48, 255),
+        "bg.hover": (54, 56, 62, 255),
+        "bg.lift": (75, 77, 85, 255),
+        "border.subtle": (43, 44, 49, 255),
+        "border.strong": (74, 76, 84, 255),
+        "text.primary": (236, 236, 239, 255),
+        "text.secondary": (168, 171, 179, 255),
+        "text.muted": (140, 143, 152, 255),
+        # What's filled with the accent, and what's written or drawn in it.
+        "accent.primary": (27, 104, 245, 255),
+        "accent.text": (110, 165, 255, 255),
+        "accent.hover": (143, 185, 255, 255),
+        "accent.muted": (32, 52, 92, 255),
+        "on.accent": (255, 255, 254, 255),
+        "success": (74, 222, 128, 255),
+        "warning": (251, 191, 36, 255),
+        "error": (248, 113, 113, 255),
+        "danger": (79, 36, 36, 255),
+        "danger.hover": (128, 58, 58, 255),
+        "danger.active": (178, 81, 81, 255),
+        "danger.text": (250, 224, 224, 255),
+        # The drawn controller, always see-through.
+        "glass": (240, 247, 255, 255),
+    },
+    "light": {
+        "bg.base": (255, 255, 255, 255),
+        "bg.surface": (255, 255, 255, 255),
+        "bg.card": (243, 243, 245, 255),
+        "bg.raised": (236, 236, 239, 255),
+        "bg.hover": (226, 226, 230, 255),
+        "bg.lift": (254, 254, 254, 255),
+        "border.subtle": (228, 229, 232, 255),
+        "border.strong": (201, 203, 209, 255),
+        "text.primary": (26, 27, 30, 255),
+        "text.secondary": (92, 95, 102, 255),
+        "text.muted": (112, 115, 123, 255),
+        "accent.primary": (10, 108, 255, 255),
+        "accent.text": (10, 95, 224, 255),
+        "accent.hover": (8, 80, 192, 255),
+        "accent.muted": (211, 228, 255, 255),
+        "on.accent": (255, 255, 254, 255),
+        "success": (21, 122, 58, 255),
+        "warning": (143, 86, 0, 255),
+        "error": (196, 43, 43, 255),
+        "danger": (250, 224, 224, 255),
+        "danger.hover": (245, 200, 200, 255),
+        "danger.active": (238, 172, 172, 255),
+        "danger.text": (150, 26, 26, 255),
+        "glass": (52, 60, 74, 255),
+    },
 }
 
-# Type scale (px). fonts.py rasterizes one font per (purpose, locale) at the
-# size keyed here, so every value below is a real loaded handle — never
-# reference a size that isn't in this dict. Readability floor (2026-06-22 UX
-# pass): bumped body 14->15 and helper 13->14 — at 100% display scale on a 1440p
-# panel the prior 14/13 read small + thin for body/description prose. The small
-# end (helper) now sits at 14 so muted helper/caption text stays comfortable;
-# the hierarchy h1(24) > h2(18) > body(15) > helper(14) is preserved (h2 keeps a
-# clear step above body via +3px and SemiBold weight).
+# The colors on screen. use_palette() changes what's in here, so look a color up
+# when it's used and don't keep a copy.
+COLORS = dict(PALETTES["dark"])
+
+# Text sizes, the same as the website's. fonts.py loads one font for each, so only
+# use a size that's in here.
 FONT_SIZE = {
-    "header.h1": 24,
-    "header.h2": 18,
+    "title": 30,
+    "header.h1": 22,
+    "header.h2": 16,
     "body": 15,
     "helper": 14,
     "mono": 13,
@@ -51,25 +82,66 @@ FONT_SIZE = {
 # Spacing scale (pixels). Use these instead of ad-hoc add_spacer magic numbers
 # so vertical rhythm stays consistent across screens. SPACE_LG is the standard
 # gap between sections (see section_gap()).
-SPACE_SM = 4
 SPACE_MD = 8
 SPACE_LG = 16
-SPACE_XL = 24
 
-LEGACY_COLOR_ALIASES = {
-    "bg": COLORS["bg.base"],
-    "panel": COLORS["bg.surface"],
-    "panel_alt": COLORS["bg.raised"],
-    "accent": COLORS["accent.primary"],
-    "accent_hover": COLORS["accent.hover"],
-    "muted": COLORS["text.secondary"],
-    "warn": COLORS["warning"],
-    "bad": COLORS["error"],
-    "good": COLORS["success"],
-    "error": COLORS["error"],
-    "success": COLORS["success"],
-    "text": COLORS["text.primary"],
+_LEGACY_NAMES = {
+    "bg": "bg.base",
+    "panel": "bg.surface",
+    "panel_alt": "bg.raised",
+    "accent": "accent.text",
+    "accent_hover": "accent.hover",
+    "muted": "text.secondary",
+    "warn": "warning",
+    "bad": "error",
+    "good": "success",
+    "error": "error",
+    "success": "success",
+    "text": "text.primary",
 }
+LEGACY_COLOR_ALIASES = {old: COLORS[name] for old, name in _LEGACY_NAMES.items()}
+
+
+def is_dark() -> bool:
+    return COLORS["bg.base"] == PALETTES["dark"]["bg.base"]
+
+
+def use_palette(name: str) -> None:
+    """Make ``COLORS`` the light or the dark ones, for what's built from now on."""
+
+    COLORS.update(PALETTES[name])
+    LEGACY_COLOR_ALIASES.update({old: COLORS[new] for old, new in _LEGACY_NAMES.items()})
+
+
+def faded(name: str, alpha: int) -> tuple[int, int, int, int]:
+    """That color, see-through."""
+
+    return (*COLORS[name][:3], alpha)
+
+
+def repaint(name: str) -> None:
+    """Switch to the light or the dark colors, and change what's on screen in place.
+
+    Nothing is built again, so the page stays where it is and edits that aren't
+    applied yet stay too. A color that's in neither palette stays as it is.
+    """
+
+    before = dict(COLORS)
+    use_palette(name)
+    change = {before[role][:3]: COLORS[role][:3] for role in before}
+    for item in dpg.get_all_items():
+        if dpg.get_item_type(item) == "mvAppItemType::mvThemeColor":
+            red, green, blue, alpha = (round(part) for part in dpg.get_value(item))
+            if (red, green, blue) in change:
+                dpg.set_value(item, (*change[red, green, blue], alpha))
+            continue
+        config = dpg.get_item_configuration(item)
+        for key in ("color", "fill"):
+            if not isinstance(config.get(key), (list, tuple)) or len(config[key]) != 4:
+                continue
+            red, green, blue, alpha = (round(part * 255) for part in config[key])
+            if alpha > 0 and (red, green, blue) in change:
+                dpg.configure_item(item, **{key: (*change[red, green, blue], alpha)})
 
 
 def section_gap() -> None:
@@ -84,13 +156,20 @@ def register_global_theme() -> int:
     with dpg.theme() as theme_id:
         with dpg.theme_component(dpg.mvAll):
             dpg.add_theme_color(dpg.mvThemeCol_WindowBg, COLORS["bg.base"])
+            dpg.add_theme_color(dpg.mvThemeCol_PopupBg, COLORS["bg.base"])
+            dpg.add_theme_color(dpg.mvThemeCol_TitleBg, COLORS["bg.card"])
+            dpg.add_theme_color(dpg.mvThemeCol_TitleBgActive, COLORS["bg.card"])
+            dpg.add_theme_color(dpg.mvThemeCol_ScrollbarBg, COLORS["bg.base"])
+            dpg.add_theme_color(dpg.mvThemeCol_ScrollbarGrab, COLORS["border.strong"])
+            dpg.add_theme_color(dpg.mvThemeCol_ScrollbarGrabHovered, COLORS["text.muted"])
+            dpg.add_theme_color(dpg.mvThemeCol_ScrollbarGrabActive, COLORS["text.muted"])
             dpg.add_theme_color(dpg.mvThemeCol_ChildBg, COLORS["bg.surface"])
-            dpg.add_theme_color(dpg.mvThemeCol_FrameBg, COLORS["bg.surface"])
-            dpg.add_theme_color(dpg.mvThemeCol_FrameBgHovered, COLORS["bg.raised"])
-            dpg.add_theme_color(dpg.mvThemeCol_FrameBgActive, COLORS["bg.raised"])
+            dpg.add_theme_color(dpg.mvThemeCol_FrameBg, COLORS["bg.raised"])
+            dpg.add_theme_color(dpg.mvThemeCol_FrameBgHovered, COLORS["bg.hover"])
+            dpg.add_theme_color(dpg.mvThemeCol_FrameBgActive, COLORS["bg.hover"])
             dpg.add_theme_color(dpg.mvThemeCol_Button, COLORS["bg.raised"])
-            dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, COLORS["accent.muted"])
-            dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, COLORS["accent.primary"])
+            dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, COLORS["bg.hover"])
+            dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, COLORS["accent.muted"])
             dpg.add_theme_color(dpg.mvThemeCol_Text, COLORS["text.primary"])
             dpg.add_theme_color(dpg.mvThemeCol_TextDisabled, COLORS["text.muted"])
             dpg.add_theme_color(dpg.mvThemeCol_Border, COLORS["border.subtle"])
@@ -113,11 +192,11 @@ def register_global_theme() -> int:
             dpg.add_theme_color(dpg.mvThemeCol_HeaderActive, COLORS["border.strong"])
             dpg.add_theme_color(dpg.mvThemeCol_Tab, COLORS["bg.raised"])
             dpg.add_theme_color(dpg.mvThemeCol_TabHovered, COLORS["accent.muted"])
-            dpg.add_theme_color(dpg.mvThemeCol_TabActive, COLORS["accent.primary"])
+            dpg.add_theme_color(dpg.mvThemeCol_TabActive, COLORS["accent.muted"])
 
             dpg.add_theme_style(dpg.mvStyleVar_WindowRounding, 6.0)
-            dpg.add_theme_style(dpg.mvStyleVar_FrameRounding, 4.0)
-            dpg.add_theme_style(dpg.mvStyleVar_ChildRounding, 4.0)
+            dpg.add_theme_style(dpg.mvStyleVar_FrameRounding, 7.0)
+            dpg.add_theme_style(dpg.mvStyleVar_ChildRounding, 7.0)
             dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 8, 8)
             dpg.add_theme_style(dpg.mvStyleVar_FramePadding, 10, 6)
             dpg.add_theme_style(dpg.mvStyleVar_WindowPadding, 18, 18)

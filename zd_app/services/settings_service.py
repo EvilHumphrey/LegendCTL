@@ -13,12 +13,11 @@ import ctypes as c
 import logging
 import threading
 import time
-from contextlib import contextmanager
 from ctypes import wintypes as w
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import partial
-from typing import Callable, Iterator, Optional, TypeVar
+from typing import Any, Callable, Optional, TypeVar
 
 from zd_app.system_dll import load_system_dll
 
@@ -91,6 +90,17 @@ DISCONNECT_WIN32_ERRORS = {
     ERROR_WRITE_TIMEOUT,
 }
 SHORT_WRITE_ERROR_CODE = 299
+# The controller keeps four complete sets of settings, the profiles the ZD app shows.
+# Every message names one of them in the byte after its category, counted from 0.
+CONTROLLER_PROFILES = 4
+# Asks for the firmware version and which profile is in use. Writing it makes the
+# controller use the profile named in the message.
+CATEGORY_INFO = 0x01
+INFO_READ_ATTEMPTS = 2
+QUICK_INFO_TIMEOUT_MS = 250
+PROFILE_SWITCH_READ_ATTEMPTS = 3
+# How long an answer that didn't come in time may still turn up.
+INFO_ANSWER_MAY_COME_S = 30.0
 CATEGORY_POLLING_RATE = 0x11
 POLLING_RATE_SUBCOMMAND = 0x00
 # The controller stores two more bytes after the USB rate, most likely its 2.4G and
@@ -167,15 +177,13 @@ LIGHTING_SUBCOMMAND = 0x00
 # tests stub it to a no-op (no real sleep in the suite).
 LIGHTING_VERIFY_ATTEMPTS = 3
 LIGHTING_VERIFY_SETTLE_S = WRITE_QUIET_S
-CATEGORY_BACK_PADDLE_PRIMARY = 0x03
 CATEGORY_BACK_PADDLE_BINDING = 0x05
-CATEGORY_BACK_PADDLE_BULK = 0x12
-BACK_PADDLE_SUBCOMMAND = 0x00
-BACK_PADDLE_EVENT_INDEX_BINDING = 0x00
+CATEGORY_BACK_PADDLE_MODE = 0x12  # How it starts, and whether it repeats.
 BACK_PADDLE_EVENT_INDEX_TERMINATOR = 0x01
 BACK_PADDLE_UNBOUND_FLAG = 0x02
 BACK_PADDLE_DEFAULT_DURATION_MS = 10
-BACK_PADDLE_DEFAULT_CYCLE_MS = 10
+BACK_PADDLE_SEQUENCE_FLAG = 0x02
+PADDLE_MAX_STEPS = 32
 LIGHTING_BRIGHTNESS_BYTE_MIN = 0
 LIGHTING_BRIGHTNESS_BYTE_MAX = 255
 DEADZONE_VALUE_MIN = 0
@@ -185,11 +193,11 @@ SENSITIVITY_VALUE_MAX = 100
 SENSITIVITY_ANCHOR_COUNT = 3
 SENSITIVITY_ANCHOR_COUNT_8POINT = 8
 # Short read timeout used only by the 8-point capability probe. A capable
-# fw-1.24 device answers the 0x86 read in ~10-100 ms; this caps the one-time
-# penalty on a non-capable (fw-1.18) device that never answers 0x86 — its
-# get_all_settings pays this once (the verdict is cached per connection) before
-# falling back to the 3-point path. Generous enough to never false-negative a
-# healthy capable device; see supports_8point_sensitivity.
+# fw-1.24 device answers the 0x86 read in ~10-100 ms; this caps the penalty on
+# a non-capable (fw-1.18) device that never answers 0x86 — each get_all_settings
+# pays it for one probe and its retry before falling back to the 3-point path.
+# Generous enough to never false-negative a healthy capable device; see
+# supports_8point_sensitivity.
 SENSITIVITY_8POINT_PROBE_TIMEOUT_MS = 500
 
 
@@ -368,16 +376,87 @@ class ButtonMapping:
 CAPTURED_A_TO_B_MAPPING = ButtonMapping.controller_button(ControllerButtonTarget.B)
 
 
-@dataclass(frozen=True)
-class BackPaddleBinding:
-    """One-step binding for a back paddle.
+class FrontAction(Enum):
+    """What M3 and M4 do from the factory."""
 
-    B-arc intentionally supports only one controller-button target per paddle.
-    It does not expose keyboard targets, multi-step sequences, or user-tuned
-    timing values. ``None`` means the slot is explicitly unbound.
+    CHANGE_LIGHTS = 0x28
+    SWITCH_SCREENSHOT = 0x29
+
+
+@dataclass(frozen=True)
+class PaddleStep:
+    """One step of what an extra button does, as the controller stores it.
+
+    ``cycle_ms`` is the time until the next step, or until it starts over.
     """
 
-    target: Optional[ControllerButtonTarget]
+    key: int
+    hold_ms: int
+    cycle_ms: int
+    keyboard: bool = False
+
+
+@dataclass(frozen=True)
+class PaddleMacro:
+    """Anything but one plain controller button. It can be put back, not edited."""
+
+    steps: tuple[PaddleStep, ...]
+    # With `click` it plays only while the button is held. Without, one press plays all of
+    # it, or starts repeating it until the next press. (Tried on firmware 1.24, 2027-01-01.)
+    click: bool = False
+    loop: bool = False
+
+
+@dataclass(frozen=True)
+class BackPaddleBinding:
+    """What one extra button does.
+
+    Usually a controller button, pressed for as long as the extra button is held.
+    The controller also stores ``press_ms`` and ``gap_ms`` for it, but firmware 1.24
+    does nothing with them outside a macro (tried on a controller, 2027-01-01).
+    They're kept so that it can be put back exactly. Without a target or a macro
+    it does nothing.
+    """
+
+    target: Optional[ControllerButtonTarget | FrontAction]
+    press_ms: int = BACK_PADDLE_DEFAULT_DURATION_MS
+    gap_ms: int = 0
+    macro: Optional[PaddleMacro] = None
+
+    @classmethod
+    def from_steps(
+        cls, steps: tuple[PaddleStep, ...], *, click: bool = False, loop: bool = False
+    ) -> "BackPaddleBinding":
+        """The one way to say what ``steps`` do, so two that do the same are equal."""
+
+        if not steps:
+            return cls(target=None)
+        step = steps[0]
+        if (
+            len(steps) == 1
+            and not (step.keyboard or click or loop)
+            and step.key in PADDLE_TARGETS
+            and step.cycle_ms >= step.hold_ms
+        ):
+            return cls(PADDLE_TARGETS[step.key], step.hold_ms, step.cycle_ms - step.hold_ms)
+        return cls(target=None, macro=PaddleMacro(tuple(steps), click, loop))
+
+    @property
+    def sequence(self) -> PaddleMacro:
+        """The steps that are sent for it."""
+
+        if self.macro is not None:
+            return self.macro
+        if self.target is None:
+            return PaddleMacro(())
+        return PaddleMacro(
+            (PaddleStep(self.target.value, self.press_ms, self.press_ms + self.gap_ms),)
+        )
+
+
+PADDLE_TARGETS: dict[int, ControllerButtonTarget | FrontAction] = {
+    target.value: target for target in (*ControllerButtonTarget, *FrontAction)
+}
 
 
 @dataclass(frozen=True)
@@ -525,6 +604,15 @@ class _Win32:
 
     _kernel32 = None
     _setupapi = None
+    _hid = None
+
+    @classmethod
+    def hid(cls):
+        if cls._hid is None:
+            cls._hid = load_system_dll("hid")
+            cls._hid.HidD_FlushQueue.argtypes = [w.HANDLE]
+            cls._hid.HidD_FlushQueue.restype = c.c_ubyte
+        return cls._hid
 
     @classmethod
     def kernel32(cls):
@@ -589,10 +677,14 @@ class WriteOutcome(Enum):
     AMBIGUOUS_DEVICE = "ambiguous_device"
     OPEN_FAILED = "open_failed"
     WRITE_FAILED = "write_failed"
-    # The write seam reported OK (WriteFile succeeded) but a post-write read-back
-    # showed the device never committed the value -- the firmware silently
-    # rejected the write. Used by the verify-and-retry setters (step size and
-    # lighting zones) where a read-back channel exists to detect the silent reject.
+    # It was going out when the write timed out or the connection ended, so the
+    # controller may have it or not.
+    UNKNOWN = "unknown"
+    # Refused before any of it went out, such as when the connection ended just then.
+    NOT_SENT = "not_sent"
+    # The write seam reported OK (WriteFile succeeded), but reading it back after
+    # the last try still showed a different value. Used by the verify-and-retry
+    # setters (step size and lighting zones).
     VERIFY_FAILED = "verify_failed"
 
 
@@ -725,6 +817,27 @@ class ControllerSnapshot:
 
 
 @dataclass(frozen=True)
+class ControllerInfo:
+    """What the controller says about itself."""
+
+    firmware_version: str
+    profile_in_use: Optional[int]  # From 0. None if it names one that doesn't exist.
+
+
+@dataclass
+class UseProfileResult:
+    """How making the controller use another profile went."""
+
+    outcome: WriteOutcome
+    profile: int
+    error_code: Optional[int]
+    bytes_written: Optional[int]
+    payload_hex: Optional[str]
+    elapsed_ms: int
+    in_use: Optional[int] = None  # What it said afterwards, if it answered.
+
+
+@dataclass(frozen=True)
 class ControllerSessionAdmission:
     """Immutable current-connection epoch for one multi-call operation."""
 
@@ -801,6 +914,7 @@ class _HandleAdmission:
     generation: int
     target_path: str
     read_write: bool
+    profile: int = 0
 
 
 @dataclass
@@ -818,6 +932,14 @@ class _WritePayloadResult:
     err: int
     bytes_written: int
     retried: bool = False
+    sent: bool = True  # Whether any of it may have gone out.
+    unknown: bool = False  # Whether it went out without an answer on how it went.
+
+
+def _unsuccessful(sent: bool, unknown: bool) -> WriteOutcome:
+    if unknown:
+        return WriteOutcome.UNKNOWN
+    return WriteOutcome.WRITE_FAILED if sent else WriteOutcome.NOT_SENT
 
 
 class SettingsServiceError(RuntimeError):
@@ -1196,6 +1318,15 @@ def _default_write_file(
     return ok, err, written
 
 
+def _default_flush_input(handle: int) -> bool:
+    """Drop the input reports Windows still holds for this handle. Nothing goes to the device."""
+
+    try:
+        return bool(_Win32.hid().HidD_FlushQueue(handle))
+    except (AttributeError, OSError):
+        return False
+
+
 def _default_read_file(
     handle: int,
     length: int,
@@ -1360,6 +1491,25 @@ def _new_feature_frame(
     return payload
 
 
+def _addressed(payload: bytes, profile: int) -> bytes:
+    """``payload`` for that profile. Info messages name their own."""
+
+    if payload[5] == CATEGORY_INFO:
+        return bytes(payload)
+    return bytes(payload[:6]) + bytes([profile]) + bytes(payload[7:])
+
+
+def _validate_profile(profile: object) -> int:
+    return _validate_bounded_int(profile, name="profile", lo=0, hi=CONTROLLER_PROFILES - 1)
+
+
+def profile_number(service: object) -> int:
+    """Which of the controller's profiles ``service`` reads and changes, from 1."""
+
+    profile = getattr(service, "profile", 0)
+    return profile + 1 if type(profile) is int else 1
+
+
 def _validate_bounded_int(value: object, *, name: str, lo: int, hi: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an int in [{lo}, {hi}], got {value!r}")
@@ -1452,56 +1602,90 @@ def build_button_binding_payload(slot: ButtonSlot, mapping: ButtonMapping) -> by
     )
 
 
-def _validate_back_paddle_target(
-    target: Optional[ControllerButtonTarget],
-) -> Optional[ControllerButtonTarget]:
-    if target is None:
-        return None
-    if not isinstance(target, ControllerButtonTarget):
-        raise NotImplementedError(f"Unsupported back-paddle target: {target!r}")
-    if target not in SUPPORTED_CONTROLLER_BUTTON_TARGETS:
-        raise NotImplementedError(f"Unsupported back-paddle target: {target!r}")
-    return target
+def _paddle_time(value: object, *, name: str) -> tuple[int, int]:
+    value = _validate_bounded_int(value, name=name, lo=0, hi=0xFFFF)
+    return value >> 8, value & 0xFF
 
 
-def _new_back_paddle_payload(slot: MacroSlot) -> bytearray:
-    if not isinstance(slot, MacroSlot) or slot not in SUPPORTED_MACRO_SLOTS:
-        raise NotImplementedError(f"Unsupported back-paddle slot: {slot!r}")
-    payload = _new_feature_frame(
-        MAGIC_WRITE_PREFIX,
-        CATEGORY_BACK_PADDLE_BINDING,
-        BACK_PADDLE_SUBCOMMAND,
-    )
-    payload[8] = slot.value
-    payload[48] = slot.value
-    return payload
+def _validate_back_paddle_binding(binding: object) -> BackPaddleBinding:
+    if not isinstance(binding, BackPaddleBinding):
+        raise NotImplementedError(f"Unsupported back-paddle binding: {binding!r}")
+    if binding.macro is not None:
+        if binding.target is not None or not binding.macro.steps:
+            raise ValueError(f"a macro has steps and no target: {binding!r}")
+    elif binding.target is not None and binding.target not in PADDLE_TARGETS.values():
+        raise NotImplementedError(f"Unsupported back-paddle target: {binding.target!r}")
+    elif binding.target is not None:
+        # Longer than the ZD app allows is fine here: it may have been read.
+        for name, value in (("press_ms", binding.press_ms), ("gap_ms", binding.gap_ms)):
+            _validate_bounded_int(value, name=name, lo=0, hi=0xFFFF)
+    return binding
 
 
 def build_back_paddle_binding_payloads(
-    slot: MacroSlot,
-    target: Optional[ControllerButtonTarget],
+    slot: MacroSlot, binding: BackPaddleBinding
 ) -> tuple[bytes, ...]:
-    """Build the minimal decoded category-0x05 write set for one back paddle."""
+    """Every message that sets one extra button, in the order they have to go out.
 
-    validated_target = _validate_back_paddle_target(target)
-    if validated_target is None:
-        payload = _new_back_paddle_payload(slot)
-        payload[9] = BACK_PADDLE_EVENT_INDEX_BINDING
-        payload[15] = BACK_PADDLE_UNBOUND_FLAG
-        return (bytes(payload),)
+    Writing the first step clears the ones after it. One step goes out the way this
+    app always sent it, and more than one the way ZD's web app does. The last
+    message says how it starts and whether it repeats, which a macro set before
+    would leave behind.
+    """
 
-    binding = _new_back_paddle_payload(slot)
-    binding[9] = BACK_PADDLE_EVENT_INDEX_BINDING
-    binding[10] = validated_target.value
-    binding[12] = BACK_PADDLE_DEFAULT_DURATION_MS
-    binding[14] = BACK_PADDLE_DEFAULT_CYCLE_MS
-    binding[49] = validated_target.value
-    binding[57] = BACK_PADDLE_DEFAULT_DURATION_MS
+    if not isinstance(slot, MacroSlot) or slot not in SUPPORTED_MACRO_SLOTS:
+        raise NotImplementedError(f"Unsupported back-paddle slot: {slot!r}")
+    sequence = _validate_back_paddle_binding(binding).sequence
+    steps = sequence.steps
+    if len(steps) > PADDLE_MAX_STEPS:
+        raise ValueError(f"a macro can have up to {PADDLE_MAX_STEPS} steps, got {len(steps)}")
 
-    terminator = _new_back_paddle_payload(slot)
-    terminator[9] = BACK_PADDLE_EVENT_INDEX_TERMINATOR
-    terminator[45] = BACK_PADDLE_EVENT_INDEX_TERMINATOR
-    return (bytes(binding), bytes(terminator))
+    def frame() -> bytearray:
+        payload = _new_feature_frame(MAGIC_WRITE_PREFIX, CATEGORY_BACK_PADDLE_BINDING)
+        payload[8] = slot.value
+        return payload
+
+    frames = []
+    for number, step in enumerate(steps):
+        payload = frame()
+        payload[7] = _validate_flag(step.keyboard, name="keyboard")
+        payload[9] = number
+        payload[10] = _validate_bounded_int(step.key, name="key", lo=1, hi=0xFF)
+        payload[11:13] = _paddle_time(step.hold_ms, name="hold_ms")
+        payload[13:15] = _paddle_time(step.cycle_ms, name="cycle_ms")
+        if len(steps) > 1:
+            payload[15] = number == len(steps) - 1
+            payload[16] = BACK_PADDLE_SEQUENCE_FLAG
+        else:
+            payload[48] = slot.value
+            payload[49] = step.key
+            payload[57] = step.hold_ms & 0xFF
+        frames.append(payload)
+    if len(steps) < 2:
+        end = frame()
+        end[48] = slot.value
+        if steps:
+            end[9] = end[45] = BACK_PADDLE_EVENT_INDEX_TERMINATOR
+        else:
+            end[15] = BACK_PADDLE_UNBOUND_FLAG
+        frames.append(end)
+    frames.append(
+        _new_feature_frame(
+            MAGIC_WRITE_PREFIX,
+            CATEGORY_BACK_PADDLE_MODE,
+            0x00,
+            slot.value,
+            _validate_flag(sequence.click, name="click"),
+            _validate_flag(sequence.loop, name="loop"),
+        )
+    )
+    return tuple(bytes(payload) for payload in frames)
+
+
+def _validate_flag(value: object, *, name: str) -> int:
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool, got {value!r}")
+    return int(value)
 
 
 def _validate_percent_int(value: object, *, name: str) -> int:
@@ -1890,15 +2074,25 @@ class SettingsService:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         batch_read_budget_s: float = 8.0,
+        flush_input: Optional[Callable[[int], bool]] = None,
     ):
         self._enumerate_paths = enumerate_paths
         self._open_write_handle = open_write_handle
         self._open_read_write_handle = open_read_write_handle
         self._write_file = write_file
         self._read_file = read_file
+        # Goes with the real reader. A stand-in's handles aren't Windows handles.
+        self._flush_input = flush_input or (
+            _default_flush_input if read_file is _default_read_file else lambda _handle: True
+        )
         self._close_handle = close_handle
         self._clock = clock
         self._sleep = sleep
+        # Asked each time something was just opened, before it's used for anything,
+        # and again before each later use of that connection: whether that path is
+        # the controller the app is showing. The app notices a swap by polling, so
+        # what it shows can be seconds behind.
+        self.confirm_controller: Optional[Callable[[str], bool]] = None
         # Wall-clock cap for one full get_all_settings batch. Per-read timeouts
         # only bound each getter (~READ_RESPONSE_TIMEOUT_MS); a device that
         # keeps answering with mismatched frames makes every getter burn its
@@ -1925,6 +2119,8 @@ class SettingsService:
         self._operation_local = threading.local()
         self._session_owner = object()
         self._session_generation = 0
+        # When it was asked about itself, for each answer that can still come.
+        self._info_asked: list[float] = []
         self._active_io_leases: dict[int, int] = {}
         self._retired_io_handles: set[int] = set()
         # A synchronous reader that survives CancelIoEx may require CloseHandle
@@ -1941,6 +2137,8 @@ class SettingsService:
         # The session ended because a write timed out, not because the
         # controller was seen to change. Cleared with the latch by stop().
         self._write_timed_out = False
+        # The same for a read that couldn't be cancelled.
+        self._read_stranded = False
         self._read_write_generation = 0
         # Cached 8-point (cat 0x86) capability verdict for the current HID
         # connection. None = not yet probed; reset whenever handles are
@@ -1955,13 +2153,70 @@ class SettingsService:
         # Successful writes of each button so far. A read of it that one of them
         # overlapped may have the older value, so it isn't remembered.
         self._button_writes: dict[ButtonSlot, int] = {}
+        # The same two for the extra buttons.
+        self._paddle_bindings_seen: dict[MacroSlot, BackPaddleBinding] = {}
+        self._paddle_writes: dict[MacroSlot, int] = {}
         # When the last setting finished sending. Kept across connections: a
         # quick restart can reach the same controller.
         self._last_setting_sent_at: Optional[float] = None
+        # How many times sending part of a setting was begun.
+        self._setting_writes_begun = 0
+        # The profile every read and write is about. Changing it ends the session,
+        # so nothing that began in one profile goes on in another.
+        self._profile = 0
+        # What each question was last answered with, and how often an answer was
+        # a different one than before.
+        self._answers: dict[bytes, bytes] = {}
+        self._answers_changed = 0
         # Held for one whole setting, including its wait, its retry and every
         # frame of a paddle pair, so two threads can't share one quiet interval.
         # Taken before the lifecycle lock, never while holding it.
         self._setting_send_lock = threading.RLock()
+
+    @property
+    def last_setting_sent_at(self) -> Optional[float]:
+        """When a setting last went out, to tell whether an earlier read is outdated."""
+
+        return self._last_setting_sent_at
+
+    @property
+    def setting_writes_begun(self) -> int:
+        """How many times sending part of a setting was begun, finished or not."""
+
+        return self._setting_writes_begun
+
+    @property
+    def answers_changed(self) -> int:
+        """How many times a setting was read as something else than the time before.
+
+        Once this goes up, something read earlier can be outdated.
+        """
+
+        return self._answers_changed
+
+    @property
+    def profile(self) -> int:
+        """The controller's profile that is being read and changed, from 0."""
+
+        with self._handle_lock:
+            return self._profile
+
+    def select_profile(self, profile: int) -> bool:
+        """Read and change that profile from here on. Sends nothing.
+
+        The controller goes on using the one it uses; see :meth:`use_profile`.
+        Refused, with False, in the middle of an operation.
+        """
+
+        _validate_profile(profile)
+        if hasattr(self._operation_local, "session_admission"):
+            return False
+        with self._setting_send_lock, self._lifecycle_lock, self._handle_lock:
+            if profile != self._profile:
+                self._profile = profile
+                self._forget_values_locked()
+                self._session_generation += 1
+        return True
 
     @property
     def target_path(self) -> Optional[str]:
@@ -1999,6 +2254,7 @@ class SettingsService:
             generation=self._session_generation,
             target_path=self._target_path,
             read_write=read_write,
+            profile=self._profile,
         )
 
     def _admission_is_current(self, admission: _HandleAdmission) -> bool:
@@ -2039,10 +2295,20 @@ class SettingsService:
         with self._handle_lock:
             return self._session_admission_matches_locked(admission)
 
+    def current_session_admission(self) -> Optional[ControllerSessionAdmission]:
+        """The connection that is open now, without opening one or any device I/O."""
+        with self._handle_lock:
+            admission = self._current_admission_locked(
+                read_write=self._read_write_handle is not None
+            )
+            if admission is None or self._identity_change_latched:
+                return None
+            return self._session_admission_from_handle(admission)
+
     def _enumerate_current_target(
         self, target_path: Optional[str], generation: int,
     ) -> Optional[list[str]]:
-        """Prove an admitted endpoint is still unique and present.
+        """Prove an admitted endpoint is still unique, present and the one on screen.
 
         Caller holds the lifecycle lock, never the handle lock. A failed fresh
         observation invalidates the session, even if cached handles still work.
@@ -2062,6 +2328,7 @@ class SettingsService:
         if target_path is not None and (
             _mi02_paths_are_ambiguous(paths)
             or not any(_mi02_paths_match(path, target_path) for path in _unique_mi02_paths(paths))
+            or not self._is_expected_controller(target_path)
         ):
             self._latch_identity_change(
                 None, expected_generation=generation, expected_target_path=target_path,
@@ -2192,6 +2459,7 @@ class SettingsService:
                 return False
             self._active_io_leases[handle] = self._active_io_leases.get(handle, 0) + 1
             self._active_writers[writer] = handle
+            self._setting_writes_begun += not admission.read_write
             return True
 
     def _writer_finished(
@@ -2207,20 +2475,6 @@ class SettingsService:
         with self._handle_lock:
             self._active_writers.pop(writer, None)
             self._stuck_writers.discard(writer)
-
-    @contextmanager
-    def try_hold_setting_send(self) -> Iterator[bool]:
-        """Reserve the next send without waiting; yields False if one is running.
-
-        For a thread that must not wait seconds for another thread's write.
-        """
-
-        held = self._setting_send_lock.acquire(blocking=False)
-        try:
-            yield held
-        finally:
-            if held:
-                self._setting_send_lock.release()
 
     def _note_setting_sent(self, admission: _HandleAdmission) -> None:
         """Start the quiet interval. Read queries use the read/write handle."""
@@ -2245,6 +2499,13 @@ class SettingsService:
         with self._handle_lock:
             return self._write_timed_out_locked()
 
+    @property
+    def stopped_answering(self) -> bool:
+        """Whether the session ended because the controller went silent, not because it changed."""
+
+        with self._handle_lock:
+            return self._write_timed_out_locked() or self._read_stranded
+
     def _write_timed_out_locked(self) -> bool:
         return self._write_timed_out or bool(self._stuck_writers)
 
@@ -2261,6 +2522,7 @@ class SettingsService:
     ) -> tuple[bool, int, int]:
         handle = admission.handle
         if self._write_file is not _default_write_file:
+            self._setting_writes_begun += not admission.read_write
             try:
                 return self._write_file(handle, payload)
             finally:
@@ -2360,6 +2622,28 @@ class SettingsService:
             return {handle}
         return set()
 
+    def _forget_values_locked(self) -> None:
+        """Drop what was read, which is about one connection and one profile."""
+
+        self._polling_rate_suffix = None
+        self._button_bindings_seen = {}
+        self._paddle_bindings_seen = {}
+        self._doubt_missing_8point_locked()
+
+    def doubt_missing_8point(self) -> None:
+        """Let a controller that showed no 8-point curve be asked again.
+
+        It can also have missed the questions. One that did show a curve has them.
+        Whatever reads all settings calls this first.
+        """
+
+        with self._handle_lock:
+            self._doubt_missing_8point_locked()
+
+    def _doubt_missing_8point_locked(self) -> None:
+        if not self._supports_8point:
+            self._supports_8point = None
+
     def _clear_all_cached_handles_locked(self) -> list[int]:
         """Null cached handles while holding ``_handle_lock`` and return close work."""
 
@@ -2376,8 +2660,7 @@ class SettingsService:
         self._target_path = None
         self._last_open_error = None
         self._supports_8point = None
-        self._polling_rate_suffix = None
-        self._button_bindings_seen = {}
+        self._forget_values_locked()
         # Also advance when no handle is cached: an opener that already released
         # the lock must see stop/invalidation and discard its candidate instead
         # of resurrecting a field after shutdown.
@@ -2401,6 +2684,7 @@ class SettingsService:
                 # below. No reader can appear in a reap-then-clear gap.
                 self._identity_change_latched = False
                 self._write_timed_out = False
+                self._read_stranded = False
                 current_reader = self._current_reader_locked()
                 handles = self._clear_all_cached_handles_locked()
             force_close = self._reap_reader_before_close(current_reader)
@@ -2475,6 +2759,7 @@ class SettingsService:
                 # circular wait while the raw value remains quarantined by its
                 # outstanding lease until the worker actually exits.
                 self._identity_change_latched = True
+                self._read_stranded = True
                 handles = self._clear_all_cached_handles_locked()
             self._retire_or_close_handles(
                 handles,
@@ -2494,11 +2779,19 @@ class SettingsService:
         payload: bytes,
         *,
         context: str = "payload",
+        asks: bool = False,
     ) -> tuple[bool, int, int]:
+        """Send ``payload``. ``asks`` means that it's a question, and the answer is read next."""
+
         if not self._acquire_io_lease(admission):
             return False, ERROR_DEVICE_NOT_CONNECTED, 0
 
+        payload = _addressed(payload, admission.profile)
         try:
+            # An answer that came too late looks the same as the one to the next
+            # question, and can be from before a change. So forget it first.
+            if asks and not self._flush_input(admission.handle):
+                logger.debug("could not drop old input reports before a read query")
             ok, err, bytes_written = self._dispatch_write(admission, payload)
             if err == ERROR_WRITE_TIMEOUT:
                 with self._handle_lock:
@@ -2511,8 +2804,10 @@ class SettingsService:
                 # The leased handle could not be reused, so any bytes stayed on
                 # the originally admitted controller. Still abstain from an OK:
                 # the lifecycle reset means this caller can no longer attribute
-                # completion to its current session.
-                return False, ERROR_DEVICE_NOT_CONNECTED, bytes_written
+                # completion to its current session. A timeout stays one: that
+                # write may still finish.
+                stale = err if err == ERROR_WRITE_TIMEOUT else ERROR_DEVICE_NOT_CONNECTED
+                return False, stale, bytes_written
             if ok and bytes_written != len(payload):
                 logger.warning(
                     "SettingsService short write for %s: wrote %s of %s bytes",
@@ -2562,8 +2857,21 @@ class SettingsService:
         """
 
         with self._setting_send_lock:
-            return self._write_payload_with_retry_locked(
+            begun = self._setting_writes_begun
+            result = self._write_payload_with_retry_locked(
                 admission, payload, context=context, same_setting=same_setting
+            )
+            sent = self._setting_writes_begun != begun
+            return replace(
+                result,
+                sent=sent,
+                unknown=sent
+                and not result.ok
+                and (
+                    result.err == ERROR_WRITE_TIMEOUT
+                    # All of it went out, but the connection ended meanwhile.
+                    or result.bytes_written == len(payload)
+                ),
             )
 
     def _write_payload_with_retry_locked(
@@ -2696,13 +3004,14 @@ class SettingsService:
             error_code: Optional[int] = handle_result.error_code
             bytes_written: Optional[int] = None
         else:
+            payload = _addressed(payload, handle_result.admission.profile)
             write_result = self._write_payload_with_retry(
                 handle_result.admission,
                 payload,
                 context=context,
             )
             if not write_result.ok:
-                outcome = WriteOutcome.WRITE_FAILED
+                outcome = _unsuccessful(write_result.sent, write_result.unknown)
                 error_code = write_result.err
             else:
                 outcome = WriteOutcome.OK_WITH_RETRY if write_result.retried else WriteOutcome.OK
@@ -2732,6 +3041,98 @@ class SettingsService:
         )
         return result
 
+    def read_info(self, *, quick: bool = False) -> Optional[ControllerInfo]:
+        """Ask the controller for its firmware version and the profile in use.
+
+        ``quick`` asks once and doesn't wait long, for a look in the background.
+        """
+
+        query = build_read_query_payload(CATEGORY_INFO)
+        for attempt in range(1 if quick else INFO_READ_ATTEMPTS):
+            if attempt:
+                self._sleep(BUTTON_BINDING_READ_RETRY_DELAY_S)
+            try:
+                info = self._ask_for_info(
+                    query, QUICK_INFO_TIMEOUT_MS if quick else READ_RESPONSE_TIMEOUT_MS
+                )
+            except ControllerNotAcceptingWritesError:
+                raise
+            except (OSError, SettingsServiceError) as exc:  # OSError: no reply in time.
+                logger.warning("read_info: %s", exc)
+                continue
+            if info is not None:
+                return info
+        return None
+
+    def _ask_for_info(self, query: bytes, timeout_ms: int) -> Optional[ControllerInfo]:
+        """One answer, or the one that enough answers agree on.
+
+        An answer doesn't say which question it belongs to. Those that didn't come
+        in time can still turn up instead of the next one, and be from before a
+        switch. So with n of them about, it takes n + 1 that say the same.
+        """
+
+        if self._ensure_read_write_admission() is None:
+            raise SettingsServiceError("could not open read+write MI_02 handle")
+        self._info_asked = [
+            asked for asked in self._info_asked if self._clock() - asked < INFO_ANSWER_MAY_COME_S
+        ]
+        stale = len(self._info_asked)
+        answers: list[ControllerInfo] = []
+        for _ in range(2 * stale + 1):
+            self._info_asked.append(self._clock())
+            response = self._read_response(
+                query, expected_cat=CATEGORY_INFO, timeout_ms=timeout_ms, min_length=11
+            )
+            # If it's the answer to the first of them, the one to the last still comes.
+            self._info_asked.pop(0)
+            answers.append(
+                ControllerInfo(
+                    firmware_version=f"{response[8]}.{response[9] * 10 + response[10]:02d}",
+                    profile_in_use=response[6] if response[6] < CONTROLLER_PROFILES else None,
+                )
+            )
+            if answers.count(answers[-1]) > stale:
+                return answers[-1]
+        return None
+
+    def use_profile(self, profile: int) -> UseProfileResult:
+        """Make the controller use that profile, and ask it whether it does."""
+
+        payload = bytes(
+            _new_feature_frame(MAGIC_WRITE_PREFIX, CATEGORY_INFO, _validate_profile(profile))
+        )
+        result, admission = self._execute_write_admitted(
+            payload,
+            context=f"use_profile:{profile}",
+            make_result=partial(UseProfileResult, profile=profile),
+        )
+        if admission is None or result.outcome not in (WriteOutcome.OK, WriteOutcome.OK_WITH_RETRY):
+            return result
+
+        def _asked() -> Optional[int]:
+            # Only the last answer counts: an earlier one can be from before it switched.
+            in_use = None
+            for _ in range(PROFILE_SWITCH_READ_ATTEMPTS):
+                self._sleep(WRITE_QUIET_S)
+                try:
+                    info = self.read_info()
+                except ControllerNotAcceptingWritesError:
+                    return None
+                in_use = None if info is None else info.profile_in_use
+                if in_use == profile:
+                    break
+            return in_use
+
+        in_use = self.run_session_operation(
+            self._session_admission_from_handle(admission), _asked
+        )
+        return replace(
+            result,
+            in_use=in_use,
+            outcome=result.outcome if in_use in (profile, None) else WriteOutcome.VERIFY_FAILED,
+        )
+
     def set_polling_rate(self, rate: PollingRate) -> SetPollingRateResult:
         """Write the USB polling rate and leave the two bytes stored after it alone.
 
@@ -2746,7 +3147,7 @@ class SettingsService:
         outcome, error_code = handle_result.outcome, handle_result.error_code
         admission, suffix = handle_result.admission, None
         if admission is not None:
-            outcome = WriteOutcome.WRITE_FAILED
+            outcome = WriteOutcome.NOT_SENT
             suffix, error_code = self._polling_rate_suffix_for(admission)
         if suffix is None:
             logger.warning("polling_rate:%s not sent: %s", rate.name, outcome.value)
@@ -2790,7 +3191,25 @@ class SettingsService:
                     logger.warning("could not read the polling rate first: %s", exc)
         return None, None
 
-    def get_polling_rate(self) -> Optional[PollingRate]:
+    def glance(self, profile: int) -> ControllerSnapshot:
+        """The few settings that tell profiles apart, of any of them. Selects nothing.
+
+        It stops at the first one that can't be read.
+        """
+
+        seen = empty_controller_snapshot()
+        for name, read in (
+            ("step_size", self.get_step_size),
+            ("deadzones", self.get_deadzones),
+            ("polling_rate", self.get_polling_rate),
+        ):
+            value = read(profile=profile)
+            if value is None:
+                break
+            seen = replace(seen, **{name: value})
+        return seen
+
+    def get_polling_rate(self, *, profile: Optional[int] = None) -> Optional[PollingRate]:
         """Read the controller's current polling-rate selector."""
 
         try:
@@ -2798,11 +3217,12 @@ class SettingsService:
             with self._handle_lock:
                 session = self._session_generation
             response = self._read_response(
-                query, expected_cat=CATEGORY_POLLING_RATE, min_length=10
+                query, expected_cat=CATEGORY_POLLING_RATE, min_length=10, profile=profile
             )
             with self._handle_lock:
-                # A reply from an ended connection must not reach the next one.
-                if session == self._session_generation:
+                # A reply from an ended connection must not reach the next one, and
+                # neither may one about another profile.
+                if session == self._session_generation and profile is None:
                     self._polling_rate_suffix = bytes(response[8:10])
             rate_byte = response[7]
             try:
@@ -2871,10 +3291,13 @@ class SettingsService:
                 make_result=make_result,
                 required_admission=operation_admission,
             )
+            if result.outcome == WriteOutcome.NOT_SENT and last_result is not None:
+                # The earlier attempt did go out, and nobody knows what came of it.
+                return replace(last_result, verify_inconclusive=True)
             last_result = result
-            # A write-layer failure (DEVICE_NOT_FOUND / OPEN_FAILED /
-            # WRITE_FAILED) is terminal for this attempt's purpose: there is no
-            # committed-vs-rejected ambiguity to resolve, so surface it as-is.
+            # What was read back before is about an earlier attempt, not this one.
+            saw_confirmed_mismatch = False
+            # There is nothing to read back after a write that didn't succeed.
             if result.outcome not in (WriteOutcome.OK, WriteOutcome.OK_WITH_RETRY):
                 return result
             if operation_admission is None:
@@ -2929,8 +3352,8 @@ class SettingsService:
                 continue
 
             # CONFIRMED mismatch: the read SUCCEEDED and returned a different
-            # value -- the silent-reject signature. Retry, and if it persists,
-            # surface VERIFY_FAILED.
+            # value. Retry, and if it's still so after the last one, surface
+            # VERIFY_FAILED.
             saw_confirmed_mismatch = True
             logger.warning(
                 "%s verify mismatch (attempt %d/%d): wrote %r, device read %r",
@@ -2968,10 +3391,9 @@ class SettingsService:
     ) -> SetStepSizeResult:
         """Write step_size and confirm the device actually committed it.
 
-        The firmware silently rejects a fraction of cat-0x0d step_size writes:
-        ``WriteFile`` returns OK but the device never commits, so a later read
-        paints the floor (1) onto the UI. ``set_step_size`` alone cannot tell a
-        committed write from a silently-rejected one. This setter writes via
+        Sometimes ``WriteFile`` returns OK and a later read still gives another
+        value, such as the lowest one (1). ``set_step_size`` alone cannot tell
+        that from a write the controller kept. This setter writes via
         ``set_step_size``, settles, reads back with ``get_step_size``, and
         re-writes on a mismatch up to ``attempts`` times. It returns the
         verified-success ``SetStepSizeResult`` (outcome ``OK`` / ``OK_WITH_RETRY``
@@ -2989,7 +3411,7 @@ class SettingsService:
         underlying write's ``OK`` / ``OK_WITH_RETRY`` result with
         ``verify_inconclusive=True`` so a verified write is never worse than a
         plain one. ``VERIFY_FAILED`` is reserved for a CONFIRMED mismatch -- a
-        successful read that returned a different value.
+        successful read after the last attempt that returned a different value.
 
         Mirrors the read-side retry precedent in ``get_button_binding`` and the
         write-side ``_write_payload_with_retry``: the verify loop only costs a
@@ -3012,12 +3434,14 @@ class SettingsService:
             settle_s=settle_s,
         )
 
-    def get_step_size(self) -> Optional[int]:
+    def get_step_size(self, *, profile: Optional[int] = None) -> Optional[int]:
         """Read the controller's current joystick step-size byte (1-255)."""
 
         try:
             query = build_read_query_payload(CATEGORY_STEP_SIZE, STEP_SIZE_SUBCOMMAND)
-            response = self._read_response(query, expected_cat=CATEGORY_STEP_SIZE)
+            response = self._read_response(
+                query, expected_cat=CATEGORY_STEP_SIZE, profile=profile
+            )
             value = response[7]
             if STEP_SIZE_VALUE_MIN <= value <= STEP_SIZE_VALUE_MAX:
                 return value
@@ -3095,15 +3519,18 @@ class SettingsService:
             return None
         last_error: Optional[str] = None
         for attempt in range(BUTTON_BINDING_READ_ATTEMPTS):
-            with self._handle_lock:
-                writes = self._button_writes.get(slot, 0)
-            if not self.session_admission_is_current(read_session):
-                return None
             if attempt:
                 # Only sleep after a failure -- no added latency on the happy
                 # path. self._sleep is the injected seam (tests stub it to a
                 # no-op), so the suite never really sleeps here.
                 self._sleep(BUTTON_BINDING_READ_RETRY_DELAY_S)
+                deadline = getattr(self._operation_local, "read_deadline", None)
+                if deadline is not None and self._clock() >= deadline:
+                    return None
+            with self._handle_lock:
+                writes = self._button_writes.get(slot, 0)
+            if not self.session_admission_is_current(read_session):
+                return None
             try:
                 query = build_read_query_payload(
                     CATEGORY_BUTTON_BINDING, selector=slot.value
@@ -3184,33 +3611,102 @@ class SettingsService:
                     self._button_bindings_seen.pop(slot, None)
         return result
 
+    def _read_about_paddle(self, category: int, slot: MacroSlot, part: int = 0) -> bytes:
+        """One answer about an extra button. A spoiled one is asked for again."""
+
+        query = bytearray(build_read_query_payload(category, selector=slot.value))
+        query[8] = part
+        for left in reversed(range(BUTTON_BINDING_READ_ATTEMPTS)):
+            try:
+                return self._read_response(
+                    bytes(query),
+                    expected_cat=category,
+                    expected_selector=slot.value,
+                    expected_part=part if category == CATEGORY_BACK_PADDLE_BINDING else None,
+                    min_length=16,
+                )
+            except SettingsServiceError as exc:
+                deadline = getattr(self._operation_local, "read_deadline", None)
+                if (
+                    not left
+                    or self.connection_requires_readmission
+                    or (deadline is not None and self._clock() >= deadline)
+                ):
+                    raise
+                logger.warning("reading extra button %s failed: %s", slot.name, exc)
+                self._sleep(BUTTON_BINDING_READ_RETRY_DELAY_S)
+        raise AssertionError("unreachable")
+
     def get_back_paddle_binding(self, slot: MacroSlot) -> Optional[BackPaddleBinding]:
-        """Return None because the decoded back-paddle categories are write-only."""
+        """What an extra button does, or None if the controller didn't say clearly."""
 
         if not isinstance(slot, MacroSlot):
             raise TypeError(f"slot must be a MacroSlot, got {slot!r}")
-        return None
+        session = self.admit_read_batch()
+        if session is None:
+            return None
+        with self._handle_lock:
+            writes = self._paddle_writes.get(slot, 0)
+        steps: list[PaddleStep] = []
+        try:
+            while True:
+                if len(steps) == PADDLE_MAX_STEPS:
+                    # Putting back only a part of it would lose the rest.
+                    logger.warning("extra button %s has more steps than can be kept", slot.name)
+                    return None
+                answer = self._read_about_paddle(
+                    CATEGORY_BACK_PADDLE_BINDING, slot, len(steps)
+                )
+                if answer[14] > 1:
+                    logger.warning("extra button %s: unknown step %s", slot.name, answer[:17].hex())
+                    return None
+                if not answer[9]:
+                    break
+                steps.append(
+                    PaddleStep(
+                        key=answer[9],
+                        hold_ms=answer[10] << 8 | answer[11],
+                        cycle_ms=answer[12] << 8 | answer[13],
+                        keyboard=bool(answer[14]),
+                    )
+                )
+                if answer[15]:
+                    break
+            click = loop = 0
+            if steps:
+                click, loop = self._read_about_paddle(CATEGORY_BACK_PADDLE_MODE, slot)[8:10]
+        except SettingsServiceError as exc:
+            logger.warning("get_back_paddle_binding(%s) failed: %s", slot.name, exc)
+            return None
+        if max(click, loop) > 1 or not self.session_admission_is_current(session):
+            return None
+        binding = BackPaddleBinding.from_steps(tuple(steps), click=bool(click), loop=bool(loop))
+        with self._handle_lock:
+            if (
+                writes == self._paddle_writes.get(slot, 0)
+                and self._session_admission_matches_locked(session)
+            ):
+                self._paddle_bindings_seen[slot] = binding
+        return binding
 
-    def get_all_back_paddle_bindings(self) -> dict[MacroSlot, BackPaddleBinding]:
-        """Read all back-paddle bindings.
+    def last_seen_back_paddle_binding(self, slot: MacroSlot) -> Optional[BackPaddleBinding]:
+        """Like :meth:`last_seen_button_binding`, for an extra button."""
 
-        No read-side response was captured for categories 0x03, 0x05, or 0x12,
-        so controller-side state is currently not queryable. The UI preserves
-        last-written values in profile snapshots instead.
-        """
-
-        return {}
+        with self._handle_lock:
+            return self._paddle_bindings_seen.get(slot)
 
     def set_back_paddle_binding(
         self,
         slot: MacroSlot,
-        target: Optional[ControllerButtonTarget],
+        binding: BackPaddleBinding,
     ) -> SetBackPaddleBindingResult:
-        """Write one 1-step back-paddle binding or explicit unbound state."""
+        """Set what one extra button does. It takes more than one message."""
 
         start_ts = self._clock()
-        binding = BackPaddleBinding(target=_validate_back_paddle_target(target))
-        payloads = build_back_paddle_binding_payloads(slot, binding.target)
+        payloads = [
+            _addressed(payload, self.profile)
+            for payload in build_back_paddle_binding_payloads(slot, binding)
+        ]
         payload_hex = ";".join(payload.hex() for payload in payloads)
 
         handle_result = self._ensure_handle()
@@ -3235,11 +3731,11 @@ class SettingsService:
                 elapsed_ms=round((self._clock() - start_ts) * 1000),
             )
 
-        def _write_pair() -> tuple[bool, int, bool, Optional[int]]:
-            """Write the full (binding[, terminator]) frame sequence once.
+        def _write_all() -> tuple[bool, int, bool, Optional[int], bool]:
+            """Write every message once.
 
-            Returns ``(ok, bytes_written, retried, last_error)``. ``ok`` is
-            False as soon as a frame permanently fails.
+            Returns ``(ok, bytes_written, retried, last_error, unknown)``. ``ok``
+            is False as soon as a frame permanently fails.
             """
 
             written = 0
@@ -3254,33 +3750,36 @@ class SettingsService:
                 written += write_result.bytes_written or 0
                 retried_any = retried_any or write_result.retried
                 if not write_result.ok:
-                    return False, written, retried_any, write_result.err
-            return True, written, retried_any, None
+                    return False, written, retried_any, write_result.err, write_result.unknown
+            return True, written, retried_any, None, False
 
         admitted_target_path = handle_result.target_path
-        # Back-paddle categories are write-only (no read-back channel), so a
-        # frame whose write fails AFTER an earlier frame in the pair was sent
-        # would otherwise leave half a pair (binding sent, terminator missing)
-        # with nothing able to detect it. Re-attempt the FULL pair as a UNIT once
-        # before giving up; a second failure still returns WRITE_FAILED. OK only
-        # means both writes completed, not that the firmware kept them.
-        # Single-frame (unbound) writes already self-retry per frame, so the unit
-        # re-attempt only applies to the multi-frame bound case.
+        # Stopping partway would leave half of it on the controller, so all of it is
+        # tried once more before giving up. OK only means that every message went
+        # out, not that the controller kept them.
         with self._setting_send_lock:
-            ok, total_written, retried, last_err = _write_pair()
+            begun = self._setting_writes_begun
+            ok, total_written, retried, last_err, unknown = _write_all()
             if (
                 not ok
-                and len(payloads) > 1
                 and not _is_disconnect_win32_error(last_err)
                 and self.target_path == admitted_target_path
             ):
                 retried = True
-                ok, retry_written, _, last_err = _write_pair()
+                ok, retry_written, _, last_err, unknown = _write_all()
                 total_written += retry_written
+            sent = self._setting_writes_begun != begun
+
+        if sent:
+            # Also if it failed: some of its messages can have arrived.
+            with self._handle_lock:
+                self._paddle_writes[slot] = self._paddle_writes.get(slot, 0) + 1
+                if handle_result.admission.generation == self._session_generation:
+                    self._paddle_bindings_seen.pop(slot, None)
 
         if not ok:
             return SetBackPaddleBindingResult(
-                outcome=SetBackPaddleBindingOutcome.WRITE_FAILED,
+                outcome=_unsuccessful(sent, unknown),
                 slot=slot,
                 binding=binding,
                 error_code=last_err,
@@ -3306,7 +3805,7 @@ class SettingsService:
     def set_back_paddle_unbound(self, slot: MacroSlot) -> SetBackPaddleBindingResult:
         """Clear one back-paddle slot."""
 
-        return self.set_back_paddle_binding(slot, None)
+        return self.set_back_paddle_binding(slot, BackPaddleBinding(target=None))
 
     def set_all_deadzones(self, deadzones: StickDeadzones) -> SetDeadzoneResult:
         """Write the captured all-stick-deadzones frame."""
@@ -3318,13 +3817,13 @@ class SettingsService:
             make_result=partial(SetDeadzoneResult, deadzones=validated),
         )
 
-    def get_deadzones(self) -> Optional[StickDeadzones]:
+    def get_deadzones(self, *, profile: Optional[int] = None) -> Optional[StickDeadzones]:
         """Read all stick deadzone values from the controller."""
 
         try:
             query = build_read_query_payload(CATEGORY_STICK_DEADZONE, DEADZONE_SUBCOMMAND)
             response = self._read_response(
-                query, expected_cat=CATEGORY_STICK_DEADZONE, min_length=11
+                query, expected_cat=CATEGORY_STICK_DEADZONE, min_length=11, profile=profile
             )
             deadzones = StickDeadzones(
                 left_center=response[7],
@@ -3454,15 +3953,21 @@ class SettingsService:
             return None
         return _decode_sensitivity_curve_8point(response)
 
+    @property
+    def has_8point_sensitivity(self) -> Optional[bool]:
+        """What :meth:`supports_8point_sensitivity` found on this connection, if it asked."""
+
+        return self._supports_8point
+
     def supports_8point_sensitivity(self) -> bool:
         """Return whether this controller speaks the 1.2.9 cat-0x86 8-point curve.
 
-        Probes once per connection by reading the LEFT stick's 8-point curve
-        with a short timeout, retrying exactly once only when that read returns
+        Probes by reading the LEFT stick's 8-point curve with a short timeout, retrying exactly once only when that read returns
         no decoded curve; the device is deemed capable iff a fully valid
         8-point curve decodes. The verdict is cached in ``self._supports_8point``
         and reset when handles drop (see ``stop`` / the target-loss latch),
-        so a freshly connected controller re-probes.
+        so a freshly connected controller re-probes. A "no" is only kept until
+        the next full read or until another profile is selected.
 
         Defaults to ``False`` on any failure. The asymmetry is deliberate: a
         false negative merely keeps the safe legacy 3-point path, whereas a
@@ -3483,6 +3988,9 @@ class SettingsService:
             timeout_ms=SENSITIVITY_8POINT_PROBE_TIMEOUT_MS,
         )
         if curve is None:
+            deadline = getattr(self._operation_local, "read_deadline", None)
+            if deadline is not None and self._clock() >= deadline:
+                return False  # Not known, so the next read asks again.
             curve = self.get_sensitivity_curve_8point(
                 SENSITIVITY_STICK_LEFT,
                 timeout_ms=SENSITIVITY_8POINT_PROBE_TIMEOUT_MS,
@@ -3845,6 +4353,10 @@ class SettingsService:
         passes, every remaining getter is skipped — its snapshot field stays
         ``None`` (collection entries absent) — and a single warning summarizes
         how many getter calls were issued vs planned.
+
+        A setting that gets no reply is asked for once more, then left ``None``
+        so the others can still be read. A second one in a row ends the batch,
+        and raises when nothing was read at all, as the controller is silent.
         """
 
         # Before admission: a refused batch must not inherit the last one's count.
@@ -3859,17 +4371,31 @@ class SettingsService:
 
         budget_s = self._batch_read_budget_s
         deadline = (self._clock() + budget_s) if budget_s > 0 else None
+        # A getter that asks again by itself keeps to this connection and time too.
+        self._operation_local.read_deadline = deadline
+        try:
+            return self.run_session_operation(
+                batch_admission, lambda: self._read_all_settings(batch_admission, budget_s, deadline)
+            )
+        finally:
+            del self._operation_local.read_deadline
+
+    def _read_all_settings(
+        self,
+        batch_admission: ControllerSessionAdmission,
+        budget_s: float,
+        deadline: Optional[float],
+    ) -> ControllerSnapshot:
+        self.doubt_missing_8point()
         issued = 0
         skipped = 0
         exhausted = False
         identity_lost = False
 
-        def _within_budget() -> bool:
-            # One guard per getter call (the 8-point capability probe
-            # included). Once the deadline passes, stay exhausted without
-            # consulting the clock again so the whole tail of the batch is
-            # skipped uniformly.
-            nonlocal issued, skipped, exhausted, identity_lost
+        def _may_ask() -> bool:
+            # Once the deadline passes, stay exhausted without consulting the
+            # clock again so the whole tail of the batch is skipped uniformly.
+            nonlocal exhausted, identity_lost
             if (
                 not identity_lost
                 and not self.session_admission_is_current(batch_admission)
@@ -3878,69 +4404,119 @@ class SettingsService:
                 exhausted = True
             if not exhausted and deadline is not None and self._clock() >= deadline:
                 exhausted = True
-            if exhausted:
-                skipped += 1
-                return False
-            issued += 1
-            return True
+            return not exhausted
 
-        polling_rate = self.get_polling_rate() if _within_budget() else None
-        vibration = self.get_vibration() if _within_budget() else None
-        deadzones = self.get_deadzones() if _within_budget() else None
+        def _within_budget() -> bool:
+            # One guard per getter call (the 8-point capability probe included).
+            nonlocal issued, skipped
+            if _may_ask():
+                issued += 1
+                return True
+            skipped += 1
+            return False
 
-        axis_inv = self.get_axis_inversion() if _within_budget() else None
+        def _time_left(after_s: float) -> bool:
+            return deadline is None or self._clock() + after_s < deadline
+
+        answered = False
+        silent = 0
+        unanswered = 0
+
+        def _read(getter: Callable[..., Any], *args: object, tries: int = 2) -> Any:
+            nonlocal answered, silent, unanswered, exhausted
+            if not _within_budget():
+                return None
+            for left in reversed(range(tries)):
+                try:
+                    value = getter(*args)
+                    if value is None and getter == self.get_sensitivity_curve_8point:
+                        raise TimeoutError("no answer")  # It doesn't raise its own.
+                except ControllerNotAcceptingWritesError:
+                    raise
+                except OSError as exc:  # TimeoutError is one.
+                    logger.warning("%s: %s", getattr(getter, "__name__", getter), exc)
+                    if answered and left and _time_left(BUTTON_BINDING_READ_RETRY_DELAY_S):
+                        self._sleep(BUTTON_BINDING_READ_RETRY_DELAY_S)
+                        # Another controller may have been plugged in meanwhile.
+                        if _may_ask():
+                            continue
+                    silent += 1
+                    unanswered += 1
+                    if silent >= 2:
+                        if not answered:
+                            raise
+                        exhausted = True
+                    return None
+                answered = answered or value is not None
+                silent = 0
+                if value is None:
+                    unanswered += 1  # No answer, or one that makes no sense.
+                return value
+
+        polling_rate = _read(self.get_polling_rate)
+        vibration = _read(self.get_vibration)
+        if unanswered == 1 and vibration is not None:
+            # Only now is it clear that the first question was missed.
+            unanswered = 0
+            polling_rate = _read(self.get_polling_rate, tries=1)
+        deadzones = _read(self.get_deadzones)
+
+        axis_inv = _read(self.get_axis_inversion)
         axis_left = axis_inv[0] if axis_inv else None
         axis_right = axis_inv[1] if axis_inv else None
 
-        sens = self.get_sensitivity_curves() if _within_budget() else None
+        sens = _read(self.get_sensitivity_curves)
         sens_left = sens[0] if sens else None
         sens_right = sens[1] if sens else None
 
         # 8-point (cat 0x86) curves are carried alongside the 3-point fields,
         # not in place of them, so the apply path always keeps a 3-point
-        # fallback. Probe capability once (cached per connection); only read the
-        # richer per-stick curves on a device that passes. A non-capable device
-        # pays a single short-timeout probe read here and nothing more. The
+        # fallback. Ask for capability unless it is known; only read the richer
+        # per-stick curves on a device that passes. A non-capable device pays
+        # the short-timeout probe and its retry here and nothing more. The
         # probe and both per-stick reads each count against the batch budget;
         # when the probe itself is skipped, the per-stick reads are not planned
         # (nor counted), exactly like a not-capable verdict.
         sens_left_8point: Optional[SensitivityAnchorTuple8] = None
         sens_right_8point: Optional[SensitivityAnchorTuple8] = None
         if _within_budget() and self.supports_8point_sensitivity():
-            if _within_budget():
-                sens_left_8point = self.get_sensitivity_curve_8point(
-                    SENSITIVITY_STICK_LEFT
-                )
-            if _within_budget():
-                sens_right_8point = self.get_sensitivity_curve_8point(
-                    SENSITIVITY_STICK_RIGHT
-                )
+            sens_left_8point = _read(
+                self.get_sensitivity_curve_8point, SENSITIVITY_STICK_LEFT
+            )
+            sens_right_8point = _read(
+                self.get_sensitivity_curve_8point, SENSITIVITY_STICK_RIGHT
+            )
+        elif not exhausted and self._supports_8point is None:
+            unanswered += 1  # The time was up before the controller had said.
+        # Where there are 8-point curves, the 3-point one is a rough copy of the same
+        # curve. On its own it would be saved, and sent over the real one later.
+        if self._supports_8point is not False:
+            sens_left = sens_left if sens_left_8point is not None else None
+            sens_right = sens_right if sens_right_8point is not None else None
 
-        trig = self.get_trigger_settings() if _within_budget() else None
+        trig = _read(self.get_trigger_settings)
         trig_left = trig[0] if trig else None
         trig_right = trig[1] if trig else None
 
         bindings: dict[ButtonSlot, ButtonMapping] = {}
         for slot in ButtonSlot:
-            if not _within_budget():
-                continue
-            mapping = self.get_button_binding(slot)
+            mapping = _read(self.get_button_binding, slot)
             if mapping is not None:
                 bindings[slot] = mapping
 
         lighting: dict[LightingZone, LightingSettings] = {}
         for zone in LightingZone:
-            if not _within_budget():
-                continue
-            zone_settings = self.get_zone_lighting(zone)
+            zone_settings = _read(self.get_zone_lighting, zone)
             if zone_settings is not None:
                 lighting[zone] = zone_settings
 
-        motion = self.get_motion_settings() if _within_budget() else None
-        back_paddles = (
-            self.get_all_back_paddle_bindings() if _within_budget() else {}
-        )
-        step_size = self.get_step_size() if _within_budget() else None
+        motion = _read(self.get_motion_settings)
+        step_size = _read(self.get_step_size)
+        paddles: dict[MacroSlot, BackPaddleBinding] = {}
+        for macro_slot in MacroSlot:
+            binding = _read(self.get_back_paddle_binding, macro_slot)
+            if binding is not None:
+                paddles[macro_slot] = binding
 
         if (
             identity_lost
@@ -3949,19 +4525,19 @@ class SettingsService:
             logger.warning(
                 "get_all_settings: controller %s during batch; "
                 "discarding all mixed or stale values",
-                "stopped responding" if self.write_timed_out else "identity changed",
+                "stopped responding" if self.stopped_answering else "identity changed",
             )
             self.last_read_skipped_fields = skipped
             return empty_controller_snapshot()
 
+        self.last_read_skipped_fields = skipped + unanswered
         if skipped:
-            self.last_read_skipped_fields = skipped
             logger.warning(
-                "get_all_settings: batch read budget (%.1fs) exhausted after "
-                "%d of %d reads; remaining fields unread",
-                budget_s,
+                "get_all_settings: stopped after %d of %d reads (budget %.1fs); "
+                "remaining fields unread",
                 issued,
                 issued + skipped,
+                budget_s,
             )
 
         return ControllerSnapshot(
@@ -3977,7 +4553,7 @@ class SettingsService:
             button_bindings=bindings,
             lighting_zones=lighting,
             motion_settings=motion,
-            back_paddle_bindings=back_paddles,
+            back_paddle_bindings=paddles,
             step_size=step_size,
             sensitivity_left_8point=sens_left_8point,
             sensitivity_right_8point=sens_right_8point,
@@ -4062,6 +4638,9 @@ class SettingsService:
 
         open_fn = self._open_read_write_handle if read_write else self._open_write_handle
         handle, err = open_fn(target_path)
+        if handle is not None and not self._is_expected_controller(target_path):
+            self._close_handles([handle], self._close_handle)
+            return _EnsureHandleResult(outcome=SetPollingRateOutcome.DEVICE_NOT_FOUND)
         if not read_write and cached_target_path is not None and handle is None:
             self._latch_identity_change(
                 None,
@@ -4115,9 +4694,8 @@ class SettingsService:
                 close_candidate = handle
                 result = _EnsureHandleResult(outcome=SetPollingRateOutcome.OPEN_FAILED)
             else:
-                if self._target_path is None:
-                    self._target_path = target_path
                 if handle is None:
+                    # Nothing was opened, so this isn't the controller it's bound to.
                     self._last_open_error = err
                     result = _EnsureHandleResult(
                         outcome=SetPollingRateOutcome.OPEN_FAILED,
@@ -4125,6 +4703,8 @@ class SettingsService:
                         error_code=err,
                     )
                 else:
+                    if self._target_path is None:
+                        self._target_path = target_path
                     if read_write:
                         self._read_write_handle = handle
                         self._read_write_generation += 1
@@ -4140,6 +4720,30 @@ class SettingsService:
         if close_candidate is not None:
             self._close_handles([close_candidate], self._close_handle)
         return result
+
+    def _is_expected_controller(self, path: str) -> bool:
+        if self.confirm_controller is None:
+            return True
+        try:
+            if self.confirm_controller(path):
+                return True
+        except Exception:  # noqa: BLE001 - not confirmed, whatever the reason
+            logger.warning("Couldn't confirm which controller this is", exc_info=True)
+        logger.warning("Not connecting: this isn't the controller the app is showing")
+        return False
+
+    def let_go_of_another_controller(self) -> None:
+        """Close a connection from before the app knew which controller to show.
+
+        One that was refused for that reason meanwhile is forgotten too, so the
+        controller on screen can be connected to. Only while nothing is using it.
+        """
+
+        with self._lifecycle_lock:
+            path = self.target_path
+            refused = self.connection_requires_readmission and not self.stopped_answering
+            if refused or (path is not None and not self._is_expected_controller(path)):
+                self.stop()
 
     def _ensure_handle_under_lifecycle(self) -> _EnsureHandleResult:
         return self._ensure_channel_handle_under_lifecycle(read_write=False)
@@ -4205,9 +4809,13 @@ class SettingsService:
         *,
         expected_cat: int,
         expected_selector: Optional[int] = None,
+        expected_part: Optional[int] = None,
         timeout_ms: int = READ_RESPONSE_TIMEOUT_MS,
         min_length: int = 8,
+        profile: Optional[int] = None,
     ) -> bytes:
+        """One answer. ``profile`` asks about another one than the one that's selected."""
+
         if len(query_payload) != HID_FEATURE_REPORT_SIZE:
             raise SettingsServiceError(
                 f"read query must be {HID_FEATURE_REPORT_SIZE} bytes, "
@@ -4223,12 +4831,15 @@ class SettingsService:
         admission = self._ensure_read_write_admission()
         if admission is None:
             raise SettingsServiceError("could not open read+write MI_02 handle")
+        if profile is not None:
+            admission = replace(admission, profile=_validate_profile(profile))
         handle = admission.handle
 
         ok, err, bytes_written = self._write_payload(
             admission,
             query_payload,
             context="read query",
+            asks=True,
         )
         if not ok and err == ERROR_WRITE_TIMEOUT:
             raise ControllerNotAcceptingWritesError(
@@ -4325,11 +4936,17 @@ class SettingsService:
                     f"category mismatch: expected 0x{expected_cat:02x}, "
                     f"got 0x{response[5]:02x}"
                 )
+            elif expected_cat != CATEGORY_INFO and response[6] != admission.profile:
+                last_mismatch = (
+                    f"profile mismatch: expected {admission.profile}, got {response[6]}"
+                )
             elif expected_selector is not None and response[7] != expected_selector:
                 last_mismatch = (
                     f"selector mismatch: expected 0x{expected_selector:02x}, "
                     f"got 0x{response[7]:02x}"
                 )
+            elif expected_part is not None and response[8:9] != bytes([expected_part]):
+                last_mismatch = f"expected part {expected_part}, got {response[8:9].hex()}"
             else:
                 # Keep ACK/stale-frame filtering independent of the requested
                 # category's payload size. Only matching replies reach decode.
@@ -4338,6 +4955,10 @@ class SettingsService:
                         f"read response too short: {len(response)} bytes "
                         f"(need >= {min_length})"
                     )
+                question = _addressed(query_payload, admission.profile)
+                if expected_cat != CATEGORY_INFO:  # Nothing in there is a setting.
+                    self._answers_changed += self._answers.get(question, response) != response
+                self._answers[question] = response
                 return response
             if self._clock() >= deadline:
                 break

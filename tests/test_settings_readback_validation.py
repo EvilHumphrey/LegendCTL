@@ -137,9 +137,9 @@ class TestReadbackValidation(unittest.TestCase):
                     service = _make_service(_Recorder(read_results=frames))
                     with ExitStack() as stack:
                         for getter, result in (
-                            ("supports_8point_sensitivity", False),
+                            ("get_sensitivity_curve_8point", None),
                             ("get_button_binding", None), ("get_zone_lighting", None),
-                            ("get_motion_settings", None), ("get_all_back_paddle_bindings", {}),
+                            ("get_motion_settings", None), ("get_back_paddle_binding", None),
                             ("get_step_size", None),
                         ):
                             stack.enter_context(mock.patch.object(service, getter, return_value=result))

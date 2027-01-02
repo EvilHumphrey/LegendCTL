@@ -1,6 +1,9 @@
 @font-face { font-family: Inter; font-weight: 400; src: url(fonts/inter-Regular.woff2) }
 @font-face { font-family: Inter; font-weight: 600; src: url(fonts/inter-SemiBold.woff2) }
-:root { --bg: #fff; --side: #f3f3f5; --ink: #1a1b1e; --dim: #63666d; --line: #e4e5e8; --ctl: #ececef; --track: #d9dade; --acc: #0a6cff; --gut: 32px }
+:root { color-scheme: light; --bg: #fff; --side: #f3f3f5; --ink: #1a1b1e; --dim: #63666d; --off: #9a9da4; --line: #e4e5e8; --ctl: #ececef; --over: #e2e2e6; --track: #d9dade; --edge: #c9cbd1;
+  --acc: #0a6cff; --acc2: #005ce6; --link: #0a6cff; --lift: #fff; --chip: #dcdde1; --sky: linear-gradient(#f7f7f8, #ebecee); --gut: 32px }
+:root[data-theme=dark] { color-scheme: dark; --bg: #151619; --side: #1d1e22; --ink: #ececef; --dim: #a0a3ab; --off: #6d7078; --line: #2a2b30; --ctl: #2a2b30; --over: #36383e; --track: #43454c; --edge: #4a4c54;
+  --acc: #1b68f5; --acc2: #1257d6; --link: #6ea5ff; --lift: #4a4c54; --chip: #2f3136; --sky: linear-gradient(#23252a, #17181b) }
 * { box-sizing: border-box }
 [hidden] { display: none !important }
 html, body { height: 100% }
@@ -9,29 +12,34 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
 :focus-visible { outline: 2px solid var(--acc); outline-offset: 2px }
 h1:focus { outline: none }
 h1, p { margin: 0 }
-a { color: var(--acc) }
+a { color: var(--link) }
 .dim { color: var(--dim) }
+/* Only seen when the page that should replace it never starts. */
+.slow { animation: slow 0s 4s both }
+@keyframes slow { from { opacity: 0 } }
 .about { padding-top: 14px }
 .sm { font-size: 13px; line-height: 18px }
 
 nav { background: var(--side); padding: 14px 10px; display: flex; flex-direction: column; gap: 2px }
 nav strong { font-weight: 600; padding: 0 10px 14px }
 nav button { display: flex; gap: 11px; align-items: center; padding: 7px 10px; border-radius: 7px }
-nav button:disabled { color: #9a9da4; cursor: default }
-nav button:not(:disabled):hover { background: #e7e7ea }
+nav button:disabled { color: var(--off); cursor: default }
+nav button:not(:disabled):hover { background: var(--over) }
 nav [aria-current=page] { background: var(--acc) !important; color: #fff }
 nav svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; flex: none }
 
 main { display: flex; flex-direction: column; min-width: 0; height: 100vh }
-#hero { position: relative; height: 41vh; min-height: 200px; max-height: 380px; flex: none; background: linear-gradient(#f7f7f8, #ebecee); overflow: hidden }
+#hero { position: relative; height: 41vh; min-height: 200px; max-height: 380px; flex: none; background: var(--sky); overflow: hidden }
 #hero canvas { position: absolute; inset: 0; display: block }
 #head { position: absolute; left: var(--gut); right: var(--gut); bottom: 18px; display: flex; align-items: center; gap: 18px }
 #title { font-size: 30px; line-height: 36px; font-weight: 600; letter-spacing: -.025em }
-#side { width: 150px; background: #dcdde1 }
-#which { margin-left: auto; background: #dcdde1 }
+#side { width: 150px; background: var(--chip) }
+#which { margin-left: auto; background: var(--chip) }
+#theme { position: absolute; top: 14px; right: var(--gut); display: flex; align-items: center; gap: 7px; color: var(--dim); cursor: pointer }
+#theme svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round }
 .seg { display: flex; border-radius: 8px; padding: 2px }
 .seg button { flex: 1; text-align: center; white-space: nowrap; padding: 4px 8px; border-radius: 6px }
-.seg [aria-pressed=true] { background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .18) }
+.seg [aria-pressed=true] { background: var(--lift); box-shadow: 0 1px 3px rgba(0, 0, 0, .18) }
 
 #page { flex: 1; overflow: auto; scrollbar-width: thin; padding: 6px var(--gut) 20px }
 #page > * { max-width: 860px }
@@ -46,8 +54,12 @@ main { display: flex; flex-direction: column; min-width: 0; height: 100vh }
 input[type=range] { appearance: none; width: 100%; height: 24px; margin: 0; background: none; cursor: pointer }
 input[type=range]::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: linear-gradient(90deg, var(--acc) var(--v), var(--track) var(--v)) }
 input[type=range]::-webkit-slider-thumb { appearance: none; width: 20px; height: 20px; margin-top: -8px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .28), 0 0 0 .5px rgba(0, 0, 0, .14) }
-.text { font: inherit; color: inherit; background: var(--bg); border: 1px solid #c9cbd1; border-radius: 7px; padding: 5px 10px; width: 100%; min-width: 0; max-width: 260px }
-[data-more] { width: 74px }
+.text { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--edge); border-radius: 7px; padding: 5px 10px; width: 100%; min-width: 0; max-width: 260px }
+details { position: relative; flex: none }
+summary { list-style: none; cursor: pointer }
+details > div { scroll-margin: 12px; position: absolute; right: 0; top: calc(100% + 4px); z-index: 1; display: grid; padding: 4px; border-radius: 9px; background: var(--bg); box-shadow: 0 4px 18px rgba(0, 0, 0, .18), 0 0 0 1px var(--line) }
+details button { padding: 7px 12px; border-radius: 6px; white-space: nowrap }
+details button:hover { background: var(--side) }
 select { font: inherit; color: inherit; background: var(--ctl); border: 0; border-radius: 7px; padding: 5px 8px; cursor: pointer }
 .seg { background: var(--ctl) }
 input[role=switch] { appearance: none; width: 40px; height: 24px; margin: 0; border-radius: 12px; background: var(--track); cursor: pointer; vertical-align: middle; position: relative; transition: background .15s }
@@ -59,7 +71,7 @@ input[type=color]::-webkit-color-swatch-wrapper { padding: 0 }
 input[type=color]::-webkit-color-swatch { border: 0; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .16) }
 .pair { display: flex; gap: 12px; align-items: center; justify-content: flex-end }
 .curve { display: block; width: 100%; height: auto; overflow: visible; touch-action: none; margin-bottom: 10px }
-.curve circle { fill: #fff; stroke: var(--acc); stroke-width: 2.5; cursor: ns-resize }
+.curve circle { fill: var(--bg); stroke: var(--acc); stroke-width: 2.5; cursor: ns-resize }
 .curve circle:focus-visible { outline: none; fill: var(--acc) }
 h2 { font-size: 15px; font-weight: 600; margin: 16px 0 4px }
 .keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); column-gap: 32px }
@@ -67,16 +79,13 @@ h2 { font-size: 15px; font-weight: 600; margin: 16px 0 4px }
 .keys select { width: 96px; flex: none }
 .keys > div { align-items: center; display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--line) }
 
-.extra { display: grid; grid-template-columns: minmax(0, 1fr) auto 168px; gap: 2px 20px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line) }
+.extra { display: grid; grid-template-columns: minmax(0, 1fr) 168px; gap: 2px 20px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line) }
 .extra > select { width: 100% }
 .says { display: block; grid-column: 1 / -1 }
 .says:empty { display: none }
-.times { display: flex; gap: 14px }
-.times label { display: flex; gap: 6px; align-items: center; color: var(--dim) }
-input[type=number] { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid #c9cbd1; border-radius: 7px; padding: 4px 6px; width: 64px }
 .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 8px }
 .card { display: grid; gap: 2px; align-content: start; padding: 10px 12px 12px; border-radius: 10px; background: var(--side) }
-.card:hover { background: #ebebee }
+.card:hover { background: var(--over) }
 .card b { font-weight: 600 }
 .card[aria-pressed=true] { box-shadow: inset 0 0 0 2px var(--acc) }
 .tag { min-height: 18px; display: flex; align-items: center; gap: 6px }
@@ -84,20 +93,33 @@ input[type=number] { font: inherit; color: var(--ink); background: var(--bg); bo
 .using { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 32px; margin: 12px 0 8px }
 
 .btn { background: var(--ctl); border-radius: 7px; padding: 6px 14px; white-space: nowrap; overflow-wrap: normal; flex: none }
-.btn:hover { background: #e2e2e6 }
+.btn:hover { background: var(--over) }
 .btn:disabled { color: var(--dim); cursor: default }
 .go { background: var(--acc); color: #fff }
-.go:hover { background: #005ce6 }
+.go:hover { background: var(--acc2) }
+.go:disabled { background: var(--ctl) }
 .intro { padding-top: 18px; display: grid; gap: 14px; justify-items: start; font-size: 15px; line-height: 23px }
 .intro p { max-width: 62ch }
+#kept:empty { display: none }
 .intro .bar { width: 322px; max-width: 100% }
 footer { min-height: 52px; flex: none; border-top: 1px solid var(--line); display: flex; align-items: center; gap: 10px; padding: 8px var(--gut); color: var(--dim) }
-#note { margin-right: auto; min-width: 0; overflow-wrap: anywhere }
+#note { margin-right: auto; min-width: 0; max-height: 108px; overflow: auto; overflow-wrap: anywhere }
 
-footer .btn:not(.go) { color: var(--ink) }
-footer .btn:disabled { opacity: .55 }
+footer .btn:not(.go, :disabled) { color: var(--ink) }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important } }
+/* Windows picks the colors itself, and leaves out backgrounds and shadows. */
+@media (forced-colors: active) {
+  input[role=switch] { appearance: auto; width: 20px; height: 20px }
+  input[role=switch]::after { content: none }
+  input[type=range] { accent-color: auto; appearance: auto }
+  input[type=range]::-webkit-slider-thumb { background: ButtonText; forced-color-adjust: none }
+  .seg [aria-pressed=true], .card[aria-pressed=true], nav [aria-current=page] { outline: 2px solid Highlight; outline-offset: -2px }
+  :is(.seg, .card, nav) :focus-visible, .card:focus-visible { outline: 3px dashed ButtonText; outline-offset: -3px }
+}
+@media (max-width: 860px) {
+  #theme { top: 8px; right: 8px; padding: 5px 10px; border-radius: 99px; background: var(--chip) } /* The controller is right behind it. */
+}
 @media (max-width: 720px) {
   :root { --gut: 18px }
   body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) }
@@ -107,10 +129,11 @@ footer .btn:disabled { opacity: .55 }
   #hero { height: 34vh }
   #head { bottom: 11px; justify-content: space-between }
   #title { font-size: 24px; line-height: 30px }
+  footer { flex-wrap: wrap }
+  #note { flex: 1 0 100% }
   .row.tall { grid-template-columns: minmax(0, 1fr) !important }
   .cards { grid-template-columns: repeat(2, minmax(0, 1fr)) }
   .extra { grid-template-columns: minmax(0, 1fr) 150px }
-  .times { grid-row: 2; grid-column: 1 / -1 }
   #head { gap: 8px }
   #side { width: 116px }
   .seg button { padding: 4px 6px }

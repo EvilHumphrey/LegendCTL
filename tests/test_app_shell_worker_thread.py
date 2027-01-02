@@ -14,7 +14,7 @@ Coverage map (worker-thread phase 1):
   buttons disabled for the duration and re-enabled on completion.
 - W4 — a raising job propagates through on_done into today's failure handling.
 - W5 — ``_tick`` is the drain point.
-- Nested composition — a threaded profile apply runs its post-apply read
+- Nested composition — a threaded Apply runs its post-apply read
   inline on the same worker (one busy window) and both on_done halves drain
   in order.
 
@@ -40,17 +40,15 @@ from zd_app.storage.restore_point_models import (
     RestoreResult,
     RestoreResultLabel,
 )
-from tests.r2_shell_test_helpers import empty_snapshot
+from tests.r2_shell_test_helpers import assert_refused, empty_snapshot
 from zd_app import i18n
-from zd_app.models import AppSettings, DeviceState, WrapperProfile
+from zd_app.models import AppSettings, DeviceState
 from zd_app.services.settings_apply_coordinator import ApplyFailure, ApplyResult
 from zd_app.services.restore_point_service import (
     ControllerPresenceChangedError,
     RestorePointService,
 )
 from zd_app.services.settings_service import (
-    BackPaddleBinding,
-    MacroSlot,
     PollingRate,
     SetBackPaddleBindingOutcome,
     SetPollingRateOutcome,
@@ -65,6 +63,7 @@ from zd_app.ui.app_shell import (
     AppShell,
     threaded_hid_executor,
 )
+from zd_app.ui.pages import frame
 from zd_app.ui.screens import restore_points as rp_screen
 
 
@@ -107,20 +106,16 @@ def _make_shell(
     restore_point_service=None,
 ) -> AppShell:
     settings_store = MagicMock()
-    settings_store.load.return_value = AppSettings()
+    # No window here to repaint, whatever colors Windows uses.
+    settings_store.load.return_value = AppSettings(colors="dark")
     device_service = MagicMock()
     device_service.state = DeviceState()
     device_service.recent_events.return_value = []
     device_service.summary_source_summary.return_value = "Not verified"
-    device_service.last_read_duration_ms = None
-    device_service.last_write_duration_ms = None
-    profile_service = MagicMock()
-    profile_service.pending_changes_count.return_value = 0
     wrapper_profile_store = MagicMock()
     wrapper_profile_store.list_profiles.return_value = []
     shell = AppShell(
         device_service=device_service,
-        profile_service=profile_service,
         diagnostics_service=MagicMock(),
         settings_store=settings_store,
         settings_service=settings_service,
@@ -138,304 +133,25 @@ def _make_shell(
     return shell
 
 
-class LastBackPaddleBindingsThreadSafetyTests(unittest.TestCase):
-    """P2f: ``_last_back_paddle_bindings`` is read/copied on the HID worker
-    thread (read job) and mutated on the render thread (Save As /
-    _remember_back_paddle_binding). The lock serializes those so a concurrent
-    in-place write can't tear a cache copy. (CPython's GIL makes ``dict()``
-    atomic, so this exercises the locked paths and guards against a future
-    refactor — or a free-threaded build — where the race would become real.)"""
+def _edit(shell, **edits) -> None:
+    """Change settings on the page, which had other values for them."""
 
-    def test_concurrent_cache_access_raises_nothing(self) -> None:
-        shell = _make_shell()
-        snap = empty_snapshot()  # empty back_paddle_bindings -> copy-from-cache path
-        # Seed the cache so readers take the copy path, not the early return.
-        shell._remember_back_paddle_binding(MacroSlot.M1, BackPaddleBinding(None))
-        errors: list[BaseException] = []
-
-        def reader() -> None:
-            for _ in range(3000):
-                try:
-                    shell._with_last_back_paddle_bindings(snap)
-                except BaseException as exc:  # noqa: BLE001
-                    errors.append(exc)
-
-        def writer(base: int) -> None:
-            for i in range(3000):
-                try:
-                    shell._remember_back_paddle_binding(
-                        MacroSlot((base + i) % len(MacroSlot)), BackPaddleBinding(None)
-                    )
-                except BaseException as exc:  # noqa: BLE001
-                    errors.append(exc)
-
-        threads = [threading.Thread(target=reader) for _ in range(4)]
-        threads += [threading.Thread(target=writer, args=(b,)) for b in range(4)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=_GATE_TIMEOUT_S)
-
-        self.assertEqual(errors, [])
-        self.assertFalse(any(thread.is_alive() for thread in threads))
-
-    def test_lock_is_held_during_cache_methods(self) -> None:
-        # The cache methods must actually take the lock (guards against a future
-        # edit that drops the guard).
-        shell = _make_shell()
-        snap = empty_snapshot()
-        observed: list[bool] = []
-        real_lock = shell._last_back_paddle_bindings_lock
-
-        class _ObservingLock:
-            def __enter__(self):
-                observed.append(True)
-                return real_lock.__enter__()
-
-            def __exit__(self, *args):
-                return real_lock.__exit__(*args)
-
-        shell._last_back_paddle_bindings_lock = _ObservingLock()
-        shell._with_last_back_paddle_bindings(snap)
-        shell._remember_back_paddle_binding(MacroSlot.M1, BackPaddleBinding(None))
-        self.assertEqual(len(observed), 2)
-
-    def test_snapshot_writes_serialized_under_lock(self) -> None:
-        """P4 [D1]: ``last_controller_snapshot`` is written from BOTH threads —
-        the render thread (refresh on_done / Save-As, now via
-        ``_set_last_controller_snapshot``) and the HID worker thread
-        (``_remember_back_paddle_binding``'s read-modify-write of the back-paddle
-        bindings). Both writes must happen while the back-paddle lock is held by
-        the writing thread, so the RMW is atomic against a plain overwrite and
-        neither update is lost.
-
-        Two real threads sharing a barrier hammer both write paths. A lock
-        wrapper records which thread currently holds it; an instrumented
-        ``__setattr__`` flags any ``last_controller_snapshot`` write made by a
-        thread that does NOT hold the lock. The race itself is GIL-timing
-        dependent (a stale read-modify-write rarely interleaves under natural
-        scheduling, and the rememberer's own reads stay monotonic because it
-        preserves-then-reads), so we assert the lock discipline that *prevents*
-        the lost update instead — which fails deterministically on base, where
-        the RMW snapshot write and the site overwrites run unlocked."""
-
-        shell = _make_shell()
-        real_lock = shell._last_back_paddle_bindings_lock
-
-        class _HolderLock:
-            """Wraps the real lock and records the holding thread's ident."""
-
-            def __init__(self) -> None:
-                self.holder: int | None = None
-
-            def __enter__(self):
-                real_lock.__enter__()
-                self.holder = threading.get_ident()
-                return self
-
-            def __exit__(self, *args):
-                self.holder = None
-                return real_lock.__exit__(*args)
-
-        holder_lock = _HolderLock()
-        violations: list[str] = []
-
-        class _TrackingShell(shell.__class__):
-            def __setattr__(self, name, value):
-                if name == "last_controller_snapshot":
-                    lock = self.__dict__.get("_last_back_paddle_bindings_lock")
-                    if (
-                        lock is not None
-                        and getattr(lock, "holder", None) != threading.get_ident()
-                    ):
-                        violations.append(name)
-                super().__setattr__(name, value)
-
-        shell.__class__ = _TrackingShell
-        shell._last_back_paddle_bindings_lock = holder_lock
-        shell._set_last_controller_snapshot(empty_snapshot(step_size=0))
-
-        iterations = 2000
-        errors: list[BaseException] = []
-        barrier = threading.Barrier(2)
-
-        def setter() -> None:
-            try:
-                barrier.wait(timeout=_GATE_TIMEOUT_S)
-                for i in range(1, iterations + 1):
-                    shell._set_last_controller_snapshot(empty_snapshot(step_size=i))
-            except BaseException as exc:  # noqa: BLE001
-                errors.append(exc)
-
-        def rememberer() -> None:
-            try:
-                barrier.wait(timeout=_GATE_TIMEOUT_S)
-                for _ in range(iterations):
-                    shell._remember_back_paddle_binding(
-                        MacroSlot.M1, BackPaddleBinding(None)
-                    )
-            except BaseException as exc:  # noqa: BLE001
-                errors.append(exc)
-
-        threads = [
-            threading.Thread(target=setter),
-            threading.Thread(target=rememberer),
-        ]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=_GATE_TIMEOUT_S * 4)
-
-        self.assertEqual(errors, [])
-        self.assertFalse(any(thread.is_alive() for thread in threads))
-        self.assertEqual(
-            violations,
-            [],
-            f"{len(violations)} last_controller_snapshot writes made without the "
-            f"back-paddle lock held (lost-update race)",
-        )
+    read = {
+        "polling_rate": PollingRate.HZ_1000,
+        "vibration": VibrationSettings(0, 0, 0, 0, TriggerVibrationMode.NATIVE),
+        "step_size": 1,
+    }
+    shell._take_read(empty_snapshot(**read), shell._controller_presence_key()[2])
+    for name, value in edits.items():
+        shell.draft.put(name, value)
 
 
-class BackPaddleSaveAsMergeStoreGapTests(unittest.TestCase):
-    """P2 (round-3): the Save-As back-paddle merge->store sequence is two
-    SEPARATELY-locked ops — ``_with_last_back_paddle_bindings`` (merge cache into
-    the snapshot) then ``_set_last_controller_snapshot`` (store it). A
-    worker-thread ``_remember_back_paddle_binding`` (the apply-coordinator's
-    ``on_back_paddle_apply``) landing in the gap added its paddle to the cache
-    and to ``last_controller_snapshot`` under the lock, but the store then
-    overwrote ``last_controller_snapshot`` with a snapshot built BEFORE that
-    paddle existed — the just-added paddle was lost. The store now folds the
-    current cache back in, so the concurrently-added paddle survives.
+def _send(shell, snapshot) -> None:
+    """The second half of Apply, after the restore point was saved."""
 
-    Round-4 follow-up: memory was correct after the round-3 fix, but Save-As still
-    built the saved *profile* from its pre-store local snapshot, so the racing
-    paddle reached ``last_controller_snapshot`` yet was dropped from the file on
-    disk. ``_set_last_controller_snapshot`` now returns the folded snapshot and
-    Save-As persists that, so the binding lands in the saved profile too.
-    """
-
-    def test_save_as_keeps_paddle_set_in_merge_store_gap(self) -> None:
-        from zd_app.services.settings_service import ControllerButtonTarget
-
-        shell = _make_shell()
-        m1, a = MacroSlot.M1, BackPaddleBinding(ControllerButtonTarget.X)
-        m2, b = MacroSlot.M2, BackPaddleBinding(ControllerButtonTarget.Y)
-
-        # State right before a Save-As: the live snapshot carries no back-paddle
-        # bindings yet, but the cache holds {M1: A} (so the merge will fold it
-        # into the snapshot the store receives).
-        shell.last_controller_snapshot = empty_snapshot(back_paddle_bindings={})
-        shell._last_back_paddle_bindings = {m1: a}
-
-        # Simulate the worker callback (M2 -> B) landing in the merge->store gap:
-        # patch the store so its FIRST invocation fires the rememberer once, then
-        # delegates to the real store. On base the real store overwrites with the
-        # pre-merge snapshot and M2 is lost; after the fix the store folds the
-        # cache (now {M1: A, M2: B}) back in.
-        real_set = shell._set_last_controller_snapshot
-        fired = {"once": False}
-
-        def set_with_injected_worker(snap):
-            if not fired["once"]:
-                fired["once"] = True
-                shell._remember_back_paddle_binding(m2, b)
-            return real_set(snap)
-
-        shell._set_last_controller_snapshot = set_with_injected_worker
-
-        shell.save_current_as_named_wrapper_profile("Race")
-
-        # The profile saved by THIS Save-As (the one the worker raced) must itself
-        # carry M2: Save-As builds the profile from the snapshot the store folded
-        # the late paddle into, not its stale pre-store local. Fail-on-base: the
-        # "Race" profile persisted only {M1}, dropping M2 even though memory kept it.
-        race_profile = shell.wrapper_profile_store.save.call_args.args[0]
-        self.assertEqual(
-            race_profile.snapshot.back_paddle_bindings,
-            {m1: a, m2: b},
-            "Save-As must persist a back-paddle that landed in the merge->store gap",
-        )
-
-        # In-memory snapshot must carry BOTH paddles (fail-on-base: M2 dropped).
-        self.assertEqual(
-            shell.last_controller_snapshot.back_paddle_bindings,
-            {m1: a, m2: b},
-        )
-
-        # And a follow-up Save-As (no injection) persists M2 to the stored
-        # profile — confirming the binding is durably recovered, not just present
-        # transiently.
-        shell._set_last_controller_snapshot = real_set
-        shell.save_current_as_named_wrapper_profile("Follow")
-        saved_profile = shell.wrapper_profile_store.save.call_args.args[0]
-        self.assertEqual(saved_profile.snapshot.back_paddle_bindings.get(m2), b)
-
-
-class BackPaddleReadOnDoneMergeStoreGapTests(unittest.TestCase):
-    """P2 (round-4 symmetry): the refresh read-on-done store site is the twin of
-    the Save-As one. The round-3 fix made ``_set_last_controller_snapshot`` fold
-    a racing back-paddle back into memory; the round-4 fix made Save-As *persist*
-    the folded snapshot rather than its pre-store local. This store site was left
-    hydrating the UI from its pre-fold local: a worker-thread
-    ``_remember_back_paddle_binding`` (the apply-coordinator's
-    ``on_back_paddle_apply``) landing in the merge->store gap reached
-    ``last_controller_snapshot`` but NOT the on_done local, so the just-added
-    paddle was absent from the hydrated back-paddle combo until the next refresh.
-    on_done now captures the store's return and hydrates from THAT.
-
-    Fail-on-base: the back-paddle hydration received the pre-fold local (only
-    ``{M1}``), dropping the racing ``M2`` from the rendered combo; after the fix
-    it receives the folded ``{M1, M2}``. (``missing`` is unaffected — the fold
-    only adds back-paddle bindings, which the hydrate consumes without
-    contributing to the readable-field set.)
-    """
-
-    def test_read_on_done_hydrates_paddle_set_in_merge_store_gap(self) -> None:
-        from zd_app.services.settings_service import ControllerButtonTarget
-
-        shell = _make_shell()
-        m1, a = MacroSlot.M1, BackPaddleBinding(ControllerButtonTarget.X)
-        m2, b = MacroSlot.M2, BackPaddleBinding(ControllerButtonTarget.Y)
-
-        # State the on_done half receives: the snapshot the job produced already
-        # carries {M1: A} (the job folded the cache in), and the cache matches.
-        snapshot = empty_snapshot(back_paddle_bindings={m1: a})
-        shell.last_controller_snapshot = snapshot
-        shell._last_back_paddle_bindings = {m1: a}
-
-        # Capture exactly which bindings the back-paddle hydration leaf is handed.
-        hydrated: dict = {}
-
-        def record_back_paddle(bindings):
-            hydrated["bindings"] = dict(bindings or {})
-
-        shell._hydrate_back_paddle_bindings = record_back_paddle
-
-        # Inject the worker callback (M2 -> B) into the merge->store gap: the
-        # store's FIRST invocation fires the rememberer once, then delegates to
-        # the real store (which folds the now-{M1,M2} cache back in).
-        real_set = shell._set_last_controller_snapshot
-        fired = {"once": False}
-
-        def set_with_injected_worker(snap):
-            if not fired["once"]:
-                fired["once"] = True
-                shell._remember_back_paddle_binding(m2, b)
-            return real_set(snap)
-
-        shell._set_last_controller_snapshot = set_with_injected_worker
-
-        _capture_widget_state(
-            lambda: shell._refresh_read_on_done((snapshot, None), include_device=True)
-        )
-
-        # The back-paddle combo hydrated from the folded snapshot, so the late M2
-        # is present. Fail-on-base: only {M1} (the pre-fold local) reached hydrate.
-        self.assertEqual(hydrated["bindings"], {m1: a, m2: b})
-        # And memory carries both as well (true since round-3; invariant guard).
-        self.assertEqual(
-            shell.last_controller_snapshot.back_paddle_bindings, {m1: a, m2: b}
-        )
+    shell._send_changes(
+        snapshot, shell._controller_presence_key(), shell._controller_presence_generation
+    )
 
 
 def _capture_widget_state(callback, *, patch_delete: bool = True):
@@ -527,7 +243,7 @@ class _GatedService:
         self._pass_gate(self._gate_write)
         return SimpleNamespace(outcome=SetVibrationOutcome.OK, error_code=None)
 
-    def set_back_paddle_binding(self, slot, target):
+    def set_back_paddle_binding(self, slot, binding):
         self.write_calls += 1
         self._pass_gate(self._gate_write)
         return SimpleNamespace(
@@ -560,7 +276,6 @@ class _StubRestoreService:
         self.release = threading.Event()
         self.restore_calls = 0
         self.last_prepared = None
-        self.last_acknowledgement = None
         self.last_identity_acknowledgement = None
 
     def restore(
@@ -568,7 +283,6 @@ class _StubRestoreService:
         prepared: PreparedRestore,
         *,
         acknowledge_identity_unknown: bool = False,
-        acknowledge_write_only_paddles: bool = False,
         presence_guard=None,
     ):
         if not isinstance(prepared, PreparedRestore):
@@ -578,7 +292,6 @@ class _StubRestoreService:
         self.last_identity_acknowledgement = acknowledge_identity_unknown
         self.restore_calls += 1
         self.last_prepared = prepared
-        self.last_acknowledgement = acknowledge_write_only_paddles
         if self._gate:
             self.started.set()
             if not self.release.wait(timeout=_GATE_TIMEOUT_S):
@@ -645,15 +358,16 @@ class SyncDefaultBehaviorTests(unittest.TestCase):
         service = _GatedService(snapshot)
         shell = _make_shell(service)
 
-        values, _ = _capture_widget_state(shell.refresh_from_controller)
+        _capture_widget_state(shell.refresh_from_controller)
 
         self.assertEqual(service.read_calls, 1)
         self.assertIs(shell.last_controller_snapshot, snapshot)
         self.assertIsNotNone(shell.last_snapshot_ts)
         self.assertFalse(shell._hid_job_in_flight)
         self.assertTrue(shell._hid_job_completions.empty())
-        # Status text landed during the call (inline on_done), not later.
-        self.assertIn("footer_status_text", values)
+        # The page has it and its status landed during the call, not later.
+        self.assertIs(shell.draft.read, snapshot)
+        self.assertIn("Read failed for: ", shell.last_snapshot_status)
 
     def test_refresh_failure_runs_inline_failure_handling(self) -> None:
         exc = SettingsServiceError("read exploded")
@@ -676,11 +390,7 @@ class SyncDefaultBehaviorTests(unittest.TestCase):
         shell = _make_shell(service)
 
         with patch("zd_app.ui.app_shell.time.sleep"):
-            _capture_widget_state(
-                lambda: shell._apply_wrapper_profile_snapshot(
-                    "profile-w1", snapshot, include_device=True
-                )
-            )
+            _capture_widget_state(lambda: _send(shell, snapshot))
 
         self.assertEqual(service.write_calls, 1)
         self.assertEqual(service.read_calls, 1)  # post-apply read ran
@@ -829,11 +539,9 @@ class ThreadedExecutorLifecycleTests(unittest.TestCase):
         )
         recovery = i18n.t("restore_points.confirm.connection_expired")
         self.assertEqual(state.status_text, expected + "\n" + recovery if writes_started else recovery)
-        if writes_started:
-            shell.device_service.record_apply_result.assert_called_once_with(False, expected)
-        else:
-            shell.device_service.record_apply_result.assert_not_called()
-            shell.device_service.log_event.assert_called_with(expected)
+        # The one that's connected now wasn't written to.
+        shell.device_service.record_apply_result.assert_not_called()
+        shell.device_service.log_event.assert_called_with(expected)
 
     def test_restore_swap_before_write_uses_nothing_applied_copy(self) -> None:
         self._assert_restore_swap_copy(writes_started=False)
@@ -850,7 +558,7 @@ class ThreadedExecutorLifecycleTests(unittest.TestCase):
             )
             failure = ApplyFailure("vibration", "write failed", True, retry_fn=MagicMock())
             for start in (
-                lambda shell: shell._apply_wrapper_profile_snapshot("Apex", empty_snapshot()),
+                lambda shell: _send(shell, empty_snapshot()),
                 lambda shell: shell._retry_failed_settings([failure]),
             ):
                 shell = _make_shell(MagicMock())
@@ -866,13 +574,10 @@ class ThreadedExecutorLifecycleTests(unittest.TestCase):
                 with patch("zd_app.ui.app_shell.time.sleep"):
                     _capture_widget_state(lambda: start(shell))
                 service = shell.device_service
-                if sent:
-                    service.record_apply_result.assert_called_once_with(
-                        False, i18n.t("apply.device_changed_after_write")
-                    )
-                else:
-                    service.record_apply_result.assert_not_called()
-                    service.log_event.assert_called_with(i18n.t("apply.device_changed"))
+                service.record_apply_result.assert_not_called()
+                service.log_event.assert_called_with(
+                    i18n.t("apply.device_changed_after_write" if sent else "apply.device_changed")
+                )
 
     def test_a_swap_before_the_result_of_a_restore_that_wrote_nothing_is_shown(self) -> None:
         service = _TokenAwareStubRestoreService(writes_started=False)
@@ -922,8 +627,7 @@ class BusyRefusalTests(unittest.TestCase):
         busy_banner = i18n.t(
             "apply.status.failure_prefix", message=i18n.t("apply.busy")
         )
-        self.assertEqual(values["footer_status_text"], busy_banner)
-        self.assertEqual(values["settings_v2_status_text"], busy_banner)
+        self.assertEqual(values[frame.NOTE_TAG], busy_banner)
 
         service.release.set()
         _drain_queued_completions(shell, 1)
@@ -932,18 +636,21 @@ class BusyRefusalTests(unittest.TestCase):
 
     def test_apply_refused_while_busy_writes_nothing(self) -> None:
         shell, service = self._gated_busy_shell()
+        capture = shell.restore_point_service = MagicMock()
+        shell._capture_first_readable_connect = lambda **_kwargs: None
+        _set_connected_identity(shell, "zd-unit-a")
+        _edit(shell, polling_rate=PollingRate.HZ_8000)
         _capture_widget_state(shell.refresh_from_controller)
         self.assertTrue(service.started.wait(_GATE_TIMEOUT_S))
 
+        _capture_widget_state(shell.apply_changes)
         _capture_widget_state(
-            lambda: shell._apply_wrapper_profile_snapshot(
-                "profile-w3",
-                empty_snapshot(polling_rate=PollingRate.HZ_8000),
-                include_device=True,
-            )
+            lambda: _send(shell, empty_snapshot(polling_rate=PollingRate.HZ_8000))
         )
 
+        capture.capture.assert_not_called()
         self.assertEqual(service.write_calls, 0)
+        self.assertEqual(len(shell.draft.changes()), 1)
         shell.device_service.record_apply_result.assert_not_called()
 
         service.release.set()
@@ -980,11 +687,11 @@ class BusyRefusalTests(unittest.TestCase):
         service.release.set()
         _drain_queued_completions(shell, 1)
         _, drain_config = _capture_widget_state(shell._drain_hid_job_completions)
-        # This fixture only reads polling rate. Narrow Apply controls stay
-        # disabled until their own settings have been read successfully.
-        unread_apply_tags = {"controller_apply_deadzones", "controller_apply_step_size"}
+        # Restore stays disabled until everything about one is ticked.
         for tag in _HID_FLOW_BUTTON_TAGS:
-            self.assertIs(drain_config[tag]["enabled"], tag not in unread_apply_tags, tag)
+            self.assertIs(
+                drain_config[tag]["enabled"], tag != rp_screen.TAG_CONFIRM_RESTORE_BUTTON, tag
+            )
 
     def test_hydration_request_deferred_not_consumed_while_busy(self) -> None:
         shell, service = self._gated_busy_shell()
@@ -1015,13 +722,14 @@ class ThreadedFailurePropagationTests(unittest.TestCase):
         exc = SettingsServiceError("read exploded mid-job")
         service = _GatedService(empty_snapshot(), gate_read=True, read_raises=exc)
         shell = _make_shell(service, hid_executor=threaded_hid_executor)
+        _set_connected_identity(shell, "zd-unit-a")
 
         shell.refresh_from_controller()
         self.assertTrue(service.started.wait(_GATE_TIMEOUT_S))
         service.release.set()
 
         _drain_queued_completions(shell, 1)
-        values, _ = _capture_widget_state(shell._drain_hid_job_completions)
+        _capture_widget_state(shell._drain_hid_job_completions)
 
         self.assertFalse(shell._hid_job_in_flight)
         self.assertIsNone(shell.last_controller_snapshot)
@@ -1029,7 +737,9 @@ class ThreadedFailurePropagationTests(unittest.TestCase):
             shell.last_snapshot_status,
             i18n.t("apply.read.failed", reason=service.raised),
         )
-        self.assertIn("read exploded mid-job", values["settings_v2_status_text"])
+        _title, why, can_read_again = shell.why_nothing()
+        self.assertIn("read exploded mid-job", why)
+        self.assertTrue(can_read_again)
         shell.device_service.log_i18n_event.assert_called_with(
             "log.snapshot.refresh_failed", reason=service.raised
         )
@@ -1098,11 +808,7 @@ class ThreadedApplyCompositionTests(unittest.TestCase):
         shell._dpg_context_ready = True
 
         with patch("zd_app.ui.app_shell.time.sleep"):
-            _capture_widget_state(
-                lambda: shell._apply_wrapper_profile_snapshot(
-                    "profile-nested", snapshot, include_device=True
-                )
-            )
+            _capture_widget_state(lambda: _send(shell, snapshot))
             self.assertTrue(service.started.wait(_GATE_TIMEOUT_S))
             self.assertTrue(shell._hid_job_in_flight)
             self.assertEqual(service.read_calls, 0)
@@ -1122,9 +828,8 @@ class ThreadedApplyCompositionTests(unittest.TestCase):
         self.assertIs(shell.last_controller_snapshot, snapshot)
         recorded = shell.device_service.record_apply_result.call_args
         self.assertIs(recorded.args[0], True)
-        # The apply banner is the final footer text (read status drained
-        # first, then the banner took the apply-active hold).
-        self.assertTrue(values["footer_status_text"].startswith("OK"))
+        # The result is what stays there, not that it was read after.
+        self.assertTrue(values[frame.NOTE_TAG].startswith(i18n.t("apply.changes.sent", n=1)))
 
 
 class ApplyOriginPresenceBindingTests(unittest.TestCase):
@@ -1141,7 +846,6 @@ class ApplyOriginPresenceBindingTests(unittest.TestCase):
         _set_connected_identity(shell, "zd-unit-a")
         shell._attach_profile_apply_readback_verification = MagicMock(return_value=False)
         shell.refresh_from_controller = MagicMock()
-        shell._record_last_applied_safe = MagicMock()
         shell._record_wear_event = MagicMock()
 
         with patch("zd_app.ui.app_shell.time.sleep"), patch(
@@ -1149,24 +853,17 @@ class ApplyOriginPresenceBindingTests(unittest.TestCase):
         ), patch(
             "zd_app.ui.app_shell.dpg.does_item_exist", return_value=False
         ):
-            _capture_widget_state(
-                lambda: shell._apply_wrapper_profile_snapshot(
-                    "render-owned-publication",
-                    snapshot,
-                    include_device=True,
-                )
-            )
+            _capture_widget_state(lambda: _send(shell, snapshot))
             job, deliver = queued_jobs.pop()
             outcome = job()
 
-        # The worker may write, but identity-less persistence/publication is
-        # render-owned and must not happen until its token-checked completion.
-        shell._record_last_applied_safe.assert_not_called()
+        # The worker may write, but publishing the result is render-owned and must
+        # not happen until its token-checked completion.
         shell._record_wear_event.assert_not_called()
         self.assertIsNone(shell._last_apply_result)
 
         # The worker completed under A, but B becomes current before the render
-        # queue drains. The completion must discard instead of persisting A.
+        # queue drains. The completion must discard instead of publishing A.
         shell.device_service.state.stable_identifier = "zd-unit-b"
         shell._observe_controller_presence()
         deliver(outcome)
@@ -1174,7 +871,6 @@ class ApplyOriginPresenceBindingTests(unittest.TestCase):
         with patch("zd_app.ui.app_shell.dpg.delete_item"):
             _capture_widget_state(shell._drain_hid_job_completions)
 
-        shell._record_last_applied_safe.assert_not_called()
         shell._record_wear_event.assert_not_called()
         self.assertIsNone(shell._last_apply_result)
 
@@ -1202,53 +898,7 @@ class ApplyOriginPresenceBindingTests(unittest.TestCase):
         self.assertEqual(state.view, rp_screen.VIEW_DETAIL)
         self.assertEqual(state.status_text, i18n.t("restore_points.confirm.connection_expired"))
 
-    def test_queued_apply_swap_before_worker_start_writes_nothing(self) -> None:
-        snapshot = empty_snapshot(polling_rate=PollingRate.HZ_8000)
-        service = _StoppableGatedService(snapshot)
-        queued_jobs = []
-
-        def queue_only(job, deliver) -> None:
-            queued_jobs.append((job, deliver))
-
-        shell = _make_shell(service, hid_executor=queue_only)
-        shell._dpg_context_ready = True
-        _set_connected_identity(shell, "zd-unit-a")
-
-        _capture_widget_state(
-            lambda: shell._apply_wrapper_profile_snapshot(
-                "queued-swap",
-                snapshot,
-                include_device=True,
-            )
-        )
-        self.assertEqual(len(queued_jobs), 1)
-        self.assertTrue(shell._hid_job_in_flight)
-        self.assertEqual(service.write_calls, 0)
-
-        # The job has not started. Change both identity and generation before
-        # invoking the queued worker closure: no A-authored write may touch B.
-        shell.device_service.state.stable_identifier = "zd-unit-b"
-        _previous, _current, changed = shell._observe_controller_presence()
-        self.assertTrue(changed)
-
-        job, deliver = queued_jobs.pop()
-        deliver(job())
-        _drain_queued_completions(shell, 1)
-        _capture_widget_state(shell._drain_hid_job_completions)
-
-        self.assertEqual(service.write_calls, 0)
-        self.assertEqual(service.read_calls, 0)
-        # Logged, but there was no write to record.
-        shell.device_service.record_apply_result.assert_not_called()
-        shell.device_service.log_event.assert_called_with(i18n.t("apply.device_changed"))
-        self.assertFalse(shell._hid_job_in_flight)
-
-    def _assert_swap_after_write_discards_nested_read(
-        self,
-        *,
-        include_device: bool,
-        snapshot,
-    ) -> None:
+    def test_apply_swap_after_write_refuses_nested_read(self) -> None:
         controller_a_snapshot = empty_snapshot(polling_rate=PollingRate.HZ_8000)
         service = _StoppableGatedService(
             controller_a_snapshot,
@@ -1261,7 +911,6 @@ class ApplyOriginPresenceBindingTests(unittest.TestCase):
         _set_connected_identity(shell, "zd-unit-a")
         shell.last_controller_snapshot = controller_a_snapshot
         shell.last_snapshot_identity = "zd-unit-a"
-        shell.last_applied_store = MagicMock()
         shell._record_wear_event = MagicMock()
 
         with patch("zd_app.ui.app_shell.time.sleep"), patch(
@@ -1269,13 +918,7 @@ class ApplyOriginPresenceBindingTests(unittest.TestCase):
         ), patch(
             "zd_app.ui.app_shell.dpg.does_item_exist", return_value=False
         ):
-            _capture_widget_state(
-                lambda: shell._apply_wrapper_profile_snapshot(
-                    "swap-after-write",
-                    snapshot,
-                    include_device=include_device,
-                )
-            )
+            _capture_widget_state(lambda: _send(shell, controller_a_snapshot))
             self.assertTrue(service.started.wait(_GATE_TIMEOUT_S))
             self.assertTrue(shell._hid_job_in_flight)
 
@@ -1297,8 +940,6 @@ class ApplyOriginPresenceBindingTests(unittest.TestCase):
         self.assertEqual(service.write_calls, 1)
         self.assertEqual(service.read_calls, 0)
         verification.assert_not_called()
-        shell.last_applied_store.save_for_controller.assert_not_called()
-        shell.last_applied_store.save.assert_not_called()
         shell._record_wear_event.assert_not_called()
         self.assertIsNone(shell._last_apply_result)
         self.assertIsNone(shell.last_controller_snapshot)
@@ -1308,69 +949,10 @@ class ApplyOriginPresenceBindingTests(unittest.TestCase):
             i18n.t("apply.read.discarded_device_changed"),
         )
         shell.device_service._apply_official_app_summary.assert_not_called()
-        recorded = shell.device_service.record_apply_result.call_args
-        self.assertIs(recorded.args[0], False)
-        self.assertEqual(recorded.args[1], i18n.t("apply.device_changed_after_write"))
+        shell.device_service.record_apply_result.assert_not_called()
+        self.assertEqual(shell._last_result_text(), i18n.t("apply.device_changed_after_write"))
         self.assertTrue(shell._needs_service_restart)
         self.assertFalse(shell._hid_job_in_flight)
-
-    def test_device_apply_swap_after_write_refuses_nested_read(self) -> None:
-        self._assert_swap_after_write_discards_nested_read(
-            include_device=True,
-            snapshot=empty_snapshot(polling_rate=PollingRate.HZ_8000),
-        )
-
-    def test_profile_only_apply_swap_after_write_refuses_nested_read(self) -> None:
-        self._assert_swap_after_write_discards_nested_read(
-            include_device=False,
-            snapshot=empty_snapshot(
-                vibration=VibrationSettings(
-                    10,
-                    20,
-                    30,
-                    40,
-                    TriggerVibrationMode.NATIVE,
-                )
-            ),
-        )
-
-    def test_late_unit_a_paddle_callback_is_cleared_after_outer_completion(self) -> None:
-        snapshot = empty_snapshot(
-            back_paddle_bindings={MacroSlot.M1: BackPaddleBinding(None)}
-        )
-        service = _StoppableGatedService(empty_snapshot(), gate_write=True)
-        shell = _make_shell(service, hid_executor=threaded_hid_executor)
-        shell._dpg_context_ready = True
-        shell._profile_apply_readback_verification_enabled = False
-        _set_connected_identity(shell, "zd-unit-a")
-
-        with patch("zd_app.ui.app_shell.time.sleep"), patch(
-            "zd_app.ui.app_shell.dpg.delete_item"
-        ), patch(
-            "zd_app.ui.app_shell.dpg.does_item_exist", return_value=False
-        ):
-            _capture_widget_state(
-                lambda: shell._apply_wrapper_profile_snapshot(
-                    "paddle-swap",
-                    snapshot,
-                    include_device=False,
-                )
-            )
-            self.assertTrue(service.started.wait(_GATE_TIMEOUT_S))
-            shell.device_service.state.stable_identifier = "zd-unit-b"
-            shell._observe_controller_presence()
-            shell._invalidate_cached_controller_settings()
-            shell._restart_settings_service_for_current_presence()
-
-            service.release.set()
-            _drain_queued_completions(shell, 1)
-            # The coordinator's A-owned callback has already repopulated the
-            # cache, but render-side outer completion has not re-cleared it.
-            self.assertIn(MacroSlot.M1, shell._last_back_paddle_bindings)
-            _capture_widget_state(shell._drain_hid_job_completions)
-
-        self.assertEqual(shell._last_back_paddle_bindings, {})
-        self.assertIsNone(shell.last_controller_snapshot)
 
 
 # ---------------------------------------------------------------------------
@@ -1405,7 +987,9 @@ class _GatedCaptureService:
         self.started.set()
         if not self.release.wait(timeout=_GATE_TIMEOUT_S):
             raise AssertionError("test capture gate never released")
-        return SimpleNamespace(id="rp-before-apply")
+        return SimpleNamespace(
+            id="rp-before-apply", snapshot=empty_snapshot(polling_rate=PollingRate.HZ_1000)
+        )
 
 
 class _PresenceGuardedCaptureService:
@@ -1435,85 +1019,7 @@ def _set_connected_identity(shell: AppShell, stable_identifier: str) -> None:
     shell._last_connection_state = "connected"
 
 
-class DeviceConfirmedApplyThreadBoundaryTests(unittest.TestCase):
-    def test_device_confirm_button_keeps_modal_origin_across_swap(self) -> None:
-        snapshot = empty_snapshot(polling_rate=PollingRate.HZ_8000)
-        service = _StoppableGatedService(snapshot)
-        capture = MagicMock()
-        shell = _make_shell(service, restore_point_service=capture)
-        shell._dpg_context_ready = True
-        _set_connected_identity(shell, "zd-unit-a")
-        profile = WrapperProfile(name="modal-origin", snapshot=snapshot)
-        callbacks = {}
-
-        def add_button(*, tag=None, callback=None, **_kwargs):
-            if tag:
-                callbacks[tag] = callback
-            return MagicMock()
-
-        with patch(
-            "zd_app.ui.app_shell.dpg.does_item_exist", return_value=False
-        ), patch(
-            "zd_app.ui.app_shell.dpg.window", return_value=MagicMock()
-        ), patch(
-            "zd_app.ui.app_shell.dpg.group", return_value=MagicMock()
-        ), patch(
-            "zd_app.ui.app_shell.dpg.add_text"
-        ), patch(
-            "zd_app.ui.app_shell.dpg.add_spacer"
-        ), patch(
-            "zd_app.ui.app_shell.dpg.add_button", side_effect=add_button
-        ):
-            shell._open_apply_device_confirm(profile.name, profile)
-
-        shell.device_service.state.stable_identifier = "zd-unit-b"
-        shell._observe_controller_presence()
-        with patch("zd_app.ui.app_shell.dpg.delete_item") as delete_item:
-            _values, config = _capture_widget_state(
-                callbacks["apply_device_confirm_profile_and_device_button"],
-                patch_delete=False,
-            )
-
-        capture.capture.assert_not_called()
-        self.assertEqual(service.write_calls, 0)
-        deleted = {call.args[0] for call in delete_item.call_args_list}
-        self.assertIn("apply_device_confirm_modal", deleted)
-        self.assertIn("apply_failure_modal", deleted)
-        self.assertFalse(config["footer_apply_readback_details_button"]["show"])
-        # Logged, but there was no write to record.
-        shell.device_service.record_apply_result.assert_not_called()
-        shell.device_service.log_event.assert_called_with(i18n.t("apply.device_changed"))
-
-    def test_stale_device_confirm_origin_refuses_before_capture_or_write(self) -> None:
-        snapshot = empty_snapshot(polling_rate=PollingRate.HZ_8000)
-        service = _StoppableGatedService(snapshot)
-        capture = MagicMock()
-        shell = _make_shell(service, restore_point_service=capture)
-        shell._dpg_context_ready = True
-        _set_connected_identity(shell, "zd-unit-a")
-        profile = WrapperProfile(name="stale-confirm", snapshot=snapshot)
-        origin_key = shell._controller_presence_key()
-        origin_generation = shell._controller_presence_generation
-
-        shell.device_service.state.stable_identifier = "zd-unit-b"
-        shell._observe_controller_presence()
-        with patch("zd_app.ui.app_shell.dpg.delete_item"):
-            _capture_widget_state(
-                lambda: shell._apply_wrapper_profile_resolved(
-                    profile.name,
-                    profile,
-                    include_device=True,
-                    _presence_key=origin_key,
-                    _presence_generation=origin_generation,
-                )
-            )
-
-        capture.capture.assert_not_called()
-        self.assertEqual(service.write_calls, 0)
-        # Logged, but there was no write to record.
-        shell.device_service.record_apply_result.assert_not_called()
-        shell.device_service.log_event.assert_called_with(i18n.t("apply.device_changed"))
-
+class ApplyThreadBoundaryTests(unittest.TestCase):
     def test_capture_completion_starts_ui_phase_only_on_render_thread(self) -> None:
         snapshot = empty_snapshot(polling_rate=PollingRate.HZ_8000)
         service = _StoppableGatedService(snapshot, gate_write=True)
@@ -1526,7 +1032,7 @@ class DeviceConfirmedApplyThreadBoundaryTests(unittest.TestCase):
         shell._dpg_context_ready = True
         shell._capture_first_readable_connect = lambda **_kwargs: None
         _set_connected_identity(shell, "zd-unit-a")
-        profile = WrapperProfile(name="thread-boundary", snapshot=snapshot)
+        _edit(shell, polling_rate=PollingRate.HZ_8000)
         render_thread = threading.get_ident()
         dpg_threads: list[int] = []
 
@@ -1546,13 +1052,9 @@ class DeviceConfirmedApplyThreadBoundaryTests(unittest.TestCase):
         ), patch(
             "zd_app.ui.app_shell.dpg.set_value", side_effect=record_call
         ):
-            shell._apply_wrapper_profile_resolved(
-                profile.name,
-                profile,
-                include_device=True,
-            )
+            shell.apply_changes()
             self.assertTrue(capture.started.wait(_GATE_TIMEOUT_S))
-            self.assertFalse(shell.setup_drawer_restore_point_created)
+            self.assertEqual(service.write_calls, 0)
             capture.release.set()
 
             # Drain the capture completion on the render thread. It may do UI
@@ -1561,8 +1063,6 @@ class DeviceConfirmedApplyThreadBoundaryTests(unittest.TestCase):
             shell._drain_hid_job_completions()
             self.assertTrue(service.started.wait(_GATE_TIMEOUT_S))
             self.assertTrue(shell._hid_job_in_flight)
-            self.assertTrue(shell.setup_drawer_restore_point_created)
-            self.assertEqual(shell.setup_drawer_restore_point_identity, "zd-unit-a")
 
             service.release.set()
             _drain_queued_completions(shell, 2)
@@ -1585,16 +1085,9 @@ class DeviceConfirmedApplyThreadBoundaryTests(unittest.TestCase):
         shell._dpg_context_ready = True
         shell._capture_first_readable_connect = lambda **_kwargs: None
         _set_connected_identity(shell, "zd-unit-a")
-        profile = WrapperProfile(name="swap-refusal", snapshot=snapshot)
+        _edit(shell, polling_rate=PollingRate.HZ_8000)
 
-        with patch("zd_app.ui.app_shell.dpg.delete_item"):
-            _capture_widget_state(
-                lambda: shell._apply_wrapper_profile_resolved(
-                    profile.name,
-                    profile,
-                    include_device=True,
-                )
-            )
+        _capture_widget_state(shell.apply_changes)
         self.assertTrue(capture.started.wait(_GATE_TIMEOUT_S))
         shell.device_service.state.stable_identifier = "zd-unit-b"
         capture.release.set()
@@ -1607,7 +1100,6 @@ class DeviceConfirmedApplyThreadBoundaryTests(unittest.TestCase):
         self.assertEqual(service.stop_calls, 1)
         self.assertTrue(shell._needs_hydration)
         self.assertEqual(shell._apply_status_message, i18n.t("apply.device_changed"))
-        self.assertFalse(shell.setup_drawer_restore_point_created)
         self.assertFalse(shell._hid_job_in_flight)
 
 
@@ -1616,30 +1108,11 @@ class RefreshIdentityBindingTests(unittest.TestCase):
         service = MagicMock()
         shell = _make_shell(service)
         _set_connected_identity(shell, "zd-unit-a")
-        shell.settings.auto_read_on_connect = False
         shell._last_presence_poll = 0.0
         shell._last_tick = time.time()
         shell.last_controller_snapshot = empty_snapshot()
         shell.last_snapshot_identity = "zd-unit-a"
-        shell._step_size_hydrated = True
-        shell._polling_rate_hydrated = True
-        shell._diag_deadzone_hydrated = True
-        shell._active_wrapper_profile_name = "A profile"
-        shell._pending_step_size_save = ("A profile", 99)
-        shell._deadzone_pending_verify = SimpleNamespace(
-            written=empty_snapshot().deadzones,
-            presence_key=shell._controller_presence_key(),
-            presence_generation=shell._controller_presence_generation,
-        )
-        now = time.monotonic()
-        shell._slider_throttle._last_write_ts["step_size"] = now
-        shell._slider_throttle.should_write_now(
-            "step_size",
-            141,
-            now=now + 0.001,
-            no_restore_point=False,
-            stable_identifier="zd-unit-a",
-        )
+        _edit(shell, step_size=141)
 
         def disconnect(*_args, **_kwargs):
             shell.device_service.state.connection_state = "no_device"
@@ -1650,19 +1123,13 @@ class RefreshIdentityBindingTests(unittest.TestCase):
 
         self.assertIsNone(shell.last_controller_snapshot)
         self.assertIsNone(shell.last_snapshot_identity)
-        self.assertFalse(shell._step_size_hydrated)
-        self.assertFalse(shell._polling_rate_hydrated)
-        self.assertFalse(shell._diag_deadzone_hydrated)
-        self.assertIsNone(shell._active_wrapper_profile_name)
-        self.assertIsNone(shell._pending_step_size_save)
-        self.assertIsNone(shell._deadzone_pending_verify)
-        self.assertEqual(shell._slider_throttle._pending, {})
+        self.assertIsNone(shell.draft)
         service.stop.assert_called_once_with()
 
         # Reconnect the same physical unit. Presence is observed before the
         # settings-task phase, so hydration is requested on this tick. Keep the
-        # read completion mocked: stale widget callbacks remain disabled until a
-        # fresh snapshot actually lands.
+        # read completion mocked: nothing can be applied until a fresh snapshot
+        # actually lands.
         shell._last_presence_poll = 0.0
         shell._last_tick = time.time()
         shell.refresh_from_controller = MagicMock()
@@ -1674,11 +1141,9 @@ class RefreshIdentityBindingTests(unittest.TestCase):
         shell.device_service.refresh_state.side_effect = reconnect
         _capture_widget_state(shell._tick)
         shell.refresh_from_controller.assert_called_once_with()
-        _capture_widget_state(
-            lambda: shell.apply_step_size(141, skip_restore_point_capture=True)
-        )
+        self.assertIsNone(shell.draft)
+        _capture_widget_state(shell.apply_changes)
         service.set_step_size.assert_not_called()
-        self.assertFalse(shell._step_size_hydrated)
 
     def test_first_connect_capture_commit_is_guarded_against_swap(self) -> None:
         capture = _PresenceGuardedCaptureService()
@@ -1718,9 +1183,6 @@ class RefreshIdentityBindingTests(unittest.TestCase):
         _set_connected_identity(shell, "zd-unit-a")
         shell.last_controller_snapshot = empty_snapshot()
         shell.last_snapshot_identity = "zd-unit-a"
-        shell._last_back_paddle_bindings = {
-            MacroSlot.M1: BackPaddleBinding(None)
-        }
 
         _capture_widget_state(shell.refresh_from_controller)
         self.assertTrue(service.started.wait(_GATE_TIMEOUT_S))
@@ -1733,7 +1195,6 @@ class RefreshIdentityBindingTests(unittest.TestCase):
 
         self.assertIsNone(shell.last_controller_snapshot)
         self.assertIsNone(shell.last_snapshot_identity)
-        self.assertEqual(shell._last_back_paddle_bindings, {})
         self.assertEqual(
             shell.last_snapshot_status,
             i18n.t("apply.read.discarded_device_changed"),
@@ -1772,14 +1233,10 @@ class RefreshIdentityBindingTests(unittest.TestCase):
         service = _StoppableGatedService(empty_snapshot())
         shell = _make_shell(service)
         _set_connected_identity(shell, "zd-unit-a")
-        shell.settings.auto_read_on_connect = False
         shell._last_presence_poll = 0.0
         shell._last_tick = time.time()
         shell.last_controller_snapshot = empty_snapshot()
         shell.last_snapshot_identity = "zd-unit-a"
-        shell._last_back_paddle_bindings = {
-            MacroSlot.M1: BackPaddleBinding(None)
-        }
         shell.rebuild_current_screen = MagicMock()
 
         def become_generic(*_args, **_kwargs):
@@ -1794,7 +1251,6 @@ class RefreshIdentityBindingTests(unittest.TestCase):
         self.assertFalse(shell._needs_hydration)
         self.assertIsNone(shell.last_controller_snapshot)
         self.assertIsNone(shell.last_snapshot_identity)
-        self.assertEqual(shell._last_back_paddle_bindings, {})
         shell.device_service.log_i18n_event.assert_called_once_with(
             "log.controller.connected_changed"
         )
@@ -1805,7 +1261,6 @@ class ReconnectStopDeferralTests(unittest.TestCase):
     def _arm_reconnect(self, shell) -> None:
         """Make the next _tick observe a no_device -> connected transition."""
 
-        shell.settings.auto_read_on_connect = False  # keep the tick to the branch under test
         shell._last_tick = time.time()  # skip the shell-refresh branch
         shell._last_connection_state = "no_device"
         shell.device_service.state.connection_state = "connected"
@@ -1987,7 +1442,6 @@ class RetryFailedSettingsJobbingTests(unittest.TestCase):
                 error_code=None,
             ),
         )
-        shell._update_last_applied_after_retry_safe = MagicMock()
         shell.refresh_from_controller = MagicMock()
 
         with patch("zd_app.ui.app_shell.time.sleep"):
@@ -1995,7 +1449,6 @@ class RetryFailedSettingsJobbingTests(unittest.TestCase):
             job, deliver = queued_jobs.pop()
             outcome = job()
 
-        shell._update_last_applied_after_retry_safe.assert_not_called()
         self.assertIsNone(shell._last_apply_result)
 
         shell.device_service.state.stable_identifier = "zd-unit-b"
@@ -2004,7 +1457,6 @@ class RetryFailedSettingsJobbingTests(unittest.TestCase):
         _drain_queued_completions(shell, 1)
         _capture_widget_state(shell._drain_hid_job_completions)
 
-        shell._update_last_applied_after_retry_safe.assert_not_called()
         self.assertIsNone(shell._last_apply_result)
 
     def test_old_retry_origin_refuses_before_retry_write(self) -> None:
@@ -2046,17 +1498,16 @@ class RetryFailedSettingsJobbingTests(unittest.TestCase):
         retry.assert_not_called()
         deleted = {call.args[0] for call in delete_item.call_args_list}
         self.assertIn("apply_failure_modal", deleted)
-        self.assertFalse(config["footer_apply_readback_details_button"]["show"])
+        self.assertFalse(config[frame.DETAILS_TAG]["show"])
         # Logged, but there was no write to record.
         shell.device_service.record_apply_result.assert_not_called()
         shell.device_service.log_event.assert_called_with(i18n.t("apply.device_changed"))
 
-    def test_retry_swap_after_write_skips_baseline_and_normal_result(self) -> None:
+    def test_retry_swap_after_write_skips_the_read_and_normal_result(self) -> None:
         service = _StoppableGatedService(empty_snapshot())
         shell = _make_shell(service, hid_executor=threaded_hid_executor)
         shell._dpg_context_ready = True
         _set_connected_identity(shell, "zd-unit-a")
-        shell.last_applied_store = MagicMock()
         failure, started, release, retry_calls = self._gated_failure()
 
         with patch("zd_app.ui.app_shell.time.sleep"), patch(
@@ -2076,12 +1527,9 @@ class RetryFailedSettingsJobbingTests(unittest.TestCase):
 
         self.assertEqual(retry_calls, ["retry"])
         self.assertEqual(service.read_calls, 0)
-        shell.last_applied_store.load_for_controller.assert_not_called()
-        shell.last_applied_store.save.assert_not_called()
         self.assertIsNone(shell._last_apply_result)
-        recorded = shell.device_service.record_apply_result.call_args
-        self.assertIs(recorded.args[0], False)
-        self.assertEqual(recorded.args[1], i18n.t("apply.device_changed_after_write"))
+        shell.device_service.record_apply_result.assert_not_called()
+        self.assertEqual(shell._last_result_text(), i18n.t("apply.device_changed_after_write"))
 
     def test_retry_refused_while_busy_keeps_modal_open(self) -> None:
         snapshot = empty_snapshot(polling_rate=PollingRate.HZ_8000)
@@ -2106,7 +1554,7 @@ class RetryFailedSettingsJobbingTests(unittest.TestCase):
         busy_banner = i18n.t(
             "apply.status.failure_prefix", message=i18n.t("apply.busy")
         )
-        self.assertEqual(values["footer_status_text"], busy_banner)
+        self.assertEqual(values[frame.NOTE_TAG], busy_banner)
         shell.device_service.record_apply_result.assert_not_called()
 
         service.release.set()
@@ -2132,10 +1580,7 @@ class RetryFailedSettingsJobbingTests(unittest.TestCase):
         self.assertEqual(retry_calls, [])
         delete_item.assert_not_called()
         shell._show_first_run_acknowledgment_modal_if_needed.assert_called_once_with()
-        shell.device_service.record_apply_result.assert_called_once_with(
-            False,
-            i18n.t("first_run.pending_write_blocked"),
-        )
+        assert_refused(self, shell, i18n.t("first_run.pending_write_blocked"))
 
 
 # ---------------------------------------------------------------------------
@@ -2161,7 +1606,7 @@ class HidJobStalenessTests(unittest.TestCase):
 
         # Young job: no warning, no status pin.
         values, _ = _capture_widget_state(shell._tick)
-        self.assertNotIn("footer_status_text", values)
+        self.assertNotIn(frame.NOTE_TAG, values)
 
         # Age the job past the threshold by backdating its start marker.
         shell._hid_job_started_monotonic -= HID_JOB_STALL_WARN_S + 1.0
@@ -2180,8 +1625,8 @@ class HidJobStalenessTests(unittest.TestCase):
             "apply.status.failure_prefix",
             message=i18n.t("apply.busy_long", seconds=seconds),
         )
-        self.assertEqual(values["footer_status_text"], expected_banner)
-        self.assertIn(f"({seconds}s)", values["footer_status_text"])
+        self.assertEqual(values[frame.NOTE_TAG], expected_banner)
+        self.assertIn(f"({seconds}s)", values[frame.NOTE_TAG])
 
         service.release.set()
         _drain_queued_completions(shell, 1)

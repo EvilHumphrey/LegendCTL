@@ -41,10 +41,9 @@ def _patches(
         patch("main_zd.SettingsService", return_value=settings_service_mock),
         patch("main_zd.AppShell"),
         patch("main_zd.DeviceService"),
-        patch("main_zd.ProfileService"),
-        patch("main_zd.ProfileStore"),
         patch("main_zd.DiagnosticsService"),
         patch("main_zd._warn_if_vmware_usb_redirect_active"),
+        patch("main_zd.SingleCopy", **{"return_value.claim.return_value": "ours"}),
     ]
 
 

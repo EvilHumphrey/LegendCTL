@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from zd_app.models import WrapperProfile, utc_now_iso
-from zd_app.storage._import_guards import read_guarded_json
+from zd_app.storage._import_guards import MAX_IMPORT_BYTES, read_guarded_json
 from zd_app.storage.atomic_write import atomic_write_bytes
 from zd_app.storage.settings_store import initialize_user_data_dir
 
@@ -77,9 +77,7 @@ def sanitize_display_name(name: object) -> str:
 def unique_display_name(desired: object, existing_slugs: set[str]) -> str:
     """A sanitized display name whose slug does not collide with existing ones.
 
-    Mirrors ``ProfileStore._unique_profile_id`` (collision suffix) but yields a
-    friendly numbered display name rather than a hex id, because the wrapper's
-    identity is the display name itself.
+    Adds a number to the name, because a profile is known by its name.
     """
 
     base = sanitize_display_name(desired)
@@ -98,11 +96,43 @@ class WrapperProfileError(Exception):
     """Raised by WrapperProfileStore for invalid names and profile IO errors."""
 
 
+def _encode(profile: WrapperProfile) -> bytes:
+    """The file's bytes, refusing one too large for the app to read back."""
+
+    # Match the previous UTF-8 text writer's native newline translation.
+    payload = json.dumps(profile.to_dict(), indent=2).replace("\n", os.linesep)
+    data = payload.encode("utf-8")
+    if len(data) > MAX_IMPORT_BYTES:
+        raise WrapperProfileError(
+            f"Profile {profile.name!r} is too large (limit {MAX_IMPORT_BYTES} bytes)"
+        )
+    return data
+
+
+def _reason(exc: OSError) -> str:
+    """What went wrong, without the folder path: this text is shown and logged."""
+
+    return exc.strerror or type(exc).__name__
+
+
+def _publish_new(temp_path: Path, path: Path) -> None:
+    """Give the finished file its name, never replacing one already there."""
+
+    try:
+        os.link(temp_path, path)
+    except FileExistsError:
+        raise
+    except OSError:
+        # Some drives have no hard links. On Windows a rename won't replace.
+        if os.name != "nt":
+            raise
+        os.rename(temp_path, path)
+
+
 def _contained(base: Path, filename: str) -> Path:
     """Confirm ``base / filename`` resolves to a direct child of ``base``.
 
-    Defense-in-depth mirror of ``ProfileStore._contained``: even though
-    ``filename`` is always a bare slug, verify the resolved path stays inside
+    Defense in depth: even though ``filename`` is always a bare slug, verify the resolved path stays inside
     ``base`` before any write uses it.
     """
 
@@ -146,6 +176,17 @@ class WrapperProfileStore:
             return False
         return self._path_for_slug(slug).exists()
 
+    def find(self, name: str) -> WrapperProfile | None:
+        """The readable profile stored where ``name`` would be, if any.
+
+        Its name can differ: "FPS" and "FPS!" share a file name.
+        """
+
+        try:
+            return self.load(name)
+        except WrapperProfileError:
+            return None
+
     def load(self, name: str) -> WrapperProfile:
         slug = self._slug_or_raise(name)
         path = self._path_for_slug(slug)
@@ -169,15 +210,19 @@ class WrapperProfileStore:
         slug = self._slug_or_raise(profile.name)
         profile.last_modified_at = utc_now_iso()
         path = self._path_for_slug(slug)
-        payload = json.dumps(profile.to_dict(), indent=2)
-        # Match the previous UTF-8 text writer's native newline translation.
-        return atomic_write_bytes(
-            path,
-            payload.replace("\n", os.linesep).encode("utf-8"),
-            on_fsync_error=lambda temp_path: logger.debug(
-                "fsync unavailable for %s", temp_path, exc_info=True
-            ),
-        )
+        data = _encode(profile)
+        try:
+            return atomic_write_bytes(
+                path,
+                data,
+                on_fsync_error=lambda temp_path: logger.debug(
+                    "fsync unavailable for %s", temp_path, exc_info=True
+                ),
+            )
+        except OSError as exc:
+            raise WrapperProfileError(
+                f"Could not write profile {profile.name!r}: {_reason(exc)}"
+            ) from exc
 
     def save_new(self, profile: WrapperProfile) -> Path:
         """Atomically save a collision-free new profile without overwriting.
@@ -209,11 +254,11 @@ class WrapperProfileStore:
             )
             profile.name = candidate
             profile.last_modified_at = utc_now_iso()
-            payload = json.dumps(profile.to_dict(), indent=2)
+            data = _encode(profile)
 
             try:
-                with open(temp_path, "x", encoding="utf-8") as handle:
-                    handle.write(payload)
+                with open(temp_path, "xb") as handle:
+                    handle.write(data)
                     handle.flush()
                     try:
                         os.fsync(handle.fileno())
@@ -231,17 +276,17 @@ class WrapperProfileStore:
                         exc_info=True,
                     )
                 raise WrapperProfileError(
-                    f"Could not prepare new profile {candidate!r}: {exc}"
+                    f"Could not prepare new profile {candidate!r}: {_reason(exc)}"
                 ) from exc
 
             collision = False
             try:
-                os.link(temp_path, path)
+                _publish_new(temp_path, path)
             except FileExistsError:
                 collision = True
             except OSError as exc:
                 raise WrapperProfileError(
-                    f"Could not publish new profile {candidate!r}: {exc}"
+                    f"Could not publish new profile {candidate!r}: {_reason(exc)}"
                 ) from exc
             finally:
                 try:
@@ -267,7 +312,12 @@ class WrapperProfileStore:
         path = self._path_for_slug(slug)
         if not path.exists():
             return False
-        path.unlink()
+        try:
+            path.unlink()
+        except OSError as exc:
+            raise WrapperProfileError(
+                f"Could not delete profile {name!r}: {_reason(exc)}"
+            ) from exc
         return True
 
     def rename(self, old_name: str, new_name: str) -> WrapperProfile:

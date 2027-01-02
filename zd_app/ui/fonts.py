@@ -17,6 +17,13 @@ logger = logging.getLogger(__name__)
 
 FONT_HANDLES: dict[tuple[str, str], int] = {}
 
+# What a font is for, and its size in themes.FONT_SIZE. That one is the size on the
+# website. Dear PyGui takes the height of a line, which is more: 1.21 times the size
+# for Inter and 1.448 times for both Noto fonts.
+_SIZES = {
+    "title": "title", "header": "header.h1", "h2": "header.h2", "body": "body", "helper": "helper",
+}
+
 
 def _font_dir() -> Path:
     import sys
@@ -128,18 +135,23 @@ def register_fonts() -> dict[tuple[str, str], int]:
         noto_kr_regular = fdir / "NotoSansKR-Regular.ttf"
         noto_kr_semibold = fdir / "NotoSansKR-SemiBold.ttf"
 
-        _record_font(("header", "en"), _safe_add_font(inter_semibold, FONT_SIZE["header.h1"], "Inter SemiBold 24"))
-        _record_font(("h2", "en"), _safe_add_font(inter_semibold, FONT_SIZE["header.h2"], "Inter SemiBold 18"))
-        _record_font(("body", "en"), _safe_add_font(inter_regular, FONT_SIZE["body"], "Inter Regular 15"))
-        _record_font(("helper", "en"), _safe_add_font(inter_regular, FONT_SIZE["helper"], "Inter Regular 14"))
-        _record_font(("header", "zh-CN"), _add_font_with_cjk(noto_sc_semibold, FONT_SIZE["header.h1"], "Noto Sans SC SemiBold 24"))
-        _record_font(("h2", "zh-CN"), _add_font_with_cjk(noto_sc_semibold, FONT_SIZE["header.h2"], "Noto Sans SC SemiBold 18"))
-        _record_font(("body", "zh-CN"), _add_font_with_cjk(noto_sc_regular, FONT_SIZE["body"], "Noto Sans SC Regular 15"))
-        _record_font(("helper", "zh-CN"), _add_font_with_cjk(noto_sc_regular, FONT_SIZE["helper"], "Noto Sans SC Regular 14"))
-        _record_font(("header", "ko"), _add_font_with_korean(noto_kr_semibold, FONT_SIZE["header.h1"], "Noto Sans KR SemiBold 24"))
-        _record_font(("h2", "ko"), _add_font_with_korean(noto_kr_semibold, FONT_SIZE["header.h2"], "Noto Sans KR SemiBold 18"))
-        _record_font(("body", "ko"), _add_font_with_korean(noto_kr_regular, FONT_SIZE["body"], "Noto Sans KR Regular 15"))
-        _record_font(("helper", "ko"), _add_font_with_korean(noto_kr_regular, FONT_SIZE["helper"], "Noto Sans KR Regular 14"))
+        for purpose, role in _SIZES.items():
+            weight = "Regular" if purpose in ("body", "helper") else "SemiBold"
+            for locale, (family, line, add) in {
+                "en": ({"Regular": inter_regular, "SemiBold": inter_semibold}, 1.21, _safe_add_font),
+                "zh-CN": (
+                    {"Regular": noto_sc_regular, "SemiBold": noto_sc_semibold}, 1.448,
+                    _add_font_with_cjk,
+                ),
+                "ko": (
+                    {"Regular": noto_kr_regular, "SemiBold": noto_kr_semibold}, 1.448,
+                    _add_font_with_korean,
+                ),
+            }.items():
+                size = round(FONT_SIZE[role] * line)
+                _record_font(
+                    (purpose, locale), add(family[weight], size, f"{purpose} {locale} {size}")
+                )
         mono = _safe_add_font(jb_mono, FONT_SIZE["mono"], "JetBrains Mono Regular 13")
         _record_font(("mono", "en"), mono)
         _record_font(("mono", "zh-CN"), mono)

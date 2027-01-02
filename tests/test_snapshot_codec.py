@@ -13,6 +13,7 @@ from zd_app.services.settings_service import (
     ButtonSlot,
     ControllerButtonTarget,
     ControllerSnapshot,
+    FrontAction,
     LightingMode,
     LightingSettings,
     LightingZone,
@@ -20,6 +21,7 @@ from zd_app.services.settings_service import (
     MotionMappingMode,
     MotionMappingTarget,
     MotionSettings,
+    PaddleStep,
     PollingRate,
     RgbColor,
     SensitivityAnchor,
@@ -30,6 +32,17 @@ from zd_app.services.settings_service import (
     VibrationSettings,
 )
 from zd_app.storage.snapshot_codec import snapshot_from_dict, snapshot_to_dict
+
+
+_EXTRA_BUTTONS = {
+    MacroSlot.M1: BackPaddleBinding(ControllerButtonTarget.A),
+    MacroSlot.M2: BackPaddleBinding(ControllerButtonTarget.B, press_ms=25, gap_ms=300),
+    MacroSlot.M3: BackPaddleBinding(FrontAction.CHANGE_LIGHTS),
+    MacroSlot.M4: BackPaddleBinding.from_steps(
+        (PaddleStep(0x0F, 300, 600), PaddleStep(0x04, 20, 20, keyboard=True)), loop=True
+    ),
+    MacroSlot.LM: BackPaddleBinding(None),
+}
 
 
 def _anchors():
@@ -362,6 +375,55 @@ class SnapshotCodecTests(unittest.TestCase):
 
         self.assertIsNone(restored.motion_settings)
         self.assertEqual(restored.polling_rate, PollingRate.HZ_8000)
+
+    def test_everything_on_an_extra_button_round_trips(self) -> None:
+        snapshot = replace(_partial_snapshot(), back_paddle_bindings=_EXTRA_BUTTONS)
+        self.assertEqual(_json_round_trip(snapshot).back_paddle_bindings, _EXTRA_BUTTONS)
+        payload = snapshot_to_dict(snapshot)
+        # An older version reads the first part, as it always did, and skips the other.
+        self.assertEqual(
+            payload["back_paddle_bindings"], {"M1": {"target": "A"}, "LM": {"target": None}}
+        )
+        self.assertEqual(set(payload["web_only"]["extra_buttons"]), {"M2", "M3", "M4"})
+        shown = snapshot_to_dict(snapshot, for_display=True)
+        self.assertEqual(
+            list(shown["back_paddle_bindings"]), [slot.name for slot in _EXTRA_BUTTONS]
+        )
+        self.assertNotIn("web_only", shown)
+
+    def test_steps_that_make_no_sense_are_refused(self) -> None:
+        def extra(**changed) -> dict:
+            value = {
+                "steps": [{"key": 15, "hold": 10, "cycle": 10, "keyboard": False}],
+                "click": False, "loop": False,
+            }
+            return {"M1": {**value, **changed}}
+
+        step = extra()["M1"]["steps"][0]
+        good = {"web_only": {"buttons": {}, "extra_buttons": extra()}}
+        self.assertEqual(
+            snapshot_from_dict(good).back_paddle_bindings[MacroSlot.M1].press_ms, 10
+        )
+        for bad in (
+            extra(steps=None), extra(steps={}), extra(steps=[step] * 33), extra(steps=[{}]),
+            extra(click=1), extra(loop="yes"),
+            *(
+                extra(steps=[{**step, name: value}])
+                for name, values in (
+                    ("key", (0, 256, True, "A", None)), ("hold", (-1, 65536, 1.5)),
+                    ("cycle", (-1, 65536)), ("keyboard", (0, None)),
+                )
+                for value in values
+            ),
+            {"NOPE": extra()["M1"]}, {"M1": None}, [1],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                snapshot_from_dict({"web_only": {"extra_buttons": bad}})
+        for bad in ([1], "x", 5):
+            with self.subTest(web_only=bad), self.assertRaises(ValueError):
+                snapshot_from_dict({"web_only": bad})
+        with self.assertRaises(ValueError):  # Which of the two is it?
+            snapshot_from_dict({**good, "back_paddle_bindings": {"M1": {"target": None}}})
 
     def test_legacy_profile_without_back_paddles_loads(self) -> None:
         payload = snapshot_to_dict(_full_snapshot())

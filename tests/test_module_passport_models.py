@@ -144,20 +144,6 @@ class ModulePassportRoundTripTests(unittest.TestCase):
         again = ModulePassport.from_dict(passport.to_dict())
         self.assertEqual(again.fingerprints, (fp_a, fp_b))
 
-    def test_latest_fingerprint_returns_last(self) -> None:
-        fp_a = _fingerprint(timestamp_utc="2026-05-26T18:00:00Z")
-        fp_b = _fingerprint(timestamp_utc="2026-05-26T19:00:00Z")
-        passport = _passport(fingerprints=[fp_a, fp_b])
-        self.assertEqual(passport.latest_fingerprint(), fp_b)
-        self.assertIsNone(_passport().latest_fingerprint())
-
-    def test_with_fingerprint_returns_new_passport(self) -> None:
-        passport = _passport()
-        fp = _fingerprint()
-        new = passport.with_fingerprint(fp)
-        self.assertEqual(new.fingerprints, (fp,))
-        self.assertEqual(passport.fingerprints, ())  # original untouched
-
     def test_with_notes_returns_new_passport(self) -> None:
         passport = _passport()
         new = passport.with_notes("Replaced notes")
