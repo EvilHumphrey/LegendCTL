@@ -522,7 +522,7 @@ class FirstRunI18nKeysTests(unittest.TestCase):
                         self.assertEqual(data[key], value)
 
 
-# Forbidden-token blocklist — same tokens guarded for trust_ritual / restore
+# Forbidden-token blocklist — same tokens guarded for restore
 # points. The first-run gate makes legal promises to the user, so it follows
 # the same vocabulary discipline. The risk copy is a denial ("at your own
 # risk", "without warranty") and deliberately avoids the never-words, so no

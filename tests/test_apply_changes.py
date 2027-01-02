@@ -349,6 +349,10 @@ class AppCase(WindowCase):
 
 
 class SendingTests(AppCase):
+    def test_nothing_covers_the_window_after_the_first_read(self) -> None:
+        windows = [w for w in dpg.get_windows() if "mvWindowAppItem" in dpg.get_item_type(w)]
+        self.assertEqual([dpg.get_item_alias(w) for w in windows], ["main_window"])
+
     def test_only_what_was_changed_is_sent_and_then_shown_as_read_back(self) -> None:
         self.assertEqual(
             {field for field, _slot, _value in EDITS},

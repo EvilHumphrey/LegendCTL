@@ -220,10 +220,6 @@ class I18nTests(unittest.TestCase):
                 "apply.retry.success": (
                     "OK: Retried {n} failed settings; all write calls succeeded."
                 ),
-                "trust_ritual.verified_writes": (
-                    "Every write reports its outcome. Restore, Safe Import and Apply read "
-                    "readable fields back and compare them against what was sent."
-                ),
                 "diagnostics.trust.body": (
                     "Connected plus a recent read means the controller is talking to the app.\n"
                     "Read timings confirm refresh attempts.\n"
@@ -248,7 +244,6 @@ class I18nTests(unittest.TestCase):
                 ),
                 "apply.changes.there_already": "手柄已经是这些设置，因此没有发送任何内容。",
                 "apply.retry.success": "OK：已重试 {n} 项失败设置；全部写入调用成功。",
-                "trust_ritual.verified_writes": "每次写入都会报告其结果。还原、安全导入和应用更改都会回读每个可读字段，并与发送的值进行比对。",
                 "diagnostics.trust.body": "已连接并且最近完成读取，表示手柄正在与应用通信。\n读取时间戳确认刷新尝试。\n应用结果是明确的：每次写入都会报告写入调用是否成功；还原、安全导入和应用更改都会回读各自写入的每个可读值，并与发送的值进行比对。\n支持指引与协议验证相互独立，因此帮助文案绝不会假装读取或写入已成功。",
                 "trust_matrix.row.applied.why": "还原和安全导入会回读每个可读字段，并与发送的值进行比对。应用更改也会执行相同流程——写入后回读每个可读字段，并在应用详情中显示各字段的结果。Windows 报告写入成功，并不能证明手柄已存储该值。",
                 "trust_matrix.label.policy": "验证策略",
@@ -259,7 +254,6 @@ class I18nTests(unittest.TestCase):
                 "apply.profile.partial": "Partial: 프로필 '{name}' 쓰기 결과({n}회 중 {m}회; {k}회 실패). 적용 세부 정보를 참조하십시오.",
                 "apply.changes.there_already": "게임패드에 이미 같은 설정이 있어 아무것도 보내지 않았습니다.",
                 "apply.retry.success": "OK: 실패한 설정 {n}개 재시도 완료; 모든 쓰기 호출이 성공했습니다.",
-                "trust_ritual.verified_writes": "모든 쓰기는 결과를 보고합니다. 복원, 안전한 가져오기 및 변경 사항 적용은 읽을 수 있는 필드를 다시 읽어 전송된 값과 비교합니다.",
                 "diagnostics.trust.body": "연결되어 있고 최근 읽기 기록이 있으면 게임패드가 앱과 통신 중이라는 뜻입니다.\n읽기 시간 기록은 새로 고침을 시도했음을 확인합니다.\n적용 결과는 명시적으로 표시됩니다. 모든 쓰기는 쓰기 호출의 성공 여부를 보고합니다. 복원, 안전한 가져오기 및 변경 사항 적용은 쓰는 값 중 다시 읽을 수 있는 모든 값을 다시 읽어 비교합니다.\n지원 안내는 프로토콜 검증과 별개이므로 도움말 문구에서 읽기나 쓰기가 성공했다고 잘못 주장하지 않습니다.",
                 "trust_matrix.row.applied.why": "복원 및 안전한 가져오기에서는 읽을 수 있는 모든 필드를 다시 읽어 전송된 값과 비교합니다. 변경 사항을 적용할 때도 동일하게 수행합니다. 쓰기 후 읽을 수 있는 모든 필드를 다시 읽고 적용 세부 정보에 필드별 결과를 표시합니다. Windows가 성공했다고 보고한 쓰기라도 게임패드가 해당 값을 저장했다는 근거는 아닙니다.",
                 "trust_matrix.label.policy": "검증 정책",

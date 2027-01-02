@@ -95,7 +95,10 @@ def _cards(shell, width: int) -> Callable[[], None]:
             dpg.set_value(used, t("page.profiles.using") if number == in_use else "")
             for line, text in zip(lines, summary(shell.glance(number))):
                 dpg.set_value(line, text)
-        which = "unknown" if in_use is None else "same" if in_use == shown else "other"
+        if in_use is None:
+            which = "unchecked" if shell.will_ask_about_the_profile_in_use else "unknown"
+        else:
+            which = "same" if in_use == shown else "other"
         dpg.set_value(
             says, t(f"controller_profiles.status.{which}", used=in_use, edited=shown)
             if shell.has_controller else "",

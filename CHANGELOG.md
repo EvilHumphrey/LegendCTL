@@ -1,10 +1,10 @@
 # Changelog
 
-## v3.0.0 — 2027-01-01
+## v3.0.1 — 2027-01-02
 
 A new app that looks like the web version, works with all four profiles on the
 controller, and sends nothing until you press Apply. Release notes:
-[v3.0.0](docs/release-notes/RELEASE_NOTES_v3.0.0.md).
+[v3.0.1](docs/release-notes/RELEASE_NOTES_v3.0.1.md). A v3.0.0 build was prepared but never published.
 
 - New pages with a picture of the controller, in a dark and a light look.
 - All four profiles on the controller can be looked at, changed and switched to.

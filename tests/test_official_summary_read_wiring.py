@@ -62,10 +62,9 @@ class RefreshReadJobOfficialSummaryWiringTests(unittest.TestCase):
 
         outcome = shell._refresh_read_job()
 
-        snap, _first_connect, skipped = outcome
         # The settings snapshot is the primary, returned deliverable.
-        self.assertIs(snap, snapshot)
-        self.assertEqual(skipped, 0)
+        self.assertIs(outcome.snapshot, snapshot)
+        self.assertEqual(outcome.skipped_fields, 0)
         self.assertEqual(service.read_calls, 1)  # HID settings batch ran
         # The probe was invoked job-side after the settings batch, but the
         # mutable DeviceState fold waits for token-checked on_done.

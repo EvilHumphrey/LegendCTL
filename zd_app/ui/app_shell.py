@@ -115,7 +115,7 @@ from zd_app.ui.localized_dpg import install_dearpygui_i18n
 from zd_app.ui.pages import frame, kit
 from zd_app.ui.pages.page import SECTIONS, ControllerPage
 from zd_app.ui.pages.profiles import NAME_TAG
-from zd_app.ui.widgets import dark_switch, trust_ritual as trust_ritual_widget
+from zd_app.ui.widgets import dark_switch
 from zd_app.ui.safe_import_model import (
     DEFAULT_CHECKED_CATEGORIES,
     RiskCategory,
@@ -252,7 +252,6 @@ class _RefreshReadResult:
     """A settings read bound to the controller generation that requested it."""
 
     snapshot: ControllerSnapshot
-    first_connect_identity: DeviceIdentity | None
     skipped_fields: int
     presence_key: tuple[str, str, str]
     presence_generation: int
@@ -261,14 +260,6 @@ class _RefreshReadResult:
     glances: dict[int, ControllerSnapshot] = field(default_factory=dict)
     # Whether ``controller_info`` was asked for. A read-back only has settings.
     asked_about_it: bool = True
-
-    def __iter__(self):
-        """Keep the established three-value job-result test/helper contract."""
-
-        yield self.snapshot
-        yield self.first_connect_identity
-        yield self.skipped_fields
-
 
 @dataclass(frozen=True)
 class _RefreshReadFailure:
@@ -1085,7 +1076,6 @@ class AppShell:
         dpg.create_context()
         dpg.configure_app(manual_callback_management=True)  # See _run_clicks.
         self._dpg_context_ready = True
-        trust_ritual_widget.drain_pending_trust_ritual(self)
         install_dearpygui_i18n(dpg)
         register_fonts()
         self._dark_on_screen = self._wants_dark()
@@ -1687,6 +1677,17 @@ class AppShell:
         ):
             return None
         return state.active_onboard_profile
+
+    @property
+    def will_ask_about_the_profile_in_use(self) -> bool:
+        """It said it, but may have switched since, and it wasn't asked again yet."""
+
+        presence = (self._controller_presence_key(), self._controller_presence_generation)
+        return (
+            self.profile_in_use is None
+            and self._look_again_for == presence
+            and not self._quiet_look_missed
+        )
 
     def edit_controller_profile(self, number: int) -> bool:
         """Show and change another of the controller's profiles. Sends nothing.
@@ -2908,8 +2909,7 @@ class AppShell:
         """DPG-free job half of :meth:`refresh_from_controller`.
 
         Full settings read plus the first-readable-connect RP capture (the
-        capture is its own HID read, so it must stay job-side; the
-        trust-ritual card it may earn renders in on_done).
+        capture is its own HID read, so it must stay job-side).
         """
 
         if presence_key is None:
@@ -2938,7 +2938,7 @@ class AppShell:
             presence_key,
             presence_generation,
         )
-        first_connect_identity = (
+        if token_is_current:
             self._capture_first_readable_connect(
                 presence_guard=lambda: self._controller_presence_token_is_current(
                     presence_key,
@@ -2946,9 +2946,6 @@ class AppShell:
                 ),
                 firmware=controller_info.firmware_version if controller_info else None,
             )
-            if token_is_current
-            else None
-        )
         # A controller that doesn't say which firmware it has and which profile it
         # uses: the official ZD app's "Controller Settings" window may show them, if
         # it's open (source "official_app_ui" -> the trust matrix's amber
@@ -2971,7 +2968,6 @@ class AppShell:
                 logger.debug("Official app summary scrape failed", exc_info=True)
         return _RefreshReadResult(
             snapshot,
-            first_connect_identity,
             skipped_fields,
             presence_key,
             presence_generation,
@@ -3073,7 +3069,6 @@ class AppShell:
             if outcome.asked_about_it:
                 self._fold_controller_info(outcome.controller_info)
             self._fold_official_summary(outcome.official_summary)
-            self._show_first_readable_connect_card(outcome.first_connect_identity)
             outcome = _NothingReadError("no settings could be read from the controller")
 
         if isinstance(outcome, BaseException):
@@ -3111,16 +3106,11 @@ class AppShell:
         snapshot_identity: str | None = None
         if isinstance(outcome, _RefreshReadResult):
             snapshot = outcome.snapshot
-            first_connect_identity = outcome.first_connect_identity
             skipped_fields = outcome.skipped_fields
             snapshot_identity = outcome.presence_key[2]
             official_summary = outcome.official_summary
-        elif len(outcome) == 2:
-            snapshot, first_connect_identity = outcome
-            skipped_fields = 0
-            official_summary = None
         else:
-            snapshot, first_connect_identity, skipped_fields = outcome
+            snapshot, skipped_fields = outcome
             official_summary = None
         if snapshot_identity is None:
             # Legacy/direct helper callers have no immutable token; keep their
@@ -3135,8 +3125,6 @@ class AppShell:
         if isinstance(outcome, _RefreshReadResult) and outcome.asked_about_it:
             self._fold_controller_info(outcome.controller_info)
         self._fold_official_summary(official_summary)
-
-        self._show_first_readable_connect_card(first_connect_identity)
 
         self._take_read(snapshot, self.last_snapshot_identity or "unknown")
         self._glances = dict(getattr(outcome, "glances", {}))
@@ -3288,7 +3276,7 @@ class AppShell:
             return
         self._refresh_read_on_done(
             _RefreshReadResult(
-                snapshot, None, 0, presence_key, presence_generation, asked_about_it=False
+                snapshot, 0, presence_key, presence_generation, asked_about_it=False
             ),
             asked_for=True,
         )
@@ -3658,10 +3646,10 @@ class AppShell:
         presence_guard: Callable[[], bool] | None = None,
         firmware: str | None = None,
     ) -> DeviceIdentity | None:
-        """Job-side half: capture the RP; HID work only, no DearPyGui.
+        """Capture the RP. For the HID worker, so no DearPyGui.
 
-        Returns the device identity when a NEW restore point was captured —
-        the caller renders the trust-ritual card for it — else ``None``.
+        Returns the device identity when a NEW restore point was captured,
+        else ``None``.
         """
 
         if self.restore_point_service is None:
@@ -3690,30 +3678,6 @@ class AppShell:
             return None
         self._first_connect_captured.add(key)
         return identity
-
-    def _show_first_readable_connect_card(
-        self, identity: DeviceIdentity | None
-    ) -> None:
-        """on_done-side half: render the trust-ritual card for a new capture.
-
-        Surface a brief trust ritual card to the user inline with the first
-        successful read. Gated by the same per-session product_string set the
-        widget keeps internally, so reconnecting the same device
-        never re-renders. Failure-mode: if DPG context is not yet
-        ready (early-startup race), the widget no-ops but still
-        records the key — no retry storm.
-        """
-
-        if identity is None:
-            return
-        try:
-            trust_ritual_widget.show_trust_ritual_card(self, identity)
-        except Exception:
-            logger.exception(
-                "Trust ritual card render failed for %r — first_readable_connect "
-                "RP already captured, ignoring",
-                identity.product_string or "__unknown__",
-            )
 
     def _manual_write_stable_identifier(self) -> str:
         """Return the device identity that currently owns a manual write."""
@@ -5326,11 +5290,6 @@ class AppShell:
         self._drain_geometry_log()
         # A job still in flight after the drain may be wedged — surface it.
         self._tick_hid_job_staleness()
-        # Trust ritual card auto-fade. Uses time.monotonic() inside the
-        # widget rather than the wall-clock ``now`` above so the timer
-        # is immune to NTP / DST jumps that could otherwise cancel the
-        # card prematurely.
-        trust_ritual_widget.tick_trust_ritual_card(self)
 
         if now - self._last_presence_poll > 2.5:
             self._last_presence_poll = now

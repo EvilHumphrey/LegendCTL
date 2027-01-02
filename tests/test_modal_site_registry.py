@@ -79,7 +79,6 @@ PROFILES_PAGE = "zd_app/ui/pages/profiles.py"
 BUNDLE_PREVIEW = "zd_app/ui/diagnostic_bundle_preview.py"
 RESTORE_POINTS = "zd_app/ui/screens/restore_points.py"
 SAFE_IMPORT = "zd_app/ui/screens/safe_import.py"
-TRUST_RITUAL = "zd_app/ui/widgets/trust_ritual.py"
 
 SEAM = "SEAM"
 CALLER_SEAM = "CALLER_SEAM"
@@ -475,21 +474,6 @@ MODAL_SITE_REGISTRY: tuple[RegistryEntry, ...] = (
         seam_via=(
             f"{APP_SHELL}::AppShell.safe_import_apply",
             f"{APP_SHELL}::AppShell._finish_safe_import_abort",
-        ),
-    ),
-    RegistryEntry(
-        relpath=TRUST_RITUAL,
-        owner="_build_trust_ritual_card",
-        tag="trust_ritual_card",
-        modality=Modality.NON_MODAL,
-        tag_source=TagSource.MODULE_CONST,
-        bucket=NON_MODAL,
-        reason=(
-            "Explicitly modal=False, and it deliberately does not occupy the "
-            "modal slot so the first-run gate can show over it. It DOES use the "
-            "delete-then-create-inline shape, which is safe only while it stays "
-            "non-modal -- registering it here makes a flip to modal=True fail "
-            "this gate rather than ship a latent dead card."
         ),
     ),
 )

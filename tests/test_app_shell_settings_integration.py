@@ -1966,16 +1966,6 @@ class ReadingTests(_DpgContextTestCase):
                 shell.refresh_from_controller()
                 self.assertEqual(shell.draft.get("step_size"), 7)
 
-    def test_a_read_that_found_nothing_still_shows_the_first_connect_card(self) -> None:
-        controller = _Controller(empty_controller_snapshot())
-        shell = _connected_shell(controller)
-        identity = object()
-        with patch.object(
-            shell, "_capture_first_readable_connect", return_value=identity
-        ), patch.object(shell, "_show_first_readable_connect_card") as show_card:
-            shell.refresh_from_controller()
-        show_card.assert_called_once_with(identity)
-
     def test_without_a_settings_service_it_waits(self) -> None:
         shell = _make_shell(None)
         shell.refresh_from_controller()
@@ -2032,7 +2022,6 @@ class StartupWindowedViewportTests(_DpgContextTestCase):
                 patch("zd_app.ui.app_shell.install_dearpygui_i18n"), \
                 patch("zd_app.ui.app_shell.register_fonts"), \
                 patch("zd_app.ui.app_shell.bind_default_font"), \
-                patch("zd_app.ui.app_shell.trust_ritual_widget.drain_pending_trust_ritual"), \
                 patch.object(shell, "_setup_theme"), \
                 patch.object(shell, "_build_ui"), \
                 patch.object(shell, "_bind_viewport_resize_callback"), \
