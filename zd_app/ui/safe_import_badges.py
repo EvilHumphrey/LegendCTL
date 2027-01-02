@@ -1,8 +1,8 @@
-"""Safety badges for profile cards + import results (no toggle).
+"""Safety badges for import results (no toggle).
 
 Truthful, descriptive badges only — no "tournament/ban/anti-cheat" wording
-anywhere (per the no-claims policy). ``No Automation`` is the default badge for every wrapper
-profile because the data model has no automation-capable fields; the other
+anywhere (per the no-claims policy). ``No Automation`` is for a profile without
+macros and without an extra button that presses again while it's held; the other
 badges describe facts about an import. Colors follow the spec: green = safe,
 yellow = review/device, grey = blocked.
 """
@@ -14,7 +14,7 @@ from enum import Enum
 import dearpygui.dearpygui as dpg
 
 from zd_app.i18n import t
-from zd_app.ui.safe_import_model import ImportResult, has_device_settings
+from zd_app.ui.safe_import_model import ImportResult, presses_by_itself
 from zd_app.ui.themes import COLORS
 
 
@@ -43,29 +43,14 @@ def badge_tooltip(kind: BadgeKind) -> str:
     return t(f"badge.{kind.value}.tooltip")
 
 
-def badges_for_profile(profile) -> list[BadgeKind]:
-    """Badges for a stored wrapper profile card.
-
-    Wrapper profiles never contain automation-capable fields, so every profile
-    is truthfully ``No Automation``. Since Device overrides were added, Device settings (polling rate,
-    step-size) are an opt-in override rather than always present, so the Device
-    badge is meaningful: it flags profiles that carry a Device override.
-    """
-
-    badges = [BadgeKind.NO_AUTOMATION]
-    if has_device_settings(getattr(profile, "snapshot", None)):
-        badges.append(BadgeKind.DEVICE_SETTINGS)
-    return badges
-
-
 def badges_for_import_result(result: ImportResult) -> list[BadgeKind]:
     """Badges describing an import outcome (result screen + scan summary)."""
 
     badges: list[BadgeKind] = []
     if result.has_automation:
         badges.append(BadgeKind.AUTOMATION_BLOCKED)
-    # The saved profile is always automation-free (blocked + discarded).
-    if result.ok:
+    # Anything else that presses by itself was blocked and discarded.
+    if result.ok and not presses_by_itself(getattr(result.profile, "snapshot", None)):
         badges.append(BadgeKind.NO_AUTOMATION)
     if result.has_device_changes:
         badges.append(BadgeKind.DEVICE_SETTINGS)

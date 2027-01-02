@@ -7,7 +7,9 @@ import logging
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
+from uuid import uuid4
 
 from zd_app.models import AppSettings
 from zd_app.storage._import_guards import read_guarded_json
@@ -17,7 +19,6 @@ from zd_app.version import __app_id__
 
 logger = logging.getLogger(__name__)
 
-SETUP_DRAWER_DISMISSED_KEY = "setup_drawer_dismissed"
 MIGRATION_STATE_FILENAME = ".zd_migration_state"
 MIGRATION_STATE_STARTED = "started"
 MIGRATION_STATE_COMPLETE = "complete"
@@ -222,12 +223,17 @@ def _copy_missing_legacy_items(legacy: Path, target: Path) -> None:
 def _settings_with_default_paths() -> AppSettings:
     settings = AppSettings()
     settings.diagnostics_bundle_dir = str(_default_user_data_dir() / "diagnostics")
-    setattr(settings, SETUP_DRAWER_DISMISSED_KEY, False)
     return settings
 
 
-def _coerce_setup_drawer_dismissed(value) -> bool:
-    return bool(value)
+def saved_language(path: Path) -> str:
+    """The language in a settings file. Unlike a store, this leaves the folder alone."""
+
+    try:
+        return AppSettings.from_dict(read_guarded_json(path)).language
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError) as exc:
+        logger.info("no saved language (%s)", type(exc).__name__)
+        return AppSettings().language
 
 
 class SettingsStore:
@@ -237,14 +243,40 @@ class SettingsStore:
         else:
             self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Set when the saved file exists but load() fell back to defaults, so
+        # the next save keeps a copy instead of erasing it.
+        self._keep_copy_before_save = False
 
     def load(self) -> AppSettings:
-        if not self.path.exists():
-            return _settings_with_default_paths()
+        # Not path.exists(): it also says no when the file can't be reached.
         try:
-            payload = read_guarded_json(self.path)
-        except (OSError, ValueError, RecursionError, json.JSONDecodeError):
-            return _settings_with_default_paths()
+            settings = self._load_saved()
+        except FileNotFoundError:
+            settings = _settings_with_default_paths()
+        self._keep_copy_before_save = settings is None
+        return _settings_with_default_paths() if settings is None else settings
+
+    def _read_payload(self):
+        """Read the file, trying again briefly if another program has it open."""
+
+        for delay in (0.05, 0.1, None):
+            try:
+                return read_guarded_json(self.path)
+            except FileNotFoundError:
+                raise
+            except OSError:
+                if delay is None:
+                    raise
+                time.sleep(delay)
+
+    def _load_saved(self) -> AppSettings | None:
+        try:
+            payload = self._read_payload()
+        except FileNotFoundError:
+            raise
+        except (OSError, ValueError, RecursionError, json.JSONDecodeError) as exc:
+            logger.warning("settings.json could not be read (%s)", type(exc).__name__)
+            return None
         # A parseable-but-non-object root (``null`` / ``[]`` / ``42`` / a bare
         # string) would AttributeError on ``payload.get(...)`` below; bail to
         # defaults so a corrupt/tampered settings.json degrades gracefully
@@ -254,45 +286,36 @@ class SettingsStore:
                 "settings.json root is %s, not an object; using defaults",
                 type(payload).__name__,
             )
-            return _settings_with_default_paths()
+            return None
         # ``from_dict`` + the diagnostics-dir resolution can still raise on
         # hostile field shapes (e.g. an unhashable ``language`` value trips a
         # TypeError in ``_normalize_language_code``); honour the corrupt->
         # defaults contract rather than aborting every relaunch.
         try:
             settings = AppSettings.from_dict(payload)
-            setattr(
-                settings,
-                SETUP_DRAWER_DISMISSED_KEY,
-                _coerce_setup_drawer_dismissed(
-                    payload.get(SETUP_DRAWER_DISMISSED_KEY, False)
-                ),
-            )
             diagnostics_dir = payload.get("diagnostics_bundle_dir")
             if diagnostics_dir is None or Path(diagnostics_dir) == Path("zd_data") / "diagnostics":
                 settings.diagnostics_bundle_dir = str(_default_user_data_dir() / "diagnostics")
-        except (AttributeError, TypeError, KeyError, ValueError):
+        except (AttributeError, TypeError, KeyError, ValueError, OverflowError):
             logger.warning(
                 "settings.json could not be parsed into AppSettings; using "
                 "defaults",
                 exc_info=True,
             )
-            return _settings_with_default_paths()
+            return None
         return settings
 
     def save(self, settings: AppSettings) -> None:
         # Keep the unique temp's exclusive descriptor through the write, so a
         # preplanted settings.json.tmp is never opened or truncated and
         # simultaneous saves cannot share a temporary file.
-        data = settings.to_dict()
-        data[SETUP_DRAWER_DISMISSED_KEY] = _coerce_setup_drawer_dismissed(
-            getattr(
-                settings,
-                SETUP_DRAWER_DISMISSED_KEY,
-                self.get_setup_drawer_dismissed(),
+        payload = json.dumps(settings.to_dict(), indent=2)
+        if self._must_keep_copy():
+            copy = self.path.with_name(
+                f"{self.path.stem}.unreadable-{uuid4().hex[:8]}{self.path.suffix}"
             )
-        )
-        payload = json.dumps(data, indent=2)
+            shutil.copy2(self.path, copy)
+            logger.warning("kept the unreadable settings file as %s", copy.name)
         # Match the previous UTF-8 text writer's native newline translation.
         atomic_write_bytes(
             self.path,
@@ -301,25 +324,13 @@ class SettingsStore:
                 "fsync unavailable for %s", temp_path, exc_info=True
             ),
         )
+        self._keep_copy_before_save = False
 
-    def get_setup_drawer_dismissed(self) -> bool:
-        if not self.path.exists():
-            return False
+    def _must_keep_copy(self) -> bool:
+        """Whether the file about to be replaced holds something not loaded."""
+
         try:
-            payload = read_guarded_json(self.path)
-        except (OSError, ValueError, RecursionError, json.JSONDecodeError):
+            # It can also have been damaged since it was loaded.
+            return self._load_saved() is None or self._keep_copy_before_save
+        except FileNotFoundError:
             return False
-        if not isinstance(payload, dict):
-            return False
-        return _coerce_setup_drawer_dismissed(
-            payload.get(SETUP_DRAWER_DISMISSED_KEY, False)
-        )
-
-    def set_setup_drawer_dismissed(self, dismissed: bool) -> None:
-        settings = self.load()
-        setattr(
-            settings,
-            SETUP_DRAWER_DISMISSED_KEY,
-            _coerce_setup_drawer_dismissed(dismissed),
-        )
-        self.save(settings)

@@ -32,19 +32,19 @@ class I18nTests(unittest.TestCase):
         i18n.set_locale("en")
 
     def test_t_returns_value_for_known_key(self) -> None:
-        self.assertEqual(i18n.t("actions.save"), "Save")
+        self.assertEqual(i18n.t("actions.cancel"), "Cancel")
 
     def test_t_falls_back_to_english_for_missing_zh_key(self) -> None:
         i18n._loaded["zh-CN"] = {}
         i18n.set_locale("zh-CN")
 
-        self.assertEqual(i18n.t("actions.save"), "Save")
+        self.assertEqual(i18n.t("actions.cancel"), "Cancel")
 
     def test_t_falls_back_to_english_for_corrupt_tombstone_value(self) -> None:
-        i18n._loaded["zh-CN"] = {"actions.save": "??"}
+        i18n._loaded["zh-CN"] = {"actions.cancel": "??"}
         i18n.set_locale("zh-CN")
 
-        self.assertEqual(i18n.t("actions.save"), "Save")
+        self.assertEqual(i18n.t("actions.cancel"), "Cancel")
 
     def test_language_zh_cn_label_is_real_hanzi(self) -> None:
         self.assertEqual(i18n.t("language.zh-CN"), "简体中文")
@@ -100,19 +100,20 @@ class I18nTests(unittest.TestCase):
 
         self.assertEqual(
             {
-                "apply.no_restore_point.title": "No restore point",
+                "apply.no_restore_point.title": "No complete restore point",
                 "apply.no_restore_point.body": (
-                    "A restore point could not be created before this change. If you "
-                    "continue, there will be no automatic undo for it. Continue anyway?"
+                    "LegendCTL couldn't save a restore point covering everything this will "
+                    "change. If you continue, you may not be able to undo it. Continue anyway?"
                 ),
-                "apply.no_restore_point.continue": "Continue without a restore point",
+                "apply.no_restore_point.continue": "Continue anyway",
                 "apply.result.no_restore_point_note": (
-                    "Note: no restore point was created before this apply."
+                    "Note: there is no complete restore point from before this apply."
                 ),
                 "safe_import.apply.aborted_no_restore_point": (
-                    "Nothing was written. A restore point could not be created, and Safe "
-                    "Import writes only after one exists. Check disk space or the app data "
-                    "folder, then try again."
+                    "Nothing was written. LegendCTL couldn't save a restore point covering "
+                    "everything this import changes, and Safe Import writes only after one "
+                    "exists. Try again. If it keeps happening, check disk space and the app "
+                    "data folder."
                 ),
                 "restore_points.list.empty_state": (
                     "No restore points yet. LegendCTL tries to create one automatically before "
@@ -132,11 +133,11 @@ class I18nTests(unittest.TestCase):
         )
         self.assertEqual(
             {
-                "apply.no_restore_point.title": "无还原点",
-                "apply.no_restore_point.body": "本次更改前未能创建还原点。如果继续，此更改将没有自动撤销途径。仍要继续吗？",
-                "apply.no_restore_point.continue": "不创建还原点并继续",
-                "apply.result.no_restore_point_note": "注意：本次应用前未创建还原点。",
-                "safe_import.apply.aborted_no_restore_point": "未写入任何内容。无法创建还原点，而安全导入只会在还原点创建成功后才写入。请检查磁盘空间或应用数据文件夹后重试。",
+                "apply.no_restore_point.title": "没有完整的还原点",
+                "apply.no_restore_point.body": "LegendCTL 未能创建涵盖本次全部更改的还原点。如果继续，您可能无法撤销本次更改。仍要继续吗？",
+                "apply.no_restore_point.continue": "仍要继续",
+                "apply.result.no_restore_point_note": "注意：没有本次应用之前的完整还原点。",
+                "safe_import.apply.aborted_no_restore_point": "未写入任何内容。LegendCTL 未能创建涵盖此次导入全部更改的还原点，而安全导入只会在还原点创建成功后才写入。请重试。如果问题仍然存在，请检查磁盘空间和应用数据文件夹。",
                 "restore_points.list.empty_state": "暂无还原点。在风险较高的手柄变更前会尽量自动创建还原点，您也可以在读取手柄后手动保存一个。它们仅捕获应用支持的设置，并非出厂备份。",
             },
             {key: zh[key] for key in (
@@ -162,19 +163,11 @@ class I18nTests(unittest.TestCase):
         self.assertEqual(
             en["apply.result.sens_8point_downgraded"],
             "Sensitivity: the 8-point curve could not be confirmed on this controller - "
-            "applied the standard 3-point curve instead.",
-        )
-        self.assertEqual(
-            en["log.apply.sens_8point_downgraded"],
-            "8-point sensitivity not confirmed; applied the 3-point curve instead.",
+            "sent the standard 3-point curve instead.",
         )
         self.assertEqual(
             zh["apply.result.sens_8point_downgraded"],
-            "灵敏度：无法确认此手柄支持 8 点曲线——已改为应用标准 3 点曲线。",
-        )
-        self.assertEqual(
-            zh["log.apply.sens_8point_downgraded"],
-            "未能确认 8 点灵敏度支持；已改为应用 3 点曲线。",
+            "灵敏度：无法确认此手柄支持 8 点曲线——已改为发送标准 3 点曲线。",
         )
 
     def test_write_unverified_copy_is_byte_exact_in_all_locales(self) -> None:
@@ -185,18 +178,12 @@ class I18nTests(unittest.TestCase):
                     "Some changes were written but could not be confirmed by read-back this time "
                     "— they may still have applied."
                 ),
-                "log.apply.write_unverified": (
-                    "Write reported OK but read-back was inconclusive; reported as unverified, "
-                    "not confirmed."
-                ),
             },
             "zh-CN": {
                 "apply.result.write_unverified": "部分更改已写入，但本次无法通过回读确认——它们可能仍已生效。",
-                "log.apply.write_unverified": "写入报告为成功，但回读结果不确定；报告为未验证，而非已确认。",
             },
             "ko": {
                 "apply.result.write_unverified": "일부 변경 사항은 쓰기 완료되었지만 이번에는 다시 읽어 확인하지 못했습니다. 그래도 적용되었을 수 있습니다.",
-                "log.apply.write_unverified": "쓰기에서 OK가 보고되었지만 다시 읽기 결과로는 결론을 내릴 수 없었습니다. 검증되지 않음, 확인되지 않음으로 보고되었습니다.",
             },
         }
 
@@ -216,48 +203,33 @@ class I18nTests(unittest.TestCase):
         locale_dir = Path("zd_app/i18n/locales")
         expected = {
             "en": {
-                "apply.axis_inversion.success": "OK: {side} axis inversion written.",
-                "apply.binding.success": "OK: Binding {source} -> {target} written.",
-                "apply.deadzone.success": "OK: Deadzone settings written.",
-                "apply.lighting.success": "OK: Lighting zone '{zone}' written.",
-                "apply.polling_rate.success": "OK: Polling rate {label} written.",
-                "apply.sensitivity.success": "OK: {side} sensitivity curve written.",
-                "apply.sensitivity_8point.success": (
-                    "OK: {side} sensitivity curve (8-pt) written."
+                "apply.changes.success": (
+                    "OK: Changes sent ({n} writes)."
                 ),
-                "apply.step_size.success": "OK: Step size {value} written.",
-                "apply.trigger.success": "OK: {side} trigger settings written.",
-                "apply.vibration.success": "OK: Vibration settings written.",
-                "apply.profile.success": (
-                    "OK: Profile '{name}' write calls completed ({n} writes)."
-                ),
-                "apply.profile.success_recovered": (
-                    "OK: Profile '{name}' write calls completed ({n} writes, {k} recovered)."
+                "apply.changes.partial": (
+                    "Partial: Not every change went through ({m} of {n} writes; {k} failed). "
+                    "See Apply details."
                 ),
                 "apply.profile.partial": (
                     "Partial: Profile '{name}' ({m} of {n} writes; {k} failed). "
                     "See apply details."
                 ),
-                "results.applied_profile": (
-                    "Profile {name} write calls completed ({writes} writes)."
+                "apply.changes.there_already": (
+                    "The controller already had those settings, so nothing was sent."
                 ),
                 "apply.retry.success": (
                     "OK: Retried {n} failed settings; all write calls succeeded."
                 ),
                 "trust_ritual.verified_writes": (
-                    "Every write reports its outcome. Restore, Safe Import, settled "
-                    "inline-deadzone changes, and profile Apply read readable fields back "
-                    "and compare them against what was sent. Write-only fields are "
-                    "reported as sent, not verified."
+                    "Every write reports its outcome. Restore, Safe Import and Apply read "
+                    "readable fields back and compare them against what was sent."
                 ),
                 "diagnostics.trust.body": (
                     "Connected plus a recent read means the controller is talking to the app.\n"
                     "Read timings confirm refresh attempts.\n"
                     "Apply results are explicit: every write reports whether the write call "
-                    "succeeded; Restore, Safe Import, settled inline-deadzone changes, and "
-                    "profile Apply read back every readable value they write and compare "
-                    "it; write-only fields "
-                    "(back-paddle bindings) are reported as sent, not verified.\n"
+                    "succeeded; Restore, Safe Import and Apply read back every readable value "
+                    "they write and compare it.\n"
                     "Support guidance is separate from protocol verification, so help copy "
                     "never pretends a read or write succeeded."
                 ),
@@ -267,55 +239,29 @@ class I18nTests(unittest.TestCase):
                 "trust_matrix.label.policy": "Verification policy",
             },
             "zh-CN": {
-                "apply.axis_inversion.success": "OK：已写入{side}摇杆轴反转。",
-                "apply.back_paddle.success": (
-                    "OK：后置侧键 {slot} -> {target} 已发送（只能写入，无法回读验证）。"
-                ),
-                "apply.binding.success": "OK：绑定 {source} -> {target} 已写入。",
-                "apply.deadzone.success": "OK：死区设置已写入。",
-                "apply.lighting.success": "OK：灯光区域“{zone}”已写入。",
-                "apply.polling_rate.success": "OK：轮询率 {label} 已写入。",
-                "apply.sensitivity.success": "OK：已写入{side}摇杆灵敏度曲线。",
-                "apply.sensitivity_8point.success": (
-                    "OK：已写入{side}摇杆灵敏度曲线（8 点）。"
-                ),
-                "apply.step_size.success": "OK：步长 {value} 已写入。",
-                "apply.trigger.success": "OK：已写入{side}扳机设置。",
-                "apply.vibration.success": "OK：振动设置已写入。",
-                "apply.profile.success": "OK：配置“{name}”的写入调用已完成（{n} 项写入）。",
-                "apply.profile.success_recovered": (
-                    "OK：配置“{name}”的写入调用已完成（{n} 项写入，{k} 项已恢复）。"
+                "apply.changes.success": "OK：更改已发送（{n} 项写入）。",
+                "apply.changes.partial": (
+                    "部分完成：并非所有更改都已写入（{n} 项写入中的 {m} 项；{k} 项失败）。请查看应用详情。"
                 ),
                 "apply.profile.partial": (
                     "部分完成：配置“{name}”（{n} 项写入中的 {m} 项；{k} 项失败）。请查看应用详情。"
                 ),
-                "results.applied_profile": "配置 {name} 的写入调用已完成（{writes} 项写入）。",
+                "apply.changes.there_already": "手柄已经是这些设置，因此没有发送任何内容。",
                 "apply.retry.success": "OK：已重试 {n} 项失败设置；全部写入调用成功。",
-                "trust_ritual.verified_writes": "每次写入都会报告其结果。还原、安全导入、内联死区的最终写入和应用配置都会回读每个可读字段，并与发送的值进行比对。只写字段只报告为已发送，不会标记为已验证。",
-                "diagnostics.trust.body": "已连接并且最近完成读取，表示手柄正在与应用通信。\n读取时间戳确认刷新尝试。\n应用结果是明确的：每次写入都会报告写入调用是否成功；还原、安全导入、内联死区的最终写入和应用配置都会回读各自写入的每个可读值，并与发送的值进行比对；只写字段（背键绑定）报告为已发送，而非已验证。\n支持指引与协议验证相互独立，因此帮助文案绝不会假装读取或写入已成功。",
-                "trust_matrix.row.applied.why": "还原、安全导入和内联死区的最终写入会回读每个可读字段，并与发送的值进行比对。应用配置也会执行相同流程——写入后回读每个可读字段，并在应用详情中显示各字段的结果；只写设置（如后置侧键绑定）无法回读，报告为已发送。Windows 报告写入成功，并不能证明手柄已存储该值。",
+                "trust_ritual.verified_writes": "每次写入都会报告其结果。还原、安全导入和应用更改都会回读每个可读字段，并与发送的值进行比对。",
+                "diagnostics.trust.body": "已连接并且最近完成读取，表示手柄正在与应用通信。\n读取时间戳确认刷新尝试。\n应用结果是明确的：每次写入都会报告写入调用是否成功；还原、安全导入和应用更改都会回读各自写入的每个可读值，并与发送的值进行比对。\n支持指引与协议验证相互独立，因此帮助文案绝不会假装读取或写入已成功。",
+                "trust_matrix.row.applied.why": "还原和安全导入会回读每个可读字段，并与发送的值进行比对。应用更改也会执行相同流程——写入后回读每个可读字段，并在应用详情中显示各字段的结果。Windows 报告写入成功，并不能证明手柄已存储该值。",
                 "trust_matrix.label.policy": "验证策略",
             },
             "ko": {
-                "apply.axis_inversion.success": "OK: {side} 축 반전 쓰기 완료.",
-                "apply.back_paddle.success": "OK: 후면 패들 {slot} -> {target} 전송됨(쓰기 전용, 검증되지 않음).",
-                "apply.binding.success": "OK: 바인딩 {source} -> {target} 쓰기 완료.",
-                "apply.deadzone.success": "OK: 데드존 설정 쓰기 완료.",
-                "apply.lighting.success": "OK: 조명 영역 '{zone}' 쓰기 완료.",
-                "apply.polling_rate.success": "OK: 폴링 레이트 {label} 쓰기 완료.",
-                "apply.sensitivity.success": "OK: {side} 감도 곡선 쓰기 완료.",
-                "apply.sensitivity_8point.success": "OK: {side} 감도 곡선(8포인트) 쓰기 완료.",
-                "apply.step_size.success": "OK: 스텝 크기 {value} 쓰기 완료.",
-                "apply.trigger.success": "OK: {side} 트리거 설정 쓰기 완료.",
-                "apply.vibration.success": "OK: 진동 설정 쓰기 완료.",
-                "apply.profile.success": "OK: 프로필 '{name}' 쓰기 호출 완료({n}회 쓰기).",
-                "apply.profile.success_recovered": "OK: 프로필 '{name}' 쓰기 호출 완료({n}회 쓰기, {k}회 복구됨).",
+                "apply.changes.success": "OK: 변경 사항을 보냈습니다({n}회 쓰기).",
+                "apply.changes.partial": "Partial: 일부 변경 사항을 쓰지 못했습니다({n}회 중 {m}회; {k}회 실패). 적용 세부 정보를 참조하십시오.",
                 "apply.profile.partial": "Partial: 프로필 '{name}' 쓰기 결과({n}회 중 {m}회; {k}회 실패). 적용 세부 정보를 참조하십시오.",
-                "results.applied_profile": "프로필 {name} 쓰기 호출 완료({writes}회 쓰기).",
+                "apply.changes.there_already": "게임패드에 이미 같은 설정이 있어 아무것도 보내지 않았습니다.",
                 "apply.retry.success": "OK: 실패한 설정 {n}개 재시도 완료; 모든 쓰기 호출이 성공했습니다.",
-                "trust_ritual.verified_writes": "모든 쓰기는 결과를 보고합니다. 복원, 안전한 가져오기, 입력이 완료된 인라인 데드존 변경 및 프로필 적용은 읽을 수 있는 필드를 다시 읽어 전송된 값과 비교합니다. 쓰기 전용 필드는 전송됨, 검증되지 않음으로 보고됩니다.",
-                "diagnostics.trust.body": "연결되어 있고 최근 읽기 기록이 있으면 게임패드가 앱과 통신 중이라는 뜻입니다.\n읽기 시간 기록은 새로 고침을 시도했음을 확인합니다.\n적용 결과는 명시적으로 표시됩니다. 모든 쓰기는 쓰기 호출의 성공 여부를 보고합니다. 복원, 안전한 가져오기, 입력이 완료된 인라인 데드존 변경 및 프로필 적용은 쓰는 값 중 다시 읽을 수 있는 모든 값을 다시 읽어 비교합니다. 쓰기 전용 필드(후면 패들 바인딩)는 전송됨, 검증되지 않음으로 보고됩니다.\n지원 안내는 프로토콜 검증과 별개이므로 도움말 문구에서 읽기나 쓰기가 성공했다고 잘못 주장하지 않습니다.",
-                "trust_matrix.row.applied.why": "복원, 안전한 가져오기 및 입력이 완료된 인라인 데드존 변경에서는 읽을 수 있는 모든 필드를 다시 읽어 전송된 값과 비교합니다. 프로필을 적용할 때도 동일하게 수행합니다. 쓰기 후 읽을 수 있는 모든 필드를 다시 읽고 적용 세부 정보에 필드별 결과를 표시합니다. 후면 패들 바인딩과 같은 쓰기 전용 설정은 다시 읽을 수 없으며 전송됨으로 보고됩니다. Windows가 성공했다고 보고한 쓰기라도 게임패드가 해당 값을 저장했다는 근거는 아닙니다.",
+                "trust_ritual.verified_writes": "모든 쓰기는 결과를 보고합니다. 복원, 안전한 가져오기 및 변경 사항 적용은 읽을 수 있는 필드를 다시 읽어 전송된 값과 비교합니다.",
+                "diagnostics.trust.body": "연결되어 있고 최근 읽기 기록이 있으면 게임패드가 앱과 통신 중이라는 뜻입니다.\n읽기 시간 기록은 새로 고침을 시도했음을 확인합니다.\n적용 결과는 명시적으로 표시됩니다. 모든 쓰기는 쓰기 호출의 성공 여부를 보고합니다. 복원, 안전한 가져오기 및 변경 사항 적용은 쓰는 값 중 다시 읽을 수 있는 모든 값을 다시 읽어 비교합니다.\n지원 안내는 프로토콜 검증과 별개이므로 도움말 문구에서 읽기나 쓰기가 성공했다고 잘못 주장하지 않습니다.",
+                "trust_matrix.row.applied.why": "복원 및 안전한 가져오기에서는 읽을 수 있는 모든 필드를 다시 읽어 전송된 값과 비교합니다. 변경 사항을 적용할 때도 동일하게 수행합니다. 쓰기 후 읽을 수 있는 모든 필드를 다시 읽고 적용 세부 정보에 필드별 결과를 표시합니다. Windows가 성공했다고 보고한 쓰기라도 게임패드가 해당 값을 저장했다는 근거는 아닙니다.",
                 "trust_matrix.label.policy": "검증 정책",
             },
         }
@@ -333,33 +279,23 @@ class I18nTests(unittest.TestCase):
                         )
 
     def test_about_disclaimer_copy_is_byte_exact_in_all_locales(self) -> None:
-        # about.disclaimer states the honest write-verification scope. Pinned so
-        # the wording cannot silently re-broaden past what the code does. This is
-        # the RECONCILED Track-B wording (2026-07-17 4-string reconciliation pass,
-        # with trust_ritual.verified_writes and diagnostics.trust.body): profile
-        # Apply runs the full read-back sweep, and a whole-sweep failure now
-        # synthesizes could-not-verify disclosure, so the claim is universally
-        # true ON TRUNK. ⚠ Port-trap guard: a cut that EXCLUDES Track B must
-        # re-conservatize these strings (2026-07-17 reconciliation note). The zh-CN values
-        # now carry the RECONCILED Track-B scope too (v2.6.2 zh native-review round,
-        # 2026-07-18): profile Apply is stated to read back every readable field,
-        # matching en/ko — the earlier narrower Track-A zh wording was retired.
+        # It says which flows check what they wrote, so it can't claim more than
+        # the code does.
         locale_dir = Path("zd_app/i18n/locales")
         expected = {
             "en": {
                 "about.disclaimer": (
                     "This app is local-device tooling. Every controller write reports its "
-                    "outcome; the Restore, Safe Import, inline-deadzone and profile Apply "
-                    "flows read back every readable value they write and compare it "
-                    "against what was sent — write-only fields are reported as sent. It "
-                    "doesn't claim a write succeeded that it couldn't confirm."
+                    "outcome; the Restore, Safe Import and Apply flows read back every readable"
+                    " value they write and compare it against what was sent. It doesn't claim a"
+                    " write succeeded that it couldn't confirm."
                 ),
             },
             "zh-CN": {
-                "about.disclaimer": "此应用是本地设备工具。每次向手柄写入都会报告其结果；还原、安全导入、内联死区和应用配置流程都会回读各自写入的每个可读值，并与发送的值进行比对——只写字段则报告为“已发送”。对于无法确认的写入，它不会声称其已成功。",
+                "about.disclaimer": "此应用是本地设备工具。每次向手柄写入都会报告其结果；还原、安全导入和应用更改流程都会回读各自写入的每个可读值，并与发送的值进行比对。对于无法确认的写入，它不会声称其已成功。",
             },
             "ko": {
-                "about.disclaimer": "이 앱은 로컬 기기용 도구입니다. 모든 게임패드 쓰기는 결과를 보고합니다. 복원, 안전한 가져오기, 인라인 데드존 및 프로필 적용 절차에서는 쓰는 값 중 다시 읽을 수 있는 모든 값을 다시 읽어 전송된 값과 비교합니다. 쓰기 전용 필드는 전송됨으로 보고됩니다. 확인할 수 없었던 쓰기를 성공했다고 주장하지 않습니다.",
+                "about.disclaimer": "이 앱은 로컬 기기용 도구입니다. 모든 게임패드 쓰기는 결과를 보고합니다. 복원, 안전한 가져오기 및 변경 사항 적용 절차에서는 쓰는 값 중 다시 읽을 수 있는 모든 값을 다시 읽어 전송된 값과 비교합니다. 확인할 수 없었던 쓰기를 성공했다고 주장하지 않습니다.",
             },
         }
 
@@ -393,10 +329,9 @@ class I18nTests(unittest.TestCase):
             ),
             "apply.readback.detail_note": (
                 "A value that reads back different can mean the controller stored a "
-                "normalized value, or didn't store the change. Write-only settings (like "
-                "paddle bindings) can't be read back."
+                "normalized value, or didn't store the change."
             ),
-            "apply.readback.details_action": "Verification details",
+            "apply.readback.details_action": "Apply details",
             "field.label.polling_rate": "Polling rate",
             "field.label.step_size": "Step size",
             "field.label.vibration": "Vibration",
@@ -408,16 +343,14 @@ class I18nTests(unittest.TestCase):
             "field.label.trigger_left": "Left trigger",
             "field.label.trigger_right": "Right trigger",
             "field.label.button_bindings": "Button bindings",
-            "field.label.back_paddle_bindings": "Back paddle bindings",
+            "field.label.back_paddle_bindings": "Extra buttons",
             "field.label.lighting_zones": "Lighting zones",
             "trust_matrix.row.applied.why": (
-                "Restore, Safe Import and settled inline-deadzone changes read every "
-                "readable field back and compare it against what was sent. Applying a "
-                "profile does the same — it reads every readable field back after "
-                "writing and shows the per-field result in apply details; write-only "
-                "settings (like paddle bindings) can't be read back and are reported as "
-                "sent. A write Windows reports as successful is not proof the controller "
-                "stored the value."
+                "Restore and Safe Import read every readable field back and compare it "
+                "against what was sent. Apply does the same — it reads every readable field"
+                " back after writing and shows the per-field result in apply details. A "
+                "write Windows reports as successful is not proof the controller stored the"
+                " value."
             ),
         }
 
@@ -439,40 +372,6 @@ class I18nTests(unittest.TestCase):
                 en_keys = {key for key in en if key.startswith(prefix)}
                 zh_keys = {key for key in zh if key.startswith(prefix)}
                 self.assertEqual(en_keys, zh_keys)
-
-    def test_not_verified_profile_tooltip_exists_in_both_locales(self) -> None:
-        locale_dir = Path("zd_app/i18n/locales")
-        en = json.loads((locale_dir / "en.json").read_text(encoding="utf-8"))
-        zh = json.loads((locale_dir / "zh-CN.json").read_text(encoding="utf-8"))
-        key = "status.config.not_verified_tooltip"
-
-        self.assertIn(key, en)
-        self.assertIn(key, zh)
-        self.assertIn("official app's view can lag", en[key])
-        self.assertIn("settings work normally", en[key])
-        self.assertIn("Profiles tab", en[key])
-        self.assertIn("协议确认", zh[key])
-
-    def test_polling_rate_non_commit_key_present_and_interpolates(self) -> None:
-        # The 8000 Hz firmware-capability non-commit message must exist in BOTH
-        # locales, carry the {kept} placeholder, and interpolate the kept rate.
-        locale_dir = Path("zd_app/i18n/locales")
-        en = json.loads((locale_dir / "en.json").read_text(encoding="utf-8"))
-        zh = json.loads((locale_dir / "zh-CN.json").read_text(encoding="utf-8"))
-        key = "apply.polling_rate.non_commit_8000"
-        self.assertIn(key, en)
-        self.assertIn(key, zh)
-        self.assertIn("{kept}", en[key])
-        self.assertIn("{kept}", zh[key])
-        # English names the firmware requirement explicitly.
-        self.assertIn("1.18", en[key])
-        try:
-            i18n.set_locale("en")
-            self.assertIn("1000Hz", i18n.t(key, kept="1000Hz"))
-            i18n.set_locale("zh-CN")
-            self.assertIn("2000Hz", i18n.t(key, kept="2000Hz"))
-        finally:
-            i18n.set_locale("en")
 
     def test_user_strings_do_not_expose_internal_settings_service_name(self) -> None:
         locale_dir = Path("zd_app/i18n/locales")
@@ -504,22 +403,6 @@ class I18nTests(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertEqual(zh[key], label)
                 self.assertFalse(any("\u4e00" <= char <= "\u9fff" for char in zh[key]))
-
-    def test_zh_calibration_support_strings_do_not_fall_back_to_long_ascii(self) -> None:
-        locale_dir = Path("zd_app/i18n/locales")
-        zh = json.loads((locale_dir / "zh-CN.json").read_text(encoding="utf-8"))
-
-        keys = (
-            "support.calibration.summary",
-            "support.calibration.bullet.stick",
-            "support.calibration.bullet.trigger",
-            "support.calibration.bullet.motion",
-            "support.calibration.bullet.combined",
-        )
-        for key in keys:
-            with self.subTest(key=key):
-                self.assertEqual(re.findall(r"[A-Za-z]{4,}", zh[key]), [])
-
 
 class I18nAmbiguousLiteralGuardTests(unittest.TestCase):
     """B6: English literals that map to multiple keys (whose translations can
@@ -870,17 +753,6 @@ class I18nAmbiguousLiteralGuardTests(unittest.TestCase):
         # resolves via translate_literal() to the first JSON-order key's
         # (possibly wrong-context) translation.
         from zd_app.ui import localized_dpg
-        from zd_app.ui.screens.legacy import buttons
-
-        i18n.set_locale("zh-CN")
-        self.assertEqual(
-            buttons._button_label("Back"),
-            i18n.t("controller.back_paddles.target.BACK"),
-        )
-        self.assertEqual(
-            buttons._button_label("Home"),
-            i18n.t("diagnostics.live_verify.face_diagram.home"),
-        )
 
         reviewed = set(i18n._REVIEWED_AMBIGUOUS)
         ui_root = Path(__file__).resolve().parents[1] / "zd_app" / "ui"

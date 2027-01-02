@@ -28,13 +28,17 @@ from zd_app.services.settings_service import (
     BackPaddleBinding,
     ButtonMapping,
     ControllerButtonTarget,
+    FrontAction,
     LightingMode,
     LightingSettings,
     LightingZone,
     MotionSettings,
     MotionMappingMode,
     MotionMappingTarget,
+    PADDLE_TARGETS,
     POLLING_RATE_HZ,
+    PaddleMacro,
+    PaddleStep,
     PollingRate,
     RgbColor,
     SensitivityAnchor,
@@ -180,9 +184,71 @@ def _format_button_mapping(value: ButtonMapping) -> str:
 
 
 def _format_back_paddle(value: BackPaddleBinding) -> str:
+    if value.macro is not None:
+        return describe_macro(value.macro)
     if value.target is None:
         return t("controller.back_paddles.unbound")
-    return f"→{_format_button_target(value.target)}"
+    target = f"→{_format_button_target(value.target)}"
+    if not value.gap_ms:
+        return target
+    return t(
+        "restore_field.paddle.timing", target=target, press=value.press_ms, gap=value.gap_ms
+    )
+
+
+def describe_macro(macro: PaddleMacro) -> str:
+    """Everything about it, so two that do something else never read the same."""
+
+    steps = ", ".join(
+        t(
+            "restore_field.paddle.step",
+            name=_step_key_name(step),
+            hold=step.hold_ms,
+            cycle=step.cycle_ms,
+        )
+        for step in macro.steps
+    )
+    text = t("restore_field.paddle.macro", steps=steps)
+    if macro.loop:
+        plays = "repeat_held" if macro.click else "repeat"
+    elif macro.click:
+        plays = "held"
+    elif len(macro.steps) > 1:
+        plays = "once"
+    else:
+        return text
+    return text + " " + t(f"restore_field.paddle.{plays}")
+
+
+# USB keyboard codes, as on the website.
+_KEYBOARD_NAMES: dict[int, str] = {
+    first + offset: name
+    for first, names in (
+        (0x04, [*"ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"]),
+        (
+            0x28,
+            "Enter Esc Backspace Tab Space - = [ ] \\ # ; ' ` , . / Caps "
+            "F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 Print Scroll Pause Insert Home PgUp "
+            "Delete End PgDn Right Left Down Up NumLock Num/ Num* Num- Num+ NumEnter "
+            "Num1 Num2 Num3 Num4 Num5 Num6 Num7 Num8 Num9 Num0 Num.".split(),
+        ),
+        (0x65, ["Menu"]),
+        (0xE0, "Ctrl Shift Alt Win RightCtrl RightShift RightAlt RightWin".split()),
+    )
+    for offset, name in enumerate(names)
+}
+
+
+def _step_key_name(step: PaddleStep) -> str:
+    if step.keyboard:
+        name = _KEYBOARD_NAMES.get(step.key)
+        if name is not None:
+            return t("restore_field.paddle.keyboard", name=name)
+        return t("restore_field.paddle.keyboard_code", code=step.key)
+    target = PADDLE_TARGETS.get(step.key)
+    if target is not None:
+        return _format_button_target(target)
+    return t("restore_field.paddle.button_code", code=step.key)
 
 
 def _format_lighting(value: LightingSettings) -> str:
@@ -210,7 +276,7 @@ def _format_rgb(value: RgbColor) -> str:
     return f"RGB({value.r},{value.g},{value.b})"
 
 
-def _format_button_target(value: ControllerButtonTarget) -> str:
+def _format_button_target(value: ControllerButtonTarget | FrontAction) -> str:
     key = f"controller.back_paddles.target.{value.name}"
     rendered = t(key)
     return value.name if rendered == f"[{key}]" else rendered

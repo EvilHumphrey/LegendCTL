@@ -2,7 +2,7 @@
 
 Two seams:
 
-- ``AppShell._refresh_read_job`` (the bottom-bar / Home "Read..." job half)
+- ``AppShell._refresh_read_job`` (the "Read" job half)
   probes the official-app summary AFTER the primary HID settings batch, then
   the token-checked completion folds it into DeviceState — the enrichment is
   additive and never gates the read result or crosses controller identities.
@@ -44,6 +44,11 @@ from zd_app.ui.app_shell import threaded_hid_executor
 
 
 class RefreshReadJobOfficialSummaryWiringTests(unittest.TestCase):
+    def test_what_came_from_the_official_app_does_not_say_the_controller_was_read(self) -> None:
+        # It's logged as well when the controller itself didn't answer.
+        for key in ("log.read.official_summary", "log.read.official_summary_protocol_retained"):
+            self.assertTrue(t(key).startswith("Some details come from ZD's own app"), t(key))
+
     def test_read_job_reads_settings_then_official_summary_and_returns_snapshot(
         self,
     ) -> None:
@@ -71,7 +76,7 @@ class RefreshReadJobOfficialSummaryWiringTests(unittest.TestCase):
 
         shell.device_service._apply_official_app_summary.return_value = False
         _capture_widget_state(
-            lambda: shell._refresh_read_on_done(outcome, include_device=True)
+            lambda: shell._refresh_read_on_done(outcome)
         )
         shell.device_service._apply_official_app_summary.assert_called_once_with(summary)
         # Nothing was read from the controller itself, so the read still fails.
@@ -82,18 +87,18 @@ class RefreshReadJobOfficialSummaryWiringTests(unittest.TestCase):
         )
 
     def test_read_job_returns_snapshot_even_if_summary_step_misbehaves(self) -> None:
-        # Belt-and-suspenders: the real method swallows failures internally
-        # (see DeviceServiceOfficialSummaryReadTests), but the job must not
-        # depend on that — a summary step that raised would still leave the
-        # settings snapshot as the read's deliverable. Here the summary call is
-        # a no-op mock; assert the snapshot returns regardless.
         snapshot = empty_snapshot()
         service = _StoppableGatedService(snapshot)
         shell = _make_shell(service)
 
-        snap, _first_connect, _skipped = shell._refresh_read_job()
+        probe = shell.device_service.official_app_summary_service.read_summary
+        probe.side_effect = RuntimeError("probe boom")
 
-        self.assertIs(snap, snapshot)
+        outcome = shell._refresh_read_job()
+
+        probe.assert_called_once()
+        self.assertIs(outcome.snapshot, snapshot)
+        self.assertIsNone(outcome.official_summary)
 
     def test_unit_a_probe_result_does_not_mutate_unit_b_state(self) -> None:
         class GatedProbe:
@@ -139,8 +144,9 @@ class OfficialSummaryReadTrustMatrixEndToEndTests(unittest.TestCase):
             [{"window_title": "Controller Settings", "names": names}],
             clock=lambda: 0.0,
         )
-        applied = service.read_official_summary_into_state()
-        self.assertTrue(applied.applied)
+        service._apply_official_app_summary(
+            service.official_app_summary_service.read_summary()
+        )
         return service
 
     def _matrix_rows(self, service: DeviceService) -> dict:

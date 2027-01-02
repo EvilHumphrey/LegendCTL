@@ -5,7 +5,9 @@ from __future__ import annotations
 from contextlib import nullcontext
 from types import SimpleNamespace
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import patch
+
+import dearpygui.dearpygui as dpg
 
 from tests.r2_shell_test_helpers import empty_snapshot, make_shell
 from zd_app import i18n
@@ -18,7 +20,20 @@ from zd_app.services.write_verification import (
     summarize_field_outcomes,
 )
 from zd_app.storage.restore_point_models import RestoreFieldOutcome
-from zd_app.ui.app_shell import AppShell, _profile_apply_readback_field_label
+from zd_app.services.settings_service import (
+    ButtonMapping,
+    ButtonSlot,
+    ControllerButtonTarget,
+    LightingZone,
+    MacroSlot,
+)
+from zd_app.ui.app_shell import AppShell
+from zd_app.ui.pages import frame
+from zd_app.ui.verification_details import (
+    add_write_problem_counts,
+    format_verification_outcome,
+    verification_field_label,
+)
 
 
 def _outcome(
@@ -92,7 +107,7 @@ class ProfileApplyReadbackUiTests(unittest.TestCase):
                         _outcome(
                             "back_paddle_bindings",
                             verify_matched=None,
-                            verify_note="write-only",
+                            verify_note="read-back did not return a value",
                         ),
                     ),
                     unverified_writes=(),
@@ -108,7 +123,7 @@ class ProfileApplyReadbackUiTests(unittest.TestCase):
                         _outcome(
                             "back_paddle_bindings",
                             verify_matched=None,
-                            verify_note="write-only",
+                            verify_note="read-back did not return a value",
                         ),
                     ),
                 ),
@@ -129,7 +144,9 @@ class ProfileApplyReadbackUiTests(unittest.TestCase):
             ),
             (
                 "no-sweep-keeps-legacy-unverified-note",
-                ApplyResult(unverified_writes=("step_size",)),
+                ApplyResult(
+                    attempted_labels=("step_size",), unverified_writes=("step_size",)
+                ),
                 None,
                 None,
                 ("apply.result.write_unverified",),
@@ -413,20 +430,28 @@ class ProfileApplyReadbackUiTests(unittest.TestCase):
                 "lighting_zones",
             },
         )
-        for field_name in emitted:
-            with self.subTest(field_name=field_name):
-                self.assertNotEqual(
-                    _profile_apply_readback_field_label(field_name),
-                    field_name,
-                )
+        parts = [
+            f"{field}[{part.name}]"
+            for field, kind in (
+                ("button_bindings", ButtonSlot), ("back_paddle_bindings", MacroSlot),
+                ("lighting_zones", LightingZone),
+            )
+            for part in kind
+        ]
+        self.addCleanup(i18n.set_locale, "en")
+        for locale in i18n.SUPPORTED_LOCALES:
+            i18n.set_locale(locale)
+            for field_name in (*emitted, *parts):
+                with self.subTest(locale=locale, field_name=field_name):
+                    label = verification_field_label(field_name)
+                    self.assertNotEqual(label, field_name)
+                    self.assertNotIn("[", label)
+        i18n.set_locale("en")
         self.assertEqual(
-            _profile_apply_readback_field_label("sensitivity_left_8point"),
+            verification_field_label("sensitivity_left_8point"),
             "Left stick sensitivity (8-point)",
         )
-        self.assertEqual(
-            _profile_apply_readback_field_label("future_setting"),
-            "future_setting",
-        )
+        self.assertEqual(verification_field_label("future_setting"), "future_setting")
 
     def test_detail_renderer_surfaces_all_three_verify_markers_and_mismatch_values(self) -> None:
         verification = _verification(
@@ -440,7 +465,7 @@ class ProfileApplyReadbackUiTests(unittest.TestCase):
             _outcome(
                 "back_paddle_bindings",
                 verify_matched=None,
-                verify_note="write-only",
+                verify_note="read-back did not return a value",
             ),
         )
         shell = SimpleNamespace(COLORS={"text": (1, 1, 1), "muted": (2, 2, 2)})
@@ -461,9 +486,9 @@ class ProfileApplyReadbackUiTests(unittest.TestCase):
         rendered = "\n".join(recorder.texts)
         self.assertIn("Step size: write=ok verify=matched", rendered)
         self.assertIn("Vibration: write=ok verify=mismatch", rendered)
-        self.assertIn("Back paddle bindings: write=ok verify=unverified", rendered)
+        self.assertIn("Extra buttons: write=ok verify=unverified", rendered)
         self.assertIn("expected: 131, observed: 146", rendered)
-        self.assertIn("(write-only)", rendered)
+        self.assertIn("(read-back did not return a value)", rendered)
 
     def test_detail_renderer_rerenders_shared_state_in_zh_and_ko(self) -> None:
         verification = _verification(
@@ -492,7 +517,7 @@ class ProfileApplyReadbackUiTests(unittest.TestCase):
                 "摇杆步进：写入=成功 验证=匹配",
                 "振动：写入=成功 验证=不匹配",
                 "预期：RAW_EXPECTED，实际：RAW_OBSERVED",
-                "后置侧键绑定：写入=成功 验证=未验证",
+                "额外按键：写入=成功 验证=未验证",
                 "验证回读失败：OS_ERROR_121",
                 "死区：写入=失败 验证=未验证",
             ),
@@ -500,7 +525,7 @@ class ProfileApplyReadbackUiTests(unittest.TestCase):
                 "스텝 크기: 쓰기=성공 검증=일치",
                 "진동: 쓰기=성공 검증=불일치",
                 "예상: RAW_EXPECTED, 관찰값: RAW_OBSERVED",
-                "후면 패들 바인딩: 쓰기=성공 검증=검증되지 않음",
+                "추가 버튼: 쓰기=성공 검증=검증되지 않음",
                 "검증 읽기 실패: OS_ERROR_121",
                 "데드존: 쓰기=실패 검증=검증되지 않음",
             ),
@@ -550,36 +575,80 @@ class ProfileApplyReadbackUiTests(unittest.TestCase):
                 self.assertIn(expected_sentinel, rendered)
                 self.assertNotIn(i18n.t("actions.cancel"), rendered)
 
-    def test_status_action_tracks_sweep_and_opens_through_the_modal_swap(self) -> None:
+    def test_what_was_not_sent_or_went_wrong_is_not_called_failed(self) -> None:
+        slots = (ButtonSlot.A, ButtonSlot.B)
+        plain = ButtonMapping.controller_button(ControllerButtonTarget.X)
+        snapshot = empty_snapshot(button_bindings=dict.fromkeys(slots, plain))
+        for first, second, problem, said in (
+            (None, None, None, "ok"),
+            ("not_sent", "not_sent", "not_sent", "not sent"),
+            ("not_sent", None, "partly_sent", "partly sent"),
+            ("not_sent", "unknown", "unknown", "unclear"),
+            ("unknown", "failed", "failed", "FAIL"),
+        ):
+            with self.subTest(first=first, second=second):
+                result = ApplyResult(total_attempted=2)
+                for slot, how in zip(slots, (first, second)):
+                    label = f"binding_{slot.name}"
+                    if how != "not_sent":
+                        result.attempted_labels += (label,)
+                    if how is None:
+                        result.succeeded_labels += (label,)
+                    else:
+                        result.failed.append(ApplyFailure(label, f"{how}!", True, problem=how))
+                outcomes = build_field_outcomes(
+                    ["button_bindings"], snapshot, snapshot, result, {}
+                )
+                self.assertEqual(outcomes[0].write_problem, problem)
+                self.assertEqual(outcomes[0].write_succeeded, problem is None)
+                row, _values = format_verification_outcome(outcomes[0])
+                self.assertIn(f"write={said} ", row)
+                if problem:
+                    self.assertIn(f"({problem.replace('partly', 'not')}!)", row)
+                found = summarize_field_outcomes(outcomes)
+                counts = (found.write_failed, found.not_sent, found.write_unknown)
+                self.assertEqual(
+                    counts,
+                    (int(problem == "failed"), int(problem in ("not_sent", "partly_sent")),
+                     int(problem == "unknown")),
+                )
+                with _DpgTextRecorder() as shown:
+                    add_write_problem_counts(found)
+                lines = [i18n.t("restore_points.result.counts.write_failed", n=counts[0])]
+                if counts[2]:
+                    lines.append(i18n.t("restore_points.result.counts.write_unknown", n=1))
+                if counts[1]:
+                    lines.append(i18n.t("restore_points.result.counts.not_sent", n=1))
+                self.assertEqual(shown.texts, lines)
+
+    def test_details_are_offered_when_there_are_any_and_open_through_the_modal_swap(self) -> None:
+        dpg.create_context()
+        self.addCleanup(dpg.destroy_context)
         shell = make_shell()
+        shell._dpg_context_ready = True
+        with dpg.window():
+            frame.build_bar(shell)
         result = ApplyResult(
             readback_verification=_verification(
                 _outcome("step_size", verify_matched=True),
             )
         )
-        shell._last_apply_result = result
-        shell._dpg_context_ready = True
-
-        with patch("zd_app.ui.app_shell.dpg.does_item_exist", return_value=True), patch(
-            "zd_app.ui.app_shell.dpg.configure_item"
-        ) as configure_item:
-            shell._sync_profile_apply_readback_details_action()
-            shell._last_apply_result = ApplyResult()
-            shell._sync_profile_apply_readback_details_action()
-            shell._last_apply_result = ApplyResult(maybe_renamed_paddles=("LM",))
-            shell._sync_profile_apply_readback_details_action()
-
-        configure_item.assert_has_calls(
-            [
-                call("footer_apply_readback_details_button", show=True),
-                call("footer_apply_readback_details_button", show=False),
-                call("footer_apply_readback_details_button", show=True),
-            ]
-        )
+        for last, offered in (
+            (None, False), (result, True), (ApplyResult(), False),
+            (ApplyResult(maybe_renamed_paddles=("LM",)), True),
+        ):
+            with self.subTest(offered=offered):
+                shell._last_apply_result = last
+                frame.refresh_bar(shell)
+                self.assertEqual(
+                    dpg.get_item_configuration(frame.DETAILS_TAG)["show"], offered
+                )
 
         shell._last_apply_result = result
         with patch.object(shell, "_defer_modal_swap") as defer_modal_swap:
-            shell._open_profile_apply_readback_details_modal()
+            dpg.get_item_callback(frame.DETAILS_TAG)(
+                0, None, dpg.get_item_user_data(frame.DETAILS_TAG)
+            )
 
         defer_modal_swap.assert_called_once()
         open_fn = defer_modal_swap.call_args.args[0]

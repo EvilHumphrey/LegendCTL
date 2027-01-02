@@ -54,16 +54,11 @@ def _make_shell(*, settings_service=None, restore_point_service=None) -> AppShel
     device_service.state = DeviceState()
     device_service.recent_events.return_value = []
     device_service.summary_source_summary.return_value = "Not verified"
-    device_service.last_read_duration_ms = None
-    device_service.last_write_duration_ms = None
-    profile_service = MagicMock()
-    profile_service.pending_changes_count.return_value = 0
     diagnostics_service = MagicMock()
     wrapper_store = MagicMock()
     wrapper_store.list_profiles.return_value = []
     return AppShell(
         device_service=device_service,
-        profile_service=profile_service,
         diagnostics_service=diagnostics_service,
         settings_store=settings_store,
         settings_service=settings_service,

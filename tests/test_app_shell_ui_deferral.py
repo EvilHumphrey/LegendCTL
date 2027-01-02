@@ -702,7 +702,7 @@ class ScreenScopedSwapTests(unittest.TestCase):
     def _armed_shell(self):
         shell = _make_shell()
         shell._defer_ui_armed = True
-        shell.current_screen = "modules"
+        shell.current_screen = "restore_points"
         return shell
 
     def test_navigation_between_the_two_passes_abandons_the_create(self) -> None:
@@ -713,8 +713,8 @@ class ScreenScopedSwapTests(unittest.TestCase):
             shell._defer_modal_swap(
                 lambda: opened.append("notes"),
                 delete_tags=("notes_modal",),
-                key="modules_notes_modal",
-                owner_screen="modules",
+                key="restore_points_note_modal",
+                owner_screen="restore_points",
             )
             shell._drain_deferred_ui_calls()  # teardown pass
             shell.switch_screen("home")
@@ -733,8 +733,8 @@ class ScreenScopedSwapTests(unittest.TestCase):
             shell._defer_modal_swap(
                 lambda: opened.append("notes"),
                 delete_tags=("notes_modal",),
-                key="modules_notes_modal",
-                owner_screen="modules",
+                key="restore_points_note_modal",
+                owner_screen="restore_points",
             )
             shell.switch_screen("home")
             shell._drain_deferred_ui_calls()
@@ -754,8 +754,8 @@ class ScreenScopedSwapTests(unittest.TestCase):
             shell._defer_modal_swap(
                 lambda: opened.append("notes"),
                 delete_tags=("notes_modal",),
-                key="modules_notes_modal",
-                owner_screen="modules",
+                key="restore_points_note_modal",
+                owner_screen="restore_points",
             )
             shell._drain_deferred_ui_calls()
             shell._drain_deferred_ui_calls()

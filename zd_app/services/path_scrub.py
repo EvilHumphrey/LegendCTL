@@ -1,8 +1,8 @@
 """Shared filesystem-path scrubber for user-shareable artifacts.
 
 Several artifacts the wrapper produces are explicitly shared with other people
-— the diagnostic bundle, the on-screen diagnostics event log, standalone
-Health Report exports, crash reports, the rotating app log (SUPPORT.md asks
+— the diagnostic bundle, the on-screen diagnostics event log,
+crash reports, the rotating app log (SUPPORT.md asks
 users to attach it), and wear-ledger service notes. None of these may carry
 the operator's Windows home path, because the home path contains the account
 *username* — which, on a display-name account, is the person's real name

@@ -9,14 +9,14 @@ or [SUPPORT.md](https://github.com/EvilHumphrey/LegendCTL/blob/main/.github/SUPP
 ### Is it safe? Will it brick my controller?
 LegendCTL only writes the controller's *settings* over standard USB-HID — the
 same kinds of values the official app changes. It is **not** a firmware flasher,
-so it can't overwrite firmware. Before risky operations it captures a **Restore
-Point** where one can be taken, wrapper events are recorded to a local
-append-only ledger, and there are two recovery paths back (see
+so it can't overwrite firmware. Before every change it saves a **Restore
+Point**, and asks before it goes on without a complete one. What it did is kept in a
+local record, and there are two recovery paths back (see
 [Recovery in the README](https://github.com/EvilHumphrey/LegendCTL/blob/main/README.md#recovery--if-your-controller-feels-off)).
 That said, it writes to hardware and is provided "as is" — see
 [Disclaimer & risk](https://github.com/EvilHumphrey/LegendCTL/blob/main/README.md#disclaimer--risk). Nothing can promise zero risk
 when touching hardware, but the safety net is real: every write reports its outcome,
-and the verifying paths read the value back and compare it.
+and every readable value is read back and compared.
 
 ### Does it phone home? Any telemetry or tracking?
 No. The LegendCTL process makes **zero** network calls — no telemetry, no
@@ -42,8 +42,8 @@ still review `zd_wrapper.log` before sharing it publicly, because storage error
 messages can include profile-derived filenames. Nothing is ever sent over the
 network. If you file a bug report after setting logging to **Off**, temporarily
 switch to **Normal** or **Verbose** to capture a log while reproducing the
-issue. Separate local-only safety records — the **Wear Ledger** (`wear_ledger/`,
-keeps up to 10 rotated archives) and local **Crash Reports** (`crashes/`, keeps
+issue. Separate local-only safety records — what the app did (`wear_ledger/`,
+keeps up to 10 older files) and local **Crash Reports** (`crashes/`, keeps
 up to 50 reviewed pairs) — remain local on your PC for recovery and never leave
 your machine.
 
@@ -130,8 +130,8 @@ across variants/firmware; if something's off on your unit, please file a
 [compatibility report](https://github.com/EvilHumphrey/LegendCTL/issues/new/choose).
 
 ### Does the live stick tester work on non-ZD controllers?
-The **Live Verify** stick/circularity view reads from XInput, so it is largely
-controller-agnostic for *viewing*. The full settings (deadzone, sensitivity,
+Yes. **Stick Check** and **Live Input** read from XInput, so they work with most
+controllers. LegendCTL never writes to one that isn't a ZD Ultimate Legend. The full settings (deadzone, sensitivity,
 polling, etc.) are ZD-Ultimate-Legend-specific because they ride that controller's
 HID protocol.
 
@@ -145,18 +145,28 @@ LegendCTL — LegendCTL itself is not a firmware updater.
 ## What it does
 
 ### What settings can it actually change?
-Polling rate, the button-binding matrix, stick deadzones / sensitivity curves /
-axis inversion / step-size, trigger range & modes, lighting, vibration, and
-back-paddle bindings, plus wrapper profiles and Restore Points. The full list is
+On any of the four profiles stored on the controller: stick deadzones, sensitivity
+curves, flipped directions and step size, triggers, all buttons, what the extra
+buttons press, rumble, lights, and the polling rate. It can also switch the
+controller to another profile, and keep profiles and Restore Points on your PC. The full list is
 in the README [Features](https://github.com/EvilHumphrey/LegendCTL/blob/main/README.md#features) section.
 
+### Do my profiles show up in the ZD app too?
+The four profiles on the controller do: both apps read the same ones, so a change you
+apply in LegendCTL is there when you open the ZD app. Close one before you use the
+other. Profiles you save *on your PC* are LegendCTL's own files, and the ZD app
+doesn't see those.
+
 ### Does it have macros, turbo, or rapid-fire?
-No — and that's deliberate. Macros / turbo / automation / input injection / a
+No — and that's deliberate. A macro editor / turbo / automation / input injection / a
 background service are *intentionally absent* (and enforced by tests). LegendCTL
-configures your controller; it doesn't play it for you.
+configures your controller; it doesn't play it for you. If you made a macro in the ZD
+app, LegendCTL shows it, asks before replacing it, and keeps the ones on the extra
+buttons in saved profiles and Restore Points. A macro or keyboard key on one of the 16
+front buttons stays on the controller, but can't be saved.
 
 That boundary is useful, but it is **not a tournament/legal guarantee** — LegendCTL
-has no macros, turbo, or input-injection by design, but tournament rules, game
+has no macro editor, turbo, or input-injection by design, but tournament rules, game
 anti-cheat, and competition-firmware requirements are outside its control. If you
 play somewhere regulated, check the event/game/controller rules.
 

@@ -1,35 +1,14 @@
-"""Dataclasses for Module Passport — per-side stick-module characterization.
+"""What's kept about each stick module.
 
-A controller has two passports (left + right). Each passport identifies the
-currently-installed module by an operator-assigned ``module_id`` and carries
-an append-only history of :class:`ModuleFingerprint` records: one per
-60-second characterization run. Swapping a side archives the whole previous
-passport and starts a fresh one.
+Each side of the controller has one record, a passport: the name the person gave
+the module in it, their notes, and every Stick Check saved with it
+(:class:`~zd_app.storage.stick_check_models.StickRecord`). When another module
+goes in, the service archives the whole record and starts a fresh one.
 
-Design choices: per-side semantics throughout, no controller-level passport,
-manual ``module_id`` (no auto-detection in v1), characterization is
-point-in-time (no live ambient overlay).
-
-The 8 metrics each fingerprint records:
-
-- ``noise_floor_percent``         p99 radial deviation at rest (percent of full travel)
-- ``centering_offset_x``          median x at rest
-- ``centering_offset_y``          median y at rest
-- ``circularity_coverage_percent`` share of 32 polar sectors at >=90% of max radius
-- ``outer_deadzone_min_axis``     min absolute axis value at extreme travel
-- ``outer_deadzone_max_axis``     max absolute axis value at extreme travel
-- ``asymmetry_score``             quadrant-density variance (0 = symmetric)
-- ``bitness_observed``            unique discrete-step count during settle
-- ``tremor_metric``               high-frequency jitter proxy at rest
-- ``linearity_score``             deviation from ideal linear response during rotation
-
-Plus ``overall_status`` reducing the 8 metrics to a 3-band verdict
-(``good`` / ``watch`` / ``wear_observed``).
-
-JSON codec lives at module scope: :func:`module_passport_to_dict` /
-:func:`module_passport_from_dict` round-trip the whole record so the
-service layer can write one file per side without touching dataclass
-internals.
+:class:`ModuleFingerprint` is what the 60-second test of version 2.6 and older
+saved. Nothing makes new ones, but they load and save unchanged, so no history is
+lost. Some of its figures depended on how fast the stick was turned and its
+verdict wasn't founded, so the app only shows the noise and the center.
 """
 
 from __future__ import annotations
@@ -38,9 +17,14 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping, Optional
 
+from zd_app.storage.stick_check_models import StickRecord
+
 
 SCHEMA_VERSION = 1
-SUPPORTED_SCHEMA_VERSIONS = frozenset({1})
+# With Stick Check results in it. Version 2.6 and older can't read that one, so a
+# record without any stays what it was.
+CHECKS_SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSIONS = frozenset({SCHEMA_VERSION, CHECKS_SCHEMA_VERSION})
 
 
 SIDE_LEFT = "left"
@@ -85,15 +69,11 @@ def sanitize_module_id(text: str) -> str:
 def sanitize_module_notes(text: str) -> str:
     """Multi-line freeform note, capped at :data:`MAX_MODULE_NOTES_LEN`.
 
-    Mirrors :func:`zd_app.services.wear_ledger.models.sanitize_service_note`
-    but lives here so module_passport_models doesn't import the wear-ledger
-    package. CRLF/CR normalise to LF, C0 controls strip, trailing whitespace
+    CRLF/CR normalise to LF, C0 controls strip, trailing whitespace
     per line trims, runs of >=3 newlines collapse to 2, then global trim,
     then cap.
 
-    **Deliberate divergence from that twin: no ``scrub_paths`` here.** The
-    wear-ledger note scrubs at rest because its raw ``events.jsonl`` is itself
-    a bundle member. A module note is not: every export path re-scrubs it
+    **Deliberately no ``scrub_paths`` here.** Every export path re-scrubs it
     (``diagnostic_bundle/service.py`` sanitises ``module_id`` and ``notes``
     for the JSON member, the report.md body, archived passports, and the
     archive member filename). Scrubbing here would instead destroy local data
@@ -124,15 +104,7 @@ def sanitize_module_notes(text: str) -> str:
 
 @dataclass(frozen=True)
 class ModuleFingerprint:
-    """One characterization run's metric snapshot.
-
-    All numeric fields are populated even when sample count is too low to
-    score the band — :attr:`overall_status` reflects insufficient-sample
-    runs as ``wear_observed`` (conservative: a thin sample shouldn't pass
-    as ``good``).
-
-    See module docstring for per-metric semantics.
-    """
+    """One run of the old 60-second test, as it was saved."""
 
     timestamp_utc: str
     side: str
@@ -211,12 +183,12 @@ class ModuleFingerprint:
 
 @dataclass(frozen=True)
 class ModulePassport:
-    """Per-side stick-module identity + characterization history.
+    """Which stick module is in this side, and what was measured with it.
 
-    Fingerprints are append-only; the most recent run is conventionally the
-    last entry in :attr:`fingerprints`. Reassigning a module to this side is
-    a separate operation that the service layer handles by archiving the
-    whole prior passport and writing a fresh one.
+    ``checks`` are Stick Check results, oldest first. ``fingerprints`` are from
+    the 60-second test that came before it; nothing adds to those any more.
+    Putting another module in is a separate operation: the service archives the
+    whole passport and writes a fresh one.
     """
 
     side: str
@@ -225,9 +197,10 @@ class ModulePassport:
     notes: str
     fingerprints: tuple[ModuleFingerprint, ...] = field(default_factory=tuple)
     schema_version: int = SCHEMA_VERSION
+    checks: tuple[StickRecord, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "schema_version": self.schema_version,
             "side": self.side,
             "module_id": self.module_id,
@@ -235,6 +208,10 @@ class ModulePassport:
             "notes": self.notes,
             "fingerprints": [fp.to_dict() for fp in self.fingerprints],
         }
+        if self.checks:
+            payload["schema_version"] = CHECKS_SCHEMA_VERSION
+            payload["checks"] = [check.to_dict() for check in self.checks]
+        return payload
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "ModulePassport":
@@ -268,6 +245,11 @@ class ModulePassport:
             if not isinstance(raw, Mapping):
                 raise ValueError("ModulePassport.fingerprints entries must be mappings")
             fingerprints.append(ModuleFingerprint.from_dict(raw))
+        raw_checks = payload.get("checks") or []
+        if not isinstance(raw_checks, list) or not all(
+            isinstance(raw, Mapping) for raw in raw_checks
+        ):
+            raise ValueError("ModulePassport.checks must be a list of mappings")
         return cls(
             side=side,
             module_id=module_id,
@@ -275,24 +257,18 @@ class ModulePassport:
             notes=notes,
             fingerprints=tuple(fingerprints),
             schema_version=schema_version,
+            checks=tuple(StickRecord.from_dict(raw) for raw in raw_checks),
         )
 
-    def with_fingerprint(self, fingerprint: ModuleFingerprint) -> "ModulePassport":
-        """Return a new passport with one more fingerprint appended."""
+    def with_check(self, check: StickRecord) -> "ModulePassport":
+        """Return a new passport with one more Stick Check result at the end."""
 
-        return replace(self, fingerprints=self.fingerprints + (fingerprint,))
+        return replace(self, checks=self.checks + (check,))
 
     def with_notes(self, notes: str) -> "ModulePassport":
         """Return a new passport with the notes field replaced."""
 
         return replace(self, notes=notes)
-
-    def latest_fingerprint(self) -> Optional[ModuleFingerprint]:
-        """Most-recently-appended fingerprint, or ``None`` if none recorded."""
-
-        if not self.fingerprints:
-            return None
-        return self.fingerprints[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +285,7 @@ def module_passport_from_dict(payload: Mapping[str, Any]) -> ModulePassport:
 
 
 __all__ = [
+    "CHECKS_SCHEMA_VERSION",
     "MAX_MODULE_ID_LEN",
     "MAX_MODULE_NOTES_LEN",
     "ModuleFingerprint",

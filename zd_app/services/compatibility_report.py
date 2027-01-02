@@ -23,6 +23,7 @@ CompatibilityState = Literal[
     "read_ok",
     "write_ok",
     "sent_not_verified",
+    "unknown",
     "failed",
     "not_tried",
 ]
@@ -31,6 +32,7 @@ REPORT_STATES: tuple[CompatibilityState, ...] = (
     "read_ok",
     "write_ok",
     "sent_not_verified",
+    "unknown",
     "failed",
     "not_tried",
 )
@@ -173,7 +175,7 @@ class CompatibilityReport:
     @property
     def evidence_scope(self) -> str:
         states = {item.state for item in self.checklist}
-        if "failed" in states:
+        if "failed" in states or "unknown" in states:
             return t("compat_report.scope.failed_or_mixed")
         if "write_ok" in states or "sent_not_verified" in states:
             return t("compat_report.scope.read_write")
@@ -217,8 +219,7 @@ def build_compatibility_report(
     device_state: DeviceState | None = None,
     variant: str = "",
     firmware: str = "",
-    last_read_duration_ms: float | None = None,
-    last_write_duration_ms: float | None = None,
+    firmware_is_last_read: bool = False,
     last_apply_result: object | None = None,
     recent_events: Iterable[str] = (),
     diagnostic_bundle_path: str | Path | None = None,
@@ -235,8 +236,6 @@ def build_compatibility_report(
     live_verify = _live_verify_availability(state)
     items = tuple(checklist) if checklist is not None else _default_checklist(
         state,
-        last_read_duration_ms=last_read_duration_ms,
-        last_write_duration_ms=last_write_duration_ms,
         last_apply_result=last_apply_result,
     )
     return CompatibilityReport(
@@ -250,7 +249,7 @@ def build_compatibility_report(
         product_name=_clean(getattr(state, "product_name", ""), t("common.unknown")),
         device_model_id=model_id,
         variant=_clean(variant, t("compat_report.value.unknown")),
-        firmware=_firmware_value(firmware, state),
+        firmware=_firmware_value(firmware, state, last_read=firmware_is_last_read),
         active_xinput_slot=xinput_slot,
         live_verify_availability=live_verify,
         model_fingerprint=getattr(state, "model_fingerprint", None),
@@ -265,17 +264,10 @@ def build_compatibility_report(
 def _default_checklist(
     state: DeviceState,
     *,
-    last_read_duration_ms: float | None,
-    last_write_duration_ms: float | None,
     last_apply_result: object | None,
 ) -> tuple[CompatibilityChecklistItem, ...]:
-    read_state, read_evidence = _read_check(state, last_read_duration_ms)
-    write_state, write_evidence = _write_check(
-        state,
-        last_write_duration_ms=last_write_duration_ms,
-        last_apply_result=last_apply_result,
-    )
-    write_only_state, write_only_evidence = _write_only_check(last_apply_result)
+    read_state, read_evidence = _read_check(state)
+    write_state, write_evidence = _write_check(state, last_apply_result=last_apply_result)
     live_state, live_evidence = _live_verify_check(state)
     return (
         CompatibilityChecklistItem(
@@ -289,11 +281,6 @@ def _default_checklist(
             evidence=write_evidence,
         ),
         CompatibilityChecklistItem(
-            area=t("compat_report.check.write_only_fields"),
-            state=write_only_state,
-            evidence=write_only_evidence,
-        ),
-        CompatibilityChecklistItem(
             area=t("compat_report.check.live_verify"),
             state=live_state,
             evidence=live_evidence,
@@ -301,62 +288,39 @@ def _default_checklist(
     )
 
 
-def _read_check(
-    state: DeviceState,
-    last_read_duration_ms: float | None,
-) -> tuple[CompatibilityState, str]:
+def _read_check(state: DeviceState) -> tuple[CompatibilityState, str]:
+    if getattr(state, "settings_read_failed", False) is True or (
+        getattr(state, "connection_state", "") == "device_error"
+    ):
+        return "failed", t("compat_report.evidence.read_failed")
     last_read = getattr(state, "last_read_time", None)
     if last_read:
-        if last_read_duration_ms is None:
-            return "read_ok", t("compat_report.evidence.read_ok", detail=last_read)
-        return "read_ok", t(
-            "compat_report.evidence.read_ok_with_duration",
-            detail=last_read,
-            duration=f"{last_read_duration_ms:.2f}ms",
-        )
-    if getattr(state, "connection_state", "") == "device_error":
-        return "failed", t("compat_report.evidence.read_failed")
+        return "read_ok", t("compat_report.evidence.read_ok", detail=last_read)
     return "not_tried", t("compat_report.evidence.read_not_tried")
 
 
 def _write_check(
     state: DeviceState,
     *,
-    last_write_duration_ms: float | None,
     last_apply_result: object | None,
 ) -> tuple[CompatibilityState, str]:
-    apply_time = getattr(state, "last_apply_time", None)
-    data_freshness = getattr(state, "data_freshness", "")
+    result = getattr(state, "last_write_result", None)
     apply_summary = _apply_result_text(last_apply_result)
-    if data_freshness == "write_failed":
-        return "failed", _clean(
-            apply_summary or t("compat_report.evidence.write_failed"),
-            t("compat_report.evidence.write_failed"),
+    if result == "worked":
+        return "write_ok", t(
+            "compat_report.evidence.write_ok",
+            detail=getattr(state, "last_apply_time", None) or t("common.unknown"),
         )
-    if apply_time or last_write_duration_ms is not None:
-        if data_freshness == "write_success":
-            if last_write_duration_ms is None:
-                return "write_ok", t("compat_report.evidence.write_ok", detail=apply_time or t("common.unknown"))
-            return "write_ok", t(
-                "compat_report.evidence.write_ok_with_duration",
-                detail=apply_time or t("common.unknown"),
-                duration=f"{last_write_duration_ms:.2f}ms",
-            )
-        return "sent_not_verified", t("compat_report.evidence.write_sent_unverified")
-    return "not_tried", t("compat_report.evidence.write_not_tried")
-
-
-def _write_only_check(last_apply_result: object | None) -> tuple[CompatibilityState, str]:
-    text = _apply_result_text(last_apply_result)
-    lowered = text.lower()
-    if any(token in lowered for token in ("write-only", "sent", "back-paddle", "paddle")):
-        if "fail" in lowered:
-            return "failed", _clean(text, t("compat_report.evidence.write_only_failed"))
+    if result == "unconfirmed":
+        # What the controller has is unknown, or something else.
         return "sent_not_verified", _clean(
-            text,
-            t("compat_report.evidence.write_only_sent"),
+            apply_summary, t("compat_report.evidence.write_sent_unverified")
         )
-    return "not_tried", t("compat_report.evidence.write_only_not_tried")
+    if result == "unknown":
+        return "unknown", _clean(apply_summary, t("compat_report.evidence.write_sent_unverified"))
+    if result == "failed":
+        return "failed", _clean(apply_summary, t("compat_report.evidence.write_failed"))
+    return "not_tried", t("compat_report.evidence.write_not_tried")
 
 
 def _live_verify_check(state: DeviceState) -> tuple[CompatibilityState, str]:
@@ -388,7 +352,7 @@ def _xinput_slot_label(slot: object | None) -> str:
     return t("compat_report.xinput_slot.value", slot=slot)
 
 
-def _firmware_value(raw_value: object, state: DeviceState) -> str:
+def _firmware_value(raw_value: object, state: DeviceState, *, last_read: bool = False) -> str:
     explicit = _known_text(raw_value)
     if explicit:
         return t(
@@ -406,7 +370,7 @@ def _firmware_value(raw_value: object, state: DeviceState) -> str:
         )
         return t(
             "compat_report.firmware_value_with_source",
-            value=cached,
+            value=t("device.value.last_read", value=cached) if last_read else cached,
             source=t(source_key),
         )
     return t("compat_report.value.unknown")
@@ -428,8 +392,12 @@ def _overall_result(
         return t("compat_report.overall.not_detected")
     if "failed" in states:
         return t("compat_report.overall.mixed")
+    if "unknown" in states:
+        return t("compat_report.overall.unknown")
     if "write_ok" in states:
         return t("compat_report.overall.worked")
+    if "sent_not_verified" in states:
+        return t("compat_report.overall.unconfirmed")
     if "read_ok" in states:
         return t("compat_report.overall.live_or_read_only")
     return t("compat_report.overall.other_limited")

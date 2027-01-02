@@ -1,11 +1,8 @@
-"""Background XInput polling service for the live diagnostics panel.
+"""Background XInput polling service for Live Input and Stick Check.
 
 Scans ``XInputGetState`` across the four XInput user indices (0-3) on a worker
 thread and exposes the selected pad's latest gamepad state as an
-``XInputSnapshot``. Designed for the read-only "what XInput sees" panel in the
-Diagnostics screen, which closes the B-arc verification loop: bind M1 -> A in
-Controller > Buttons, switch to Diagnostics, press M1, watch the A indicator
-light up.
+``XInputSnapshot``.
 
 Slot selection lives ENTIRELY here (the UI never reasons about XInput indices):
 
@@ -20,7 +17,7 @@ Slot selection lives ENTIRELY here (the UI never reasons about XInput indices):
 The selected index rides on every snapshot (``XInputSnapshot.slot``) and is also
 exposed via ``active_slot`` so the UI can label it "Player N" (1-based). This is
 the fix for the multi-pad bench: when the ZD pad enumerates as player 2-4
-(common when other controllers are connected), the live tester and Readiness now
+(common when other controllers are connected), those pages
 find it instead of staring at an empty slot 0.
 
 DLL fallback walks ``XInput1_4.dll`` -> ``XInput1_3.dll`` -> ``XInput9_1_0.dll``;

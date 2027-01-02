@@ -1,9 +1,14 @@
-import { Controller, DEVICE_FILTER, FIELDS, FRONT, LIGHT_MODES, MAX_PRESS, NOTHING, PADDLES, PROFILES, RATES, RUMBLE_MODES, SLOTS, TARGETS, TRAVEL, ZONES, bind, changes, describe, pickInterface, plain, putBackField, same } from './controller.js';
-import { fromSnapshot, asFile, backup, fit, importFile, points, profiles } from './profiles.js';
 import { createScene } from './scene.js';
+// The last version didn't have these files. If one didn't arrive, this page still has to say so itself: what's in
+// index.html can be from that version too.
+const [usb, saved] = await Promise.all([import('./usb.js'), import('./saved.js')].map(f => f.catch(() => ({}))));
+const { Controller, DEVICE_FILTER, FIELDS, FRONT, LIGHT_MODES, NOTHING, PADDLES, PROFILES, RATES, RUMBLE_MODES, SLOTS, TARGETS, TRAVEL, ZONES, bind, changes, describe, pickInterface, plain, putBackField, same } = usb;
+const { MAX_POINTS, asFile, backup, fit, importFile, points, profiles, webOnlyNames } = saved;
 
+// When the internet drops out during an update, the files can be from two versions, which may not agree
+// about what's safe. The page doesn't start then. Change it together with the others and CACHE in sw.js.
+const VERSION = 9, whole = [usb, saved].every(f => f.VERSION === VERSION);
 const $ = id => document.getElementById(id);
-const CHECKS = 20;
 const ICONS = {
   sticks: '<circle cx="9" cy="9" r="7"/><circle cx="9" cy="9" r="3"/>',
   trig: '<path d="M3 14V8a5 5 0 0 1 5-5h7v5a6 6 0 0 1-6 6z"/>',
@@ -26,20 +31,76 @@ let pad = null, device = null, state = 'start', problem = '', page = 'prof', sid
 let editing = null, inUse = null, cards = []; // Profiles on the controller, counted from 0.
 let opening = null; // The one being read, to be edited next.
 let parked = {}; // Edits waiting in the other profiles: { settings, draft } for each.
+let aside = []; // Edits that made room for others or outlived a connection, and can come back: { profile, settings, draft, before, at }.
 let settings = null; // What the controller last told us.
 let draft = null; // The same, plus the edits on screen.
-let busy = '', progress = '', notes = [], switched = null, previous = null, checked = '', installer = null;
+let stale = []; // Settings that couldn't be read last time. Their old value stays in `settings`, or an edit to them would be lost.
+let loaded = null; // What was loaded last, if nothing was edited since: { from, p, draft }.
+let saving = 0; // How many things are being saved in this browser.
+let busy = '', progress = '', notes = [], late = [], switched = '', previous = null, installer = null;
+let untold = false; // Whether edits were set aside that the page didn't mention since it reconnected.
+let outdated = false; // Whether the page has to be drawn again once it isn't busy.
+let chosen = null; // A controller picked while the page was still busy with another one, and what to say then: { d, keep }.
 let renaming = null, undoable = null, allPoints = false; // On the Profiles page.
 
 const nth = p => `Profile ${p + 1}`;
 const edited = () => draft ? changes(settings, draft) : [];
 const waiting = () => Object.keys(parked).map(p => nth(+p));
+// Sets this profile's edits aside, for when the page comes back to it.
+function park() {
+  cards = shown();
+  if (edited().length) parked[editing] = { settings, draft };
+}
+// The controller is gone or can't be used. Nothing tells whether the next one is the same, so edits
+// only go back when the person asks for them.
+function lose() {
+  park();
+  for (const a of aside) if (!a.before.includes(GONE)) a.before.push(GONE);
+  for (const [p, e] of Object.entries(parked)) { setAside(changes(e.settings, e.draft), e, GONE, +p); untold = true; }
+  parked = {};
+  device = settings = draft = previous = opening = null;
+  stale = [];
+}
+const whatsAside = () => `Set aside on the Profiles page: changes to ${words([...new Set(aside.map(a => a.profile))].sort().map(nth))}.`;
+const GONE = 'the controller was disconnected';
+// The controller didn't answer, so all of this is from before.
+const NOTHING_READ = { step: null, deadzones: null, polling: null };
+function missed() {
+  cards = cards.map(() => NOTHING_READ);
+  stale = [...FIELDS.keys()].filter(k => settings[k] !== null);
+  settings = { ...settings, info: null, swap: null, motion: null, sleep: null, turbo: Object.fromEntries(SLOTS.map(b => [b, null])) };
+  inUse = previous = null;
+}
+const glance = ({ step, deadzones, polling }) => ({ step, deadzones, polling });
+// What the cards say about each of the controller's profiles.
+const shown = () => cards.map((c, i) => i === editing && settings ? glance(fresh()) : c);
+// What the controller said last time, and nothing older.
+const fresh = () => ({ ...settings, ...Object.fromEntries(stale.map(k => [k, null])) });
+function reset() {
+  settings = fresh(); stale = []; draft = structuredClone(settings); loaded = null;
+  if (previous?.keys.some(k => settings[k] === null)) previous = null; // Putting it back would look like it was read.
+}
+// Keeps the edits to `keys` for later, and says so.
+function setAside(keys, e, before, profile = editing) {
+  aside.unshift({ profile, settings: e.settings, draft: { ...e.settings, ...Object.fromEntries(keys.map(k => [k, e.draft[k]])) }, before: [before], at: new Date().toISOString() });
+  return `Your ${keys.length > 1 ? 'changes' : 'change'} to ${brief(keys)} ${keys.length > 1 ? 'are' : 'is'} set aside. You can bring ${keys.length > 1 ? 'them' : 'it'} back on the Profiles page.`;
+}
 
 function label(key) {
   const [kind, which] = key.split('.'), s = which === 'left' ? 'Left' : 'Right';
   return { polling: 'Polling rate', vibration: 'Rumble', deadzones: 'Deadzones', step: 'Step size', paddle: which, button: `${which} button`,
     inversion: `${s} stick direction`, curve: `${s} stick curve`, trigger: `${s} trigger`, light: ZONES[which] }[kind];
 }
+// What a setting is set to, in words.
+function says(key, v) {
+  return { polling: () => `${v.usb} Hz`, step: () => `${v}`, inversion: () => words([v.x && 'left and right flipped', v.y && 'up and down flipped'].filter(Boolean)) || 'not flipped',
+    vibration: () => `grips ${v.leftGrip}% and ${v.rightGrip}%, triggers ${v.leftTrigger}% and ${v.rightTrigger}%, ${v.mode}`,
+    deadzones: () => words(['left', 'right'].map(s => `${s} ${v[s].center}% center, ${v[s].outer}% outer`)),
+    curve: () => v.map(q => `${q.y}%`).join(' '), trigger: () => `${v.min}% to ${v.max}%, ${v.travel}`, button: () => v.other ? describe(v) : v,
+    paddle: () => plain(v)?.target ?? describe(v), light: () => `${lit(v) ? v.mode : 'Off'}, ${hex(v.color)}, ${Math.round(v.brightness / 2.55)}%` }[key.split('.')[0]]();
+}
+// The same for a list of edits. It stops after five, like `brief`.
+const described = (keys, d) => [...keys.slice(0, 5).map(k => `${label(k)}: ${says(k, d[k])}`), keys.length > 5 && `And ${keys.length - 5} more`].filter(Boolean).join('. ');
 const words = names => new Intl.ListFormat('en').format(names);
 const list = keys => words(keys.map(label));
 const brief = keys => keys.length > 5 ? `${keys.length} settings` : list(keys);
@@ -75,12 +136,11 @@ const VIEWS = {
     const k = `button.${b}`, v = draft[k], turbo = settings.turbo[b];
     return `<div><span>${b}${turbo && turbo !== 'Off' ? `<span class="dim sm"> ${turbo} turbo</span>` : ''}<span class="dim sm says" data-says="${k}"></span></span>${v === null ? unread : select(b, k, '', [['', 'Other'], ...TARGETS])}</div>`;
   }).join('') + `</div>
-    <h2>Extra buttons</h2><p class="dim sm">“Press” is how long each press lasts. “Gap” is how long it waits before pressing again while you hold the button. With a gap of 0 it stays pressed. The ZD app starts at 50 and 0.</p>` +
+    <h2>Extra buttons</h2><p class="dim sm">Each one presses a controller button for as long as you hold it.</p>` +
     PADDLES.map(p => {
       const k = `paddle.${p}`, name = `<span>${p}<span class="dim sm"> ${EXTRA[p]}</span></span>`;
       if (draft[k] === null) return `<div class="extra">${name}${unread}</div>`;
-      const time = (part, text) => `<label class="sm">${text}<input type="number" min="${part === 'hold' ? 2 : 0}" max="${MAX_PRESS}" step="2" data-k="${k}" data-p="${part}" aria-label="${p} ${text.toLowerCase()} in milliseconds">ms</label>`;
-      return `<div class="extra">${name}<span class="times">${time('hold', 'Press')}${time('gap', 'Gap')}</span>${select(p, k, 'target', [['', 'Set in the ZD app'], ...TARGETS, ...(p === 'M3' || p === 'M4' ? Object.keys(FRONT) : []), NOTHING])}<div class="dim sm says" data-says="${k}"></div></div>`;
+      return `<div class="extra">${name}${select(p, k, 'target', [['', 'Set in the ZD app'], ...TARGETS, ...(p === 'M3' || p === 'M4' ? Object.keys(FRONT) : []), NOTHING])}<div class="dim sm says" data-says="${k}"></div></div>`;
     }).join('') + '<p class="dim sm about">Macros, keyboard keys and turbo are set in the ZD app. LegendCTL shows them, and keeps macros and keys in saved profiles and restore points, but not turbo.' + (Object.values(settings.turbo).includes(null) ? ' It couldn’t read some of the turbo settings.' : '') + '</p>',
   rum: () => slider('Left grip', 'Low, heavy rumble', 'vibration', 'leftGrip') + slider('Right grip', 'Light, fast rumble', 'vibration', 'rightGrip') +
     slider('Left trigger', 'Rumble in the trigger', 'vibration', 'leftTrigger') + slider('Right trigger', 'Rumble in the trigger', 'vibration', 'rightTrigger') +
@@ -95,14 +155,16 @@ const VIEWS = {
     const saved = profiles.all(), old = points.all();
     return `<h2>On the controller</h2><div class="cards">${Array.from({ length: PROFILES }, (_, i) => `<button class="card" data-do="edit" data-id="${i}"><span class="tag sm"></span><b>${nth(i)}</b>${'<span class="dim sm"></span>'.repeat(3)}</button>`).join('')}</div>
       <div class="using"><span id="using"></span><button class="btn go" data-do="use"></button></div>
+      ${aside.some(a => a.profile === editing) ? '<h2>Changes set aside</h2>' : ''}${aside.map((a, i) => a.profile !== editing ? '' : row(esc(described(changes(a.settings, a.draft), a.draft)), `From before ${esc(words(a.before))}, ${when(a.at, 'medium')}`,
+        `<div class="pair"><button class="btn" data-do="bring" data-id="${i}">Bring back</button><button class="btn" data-do="forget" data-id="${i}">Delete</button></div>`)).join('')}
       <h2>Saved in this browser</h2><form class="row" data-form="save"><div>Save ${nth(editing)} here<div class="dim sm">Keeps everything you can change here, macros and keyboard keys, with changes you haven’t applied yet</div></div>
       <div class="pair"><input class="text" name="name" maxlength="64" placeholder="Name" aria-label="Profile name" autocomplete="off"><button class="btn">Save</button></div></form>` +
       saved.map(p => `<form class="row" data-form="rename" data-id="${esc(p.id)}">${p.id === renaming ? `<div><input class="text" name="name" maxlength="64" value="${esc(p.name)}" aria-label="New name" autocomplete="off"></div><div><button class="btn">Rename</button></div>` :
         `<div>${esc(p.name)}<div class="dim sm">Saved ${when(p.last_modified_at)}</div></div><div class="pair"><button type="button" class="btn" data-do="load" data-id="${esc(p.id)}" aria-label="Load ${esc(p.name)} into ${nth(editing)}">Load into ${nth(editing)}</button>
-        <select data-more="${esc(p.id)}" aria-label="More for ${esc(p.name)}"><option value="" hidden>More</option><option value="rename">Rename</option><option value="replace">Replace with what’s on screen</option><option value="save">Save as a file</option><option value="remove">Delete</option></select></div>`}</form>`).join('') +
+        <details><summary class="btn" aria-label="More for ${esc(p.name)}">More</summary><div>${Object.entries(MORE).map(([what, text]) => `<button type="button" data-more="${what}" data-id="${esc(p.id)}">${text}</button>`).join('')}</div></details></div>`}</form>`).join('') +
       (undoable ? row(esc(undoable.what), '', '<button class="btn" data-do="restore">Bring it back</button>') : '') +
-      `<h2>Restore points</h2><p class="dim sm">Saved in this browser before each change. The name says which profile it was. Loading one puts it into ${nth(editing)}.</p>` +
-      (old.length ? old.slice(0, allPoints ? old.length : 5).map(p => row(esc(p.name), when(p.created_at) + (/^Profile \d,/.test(p.name) ? '' : '. From an older version of this page, so it’s Profile 1 without the extra buttons'), `<button class="btn" data-do="point" data-id="${esc(p.id)}" aria-label="Load the settings from ${when(p.created_at)}">Load</button>`)).join('') : row('None yet', '', '')) +
+      `<h2>Restore points</h2><p class="dim sm">Saved in this browser before each change. The name says which profile it was. Loading one puts it into ${nth(editing)}. LegendCTL keeps ${MAX_POINTS}: the first one for each profile, and the newest.</p>` +
+      (old.length ? old.slice(0, allPoints ? old.length : 5).map(p => row(esc(p.name), when(p.created_at) + (/^Profile \d,/.test(p.name) ? gaps(p) : '. From an older version of this page, so it’s Profile 1 without the extra buttons'), `<button class="btn" data-do="point" data-id="${esc(p.id)}" aria-label="Load the settings from ${when(p.created_at)}">Load</button>`)).join('') : row('None yet', '', '')) +
       (old.length > 5 && !allPoints ? row('', '', `<button class="btn" data-do="points">Show all ${old.length}</button>`) : '') +
       '<h2>Files</h2>' + row('Import', 'A backup, or profiles and restore points from the PC app. Its profiles are in %APPDATA%\\ZDUltimateLegend\\wrapper_profiles', '<button class="btn" data-do="import">Choose files</button>') +
       row('Back up', 'Puts all your profiles and restore points in one file. Clearing Chrome’s site data deletes the ones kept here', '<button class="btn" data-do="backup">Save backup</button>');
@@ -111,21 +173,30 @@ const VIEWS = {
     row('Firmware', '', settings.info?.firmware ?? unread) +
     '<h2>Set in the ZD app</h2><p class="dim sm">LegendCTL shows these but can’t change them.</p>' +
     row('Motion controls', '', settings.motion ?? unread) + row('Swapped controls', '', settings.swap ?? unread) + row('Goes to sleep', 'When you’re not using it', settings.sleep ?? unread) +
-    '<h2>Check</h2>' +
-    row('Reliability check', checked || `Reads everything ${CHECKS} times and compares the answers`, `<button class="btn" data-do="check">${busy === 'check' ? 'Checking' : 'Run check'}</button>`) +
-    row('Results', 'Copies your settings and the check as text', '<button class="btn" data-do="copy">Copy results</button>') +
+    '<h2>Help</h2>' +
+    row('Details for a bug report', 'Copies these settings and your browser’s version as text', '<button class="btn" data-do="copy">Copy details</button>') +
     (installer ? row('Install', 'Opens LegendCTL in its own window', '<button class="btn" data-do="install">Install</button>') : '') +
     `<p class="dim sm about">${ABOUT}</p>`,
 };
 
 // Text that came from a person or a file, made safe to put in the page.
 const esc = s => s.replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
-const when = iso => new Date(iso).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
+const when = (iso, timeStyle = 'short') => new Date(iso).toLocaleString('en', { dateStyle: 'medium', timeStyle });
+
+// What a restore point is missing.
+const gaps = p => { const keys = points.missing(p); return keys.length ? `. Without ${list(keys)}, which couldn’t be read` : ''; };
 
 const ABOUT = 'LegendCTL is an independent, open-source project, not affiliated with or endorsed by ZD Gaming. Your settings and profiles stay in this browser. <a href="https://github.com/EvilHumphrey/LegendCTL" target="_blank" rel="noopener noreferrer">Source code</a>';
 const CONNECT = '<button class="btn go" data-do="connect">Connect controller</button>';
+const MORE = { rename: 'Rename', replace: 'Replace with what’s on screen', save: 'Save as a file', remove: 'Delete' };
+// Without a controller the Profiles page can't open, but what's saved here can still be taken along.
+function stored() {
+  const n = [[profiles.all().length, 'profile'], [points.all().length, 'restore point']].filter(([n]) => n).map(([n, what]) => `${n} ${what}${n === 1 ? '' : 's'}`);
+  return n.length ? `<div class="pair"><button class="btn" data-do="backup">Save backup</button><span class="dim sm">${words(n)} saved in this browser</span></div>` : '';
+}
 const MESSAGES = {
   start: () => ['Connect your controller', `<p>Plug it in with a USB cable, and unplug any other ZD controller. Close the ZD app and the LegendCTL PC app first, so only one app is talking to the controller.</p>${CONNECT}<p class="dim sm">This web version is new. It needs firmware 1.18 or newer. ${ABOUT}</p>`],
+  mixed: () => ['Only part of an update arrived', '<p>Check your internet connection, then reload this page. Nothing was sent to your controller.</p>'],
   unsupported: () => ['Open this in Chrome or Edge', '<p>This browser can’t talk to controllers over USB.</p>'],
   reading: () => ['Reading your settings', '<div class="bar"><i id="progress"></i></div>'],
   silent: () => ['Your controller didn’t answer', `<p>Close the ZD app and the LegendCTL PC app, unplug the controller, plug it back in and connect again. If it still doesn’t answer, its firmware is probably older than 1.18, which can’t share settings over USB.</p>${CONNECT}`],
@@ -146,6 +217,7 @@ function fill(html) {
 }
 
 function render(focus = false) {
+  outdated = false;
   const ready = state === 'ready';
   for (const b of $('nav').querySelectorAll('button')) {
     b.disabled = !ready;
@@ -153,7 +225,7 @@ function render(focus = false) {
   }
   const [title, body] = ready ? [PAGES[page], VIEWS[page]()] : MESSAGES[state]();
   $('title').textContent = title;
-  fill(ready ? body : `<div class="intro">${body}</div>`);
+  fill(ready ? body : `<div class="intro">${body}${['reading', 'mixed'].includes(state) ? '' : `<div id="kept">${stored()}</div>`}</div>`);
   if ($('why')) $('why').textContent = problem;
   $('side').hidden = !(ready && (page === 'sticks' || page === 'trig'));
   $('which').hidden = !ready || page === 'prof';
@@ -168,21 +240,25 @@ const at = (o, path) => path && o?.steps ? plain(o)?.[path] ?? '' : path ? path.
 // Brings every control, the 3D controller and the footer in line with `draft`.
 function sync() {
   const ready = state === 'ready';
+  if (ready && outdated && !busy) return render();
   if (ready) for (const el of $('page').querySelectorAll('[data-k]')) {
     const { k, p, v, unit } = el.dataset, z = draft[k];
     const value = p === 'effect' ? (lit(z) ? z.mode : 'Off') : at(z, p);
     if (v) el.setAttribute('aria-pressed', String(value) === v);
     else if (el.type === 'checkbox') el.checked = value;
     else if (el.type === 'color') el.value = hex(value);
-    else if (el.type !== 'number' || el !== document.activeElement) el.value = value?.other || value === null ? '' : value;
-    if (el.type === 'number') el.parentElement.hidden = value === '' || z.steps.length === 0;
+    else el.value = value?.other || value === null ? '' : value;
     if (el.type === 'range') {
       el.style.setProperty('--v', `${(value - el.min) / (el.max - el.min) * 100}%`);
-      el.nextElementSibling.textContent = unit === 'byte' ? `${Math.round(value / 2.55)}%` : value + unit;
+      const text = unit === 'byte' ? `${Math.round(value / 2.55)}%` : value + unit;
+      el.nextElementSibling.textContent = text;
+      el.setAttribute('aria-valuetext', text);
     }
   }
   if (ready) for (const el of $('page').querySelectorAll('[data-says]')) { const v = draft[el.dataset.says]; el.textContent = v?.other || v?.steps && !plain(v) ? describe(v) : ''; }
   if (ready) profilesOnController();
+  // One thing at a time, for what's saved here.
+  for (const b of $('page').querySelectorAll('[data-form] button, [data-more], [data-do=load], [data-do=point], [data-do=restore], [data-do=import]')) b.disabled = !!saving;
   const graph = ready && $('page').querySelector('[data-curve]');
   if (graph) {
     const points = draft[graph.dataset.curve];
@@ -195,16 +271,20 @@ function sync() {
     for (const b of $('page').querySelectorAll('[data-preset]')) b.setAttribute('aria-pressed', same(PRESETS[points.length][b.dataset.preset], points));
   }
   if (ready) {
-    const strip = z => lit(z) ? hex(z.color) : '#9a9da4';
+    const strip = z => lit(z) ? hex(z.color) : null;
     scene?.paint(strip(draft['light.1']), strip(draft['light.2']));
   }
-  const n = edited().length, working = !!busy;
-  $('page').inert = busy === 'apply' || busy === 'check';
+  // What came of saving something shows once the page isn't busy, or reading another profile would wipe it. So would Apply, also after unplugging.
+  if ((!busy || busy !== 'apply' && ['unplugged', 'failed'].includes(state)) && late.length) { notes = [...notes, ...late]; late = []; }
+  const n = edited().length, working = !!busy, said = ready || !notes.length || !untold ? notes : [...notes, whatsAside()];
+  // Nothing can be edited meanwhile, so don't let it look like it.
+  $('page').inert = ready && working && opening === null;
   // While another profile is being read, everything but the cards is still about the last one.
-  for (const el of $('page').children) el.inert = opening !== null && !el.matches('.cards');
+  for (const el of $('page').children) el.inert = ready && opening !== null && !el.matches('.cards');
   $('note').replaceChildren(...(busy === 'apply' ? [progress] : opening !== null ? [`Reading ${nth(opening)}`] : n && !notes.length ? [`${n} ${n === 1 ? 'change' : 'changes'} not applied yet.`] :
-    notes.length ? notes : ready ? [`This is what ${nth(editing)} has now.`, waiting().length ? `Not applied yet: your changes to ${words(waiting())}.` : ''].filter(Boolean) : ['Your settings only change when you press Apply.']).map(t => Object.assign(document.createElement('div'), { textContent: t })));
-  $('again').hidden = !ready || !!n || busy === 'apply';
+    said.length ? said : [ready ? `This is what ${nth(editing)} had when last read.` : 'Your settings only change when you press Apply.', waiting().length ? `Not applied yet: your changes to ${words(waiting())}.` : '',
+      aside.length ? whatsAside() : ''].filter(Boolean)).map(t => Object.assign(document.createElement('div'), { textContent: t })));
+  $('again').hidden = !ready || (!!n && !Object.values(fresh()).includes(null)) || busy === 'apply';
   $('back').hidden = !ready || !!n || !previous || busy === 'apply';
   $('undo').hidden = $('apply').hidden = !ready || !(n || busy === 'apply');
   for (const id of ['again', 'back', 'undo', 'apply']) $(id).disabled = working;
@@ -218,7 +298,7 @@ function profilesOnController() {
   which.value = opening ?? editing;
   which.disabled = !!busy && opening === null;
   for (const b of $('page').querySelectorAll('.card')) {
-    const i = +b.dataset.id, { step, deadzones: d, polling } = i === editing ? settings : cards[i] ?? {}, [tag, , ...lines] = b.children;
+    const i = +b.dataset.id, { step, deadzones: d, polling } = i === editing ? fresh() : cards[i] ?? {}, [tag, , ...lines] = b.children;
     b.setAttribute('aria-pressed', i === (opening ?? editing));
     b.setAttribute('aria-busy', i === opening);
     const mine = i === editing ? edited().length : parked[i];
@@ -237,14 +317,13 @@ function profilesOnController() {
 }
 
 function edit(k, p, value) {
-  if (busy) return;
+  if (busy) return sync();
   notes = [];
+  loaded = null;
   const z = draft[k];
   if (FIELDS.get(k).several) {
-    const was = plain(z);
-    if (p !== 'target' && !(Number.isInteger(value) && value >= (p === 'hold' ? 1 : 0) && value <= MAX_PRESS)) return sync(); // Still typing.
-    // A new button keeps the times it had. One that did nothing, or had a macro, starts fresh.
-    draft[k] = bind({ ...(was && was.target !== NOTHING && { hold: was.hold, gap: was.gap }), target: was?.target, [p]: value });
+    // The button it has comes with the times it has, so picking that one again isn't a change.
+    draft[k] = settings[k] && plain(settings[k])?.target === value ? structuredClone(settings[k]) : bind({ target: value });
     return sync();
   }
   if (p === 'effect') { z.mode = value; if (value !== 'Off') z.on = true; }
@@ -289,10 +368,10 @@ async function load(d, keep = [], which = null) {
   if (busy) return;
   busy = 'read';
   previous = null;
-  if (d !== device || which === null) parked = {};
+  if (d === device) park(); else lose();
   device = d;
   settings = draft = null;
-  checked = '';
+  stale = [];
   notes = keep;
   show('reading');
   const p = new Controller(d, stuck.set);
@@ -304,38 +383,60 @@ async function load(d, keep = [], which = null) {
       const used = await p.inUse(), shown = which ?? used ?? 0;
       const all = await p.readAll(v => { if ($('progress')) $('progress').style.width = `${v * 100}%`; }, {}, shown), others = [];
       if (all) for (let i = 0; i < PROFILES; i++) others[i] = i === shown ? null : await p.glance(i);
-      if (device === d) [inUse, editing, cards] = [used, shown, others];
+      // It may have switched since it was asked.
+      if (device === d) [inUse, editing] = [all ? all.info?.profile ?? null : used, shown];
+      if (device === d && all) cards = others.with(shown, glance(all));
       return all;
     });
     if (device !== d) return;
     busy = '';
-    if (s) { settings = s; draft = structuredClone(settings); }
+    if (s) open(s);
+    if (s && edited().length && !notes.includes(KEPT)) notes.push(KEPT);
+    if (s && untold) { notes.push(whatsAside()); untold = false; }
     show(s ? 'ready' : 'silent');
     if (!s) await p.close();
   } catch (e) {
-    if (device === d) { busy = ''; device = null; show('failed', e.message); }
+    if (device === d) { busy = ''; lose(); show('failed', e.message); }
     p.retire();
     await p.close().catch(() => {});
-  } finally { busy = ''; if (state === 'ready') sync(); replaced(); }
+  } finally { busy = ''; sync(); replaced(); }
+}
+
+// Shows the profile that was just read, with the edits that were waiting for it.
+function open(s) {
+  const kept = parked[editing];
+  delete parked[editing];
+  [settings, draft, stale, loaded] = [s, structuredClone(s), [], null];
+  if (!kept) return;
+  ({ settings, draft } = kept);
+  refresh(s);
 }
 
 // Only allowed controllers show up here. With two plugged in, the person picks one.
 async function known() {
   const found = (await navigator.hid.getDevices()).filter(d => pickInterface([d]));
-  // What happened before it was unplugged isn't about whatever is plugged in now.
-  if (found.length === 1 && !device && !busy) load(found[0], notes.length ? ['Before the controller was unplugged:', ...notes] : []);
+  if (found.length === 1 && !device && !busy) load(found[0], before());
 }
+// What happened before it was unplugged isn't about whatever is plugged in now.
+const before = () => notes.length ? ['Before the controller was unplugged:', ...notes] : [];
 
 // A controller plugged in while the page was still busy with the last one.
-const replaced = () => { if (state === 'unplugged') known(); };
+function replaced() {
+  const { d, keep } = chosen ?? {};
+  chosen = null;
+  // The one that was picked goes before one that connected by itself.
+  if (d && d !== device) load(d, device ? keep : before()); else if (state === 'unplugged') known();
+}
 
 async function connect() {
-  if (busy) return;
   let devices;
   try { devices = await navigator.hid.requestDevice({ filters: [DEVICE_FILTER] }); } catch (e) { return show('failed', e.message); }
   if (!devices.length) return; // The person closed the picker.
   const d = pickInterface(devices);
-  if (d) await load(d); else show('failed', 'The browser found the controller but not its settings connection.');
+  if (!d) return show('failed', 'The browser found the controller but not its settings connection.');
+  if (!busy) return load(d, state === 'unplugged' ? before() : []);
+  chosen = { d, keep: [...notes] };
+  if (!device) show('reading');
 }
 
 // Shows another of the controller's profiles, for editing. The controller keeps using the same one.
@@ -345,21 +446,17 @@ async function choose(p) {
   opening = p;
   let q, next;
   await quietly(async pad => {
-    let s;
-    do { q = opening; s = q === editing ? settings : await pad.readAll(undefined, {}, q); } while (q !== opening);
+    const heard = [];
+    do { q = opening; if (q !== editing) heard.push([q, await pad.readAll(undefined, {}, q)]); } while (q !== opening);
     return () => {
       [next, opening] = [opening, null];
-      if (q === editing) return;
-      if (!s) { notes = [`Couldn’t read ${nth(q)}.`]; return; }
-      const { step, deadzones, polling } = settings, kept = parked[q];
-      cards[editing] = { step, deadzones, polling };
-      if (edited().length) parked[editing] = { settings, draft };
-      delete parked[q];
-      [editing, previous, undoable, checked] = [q, null, null, ''];
-      if (kept) { ({ settings, draft } = kept); refresh(s); } else {
-        inUse = s.info?.profile ?? inUse;
-        [settings, draft] = [s, structuredClone(s)];
-      }
+      // The ones that were only picked for a moment count too.
+      for (const [i, s] of heard) if (s) { cards = cards.with(i, glance(s)); inUse = s.info?.profile ?? null; } else { missed(); notes = [`Couldn’t read ${nth(i)}.`]; }
+      const s = heard.at(-1)?.[1];
+      if (q === editing || !s) return;
+      park();
+      [editing, previous] = [q, null];
+      open(s);
     };
   });
   opening = null;
@@ -375,26 +472,28 @@ async function use() {
     const done = await pad.use(p), now = done ? p : await pad.inUse();
     return () => {
       inUse = now;
-      notes = switched = [now === p ? `The controller is using ${nth(p)} now.` : now === null ? `Couldn’t confirm that the controller switched to ${nth(p)}.` : `The controller didn’t switch. It’s using ${nth(now)}.`];
+      switched = now === p ? `The controller is using ${nth(p)} now.` : now === null ? `Couldn’t confirm that the controller switched to ${nth(p)}.` : `The controller didn’t switch. It’s using ${nth(now)}.`;
+      notes = [switched];
     };
   });
 }
 
 // Talks to the controller without leaving the page. `job` returns what to show afterwards.
-async function quietly(job) {
+async function quietly(job, note = []) {
   if (busy) return;
   busy = 'read';
-  notes = [];
+  notes = note;
   sync();
   const d = device, p = pad;
   try {
     const done = await alone(d, () => job(p, d));
     busy = '';
-    if (device === d) { done(); render(); }
+    if (device === d) { notes = []; done(); render(); }
   } catch (e) {
     busy = '';
-    if (device === d) { device = null; settings = draft = null; show('failed', e.message); }
+    if (device === d) { lose(); show('failed', e.message); }
   }
+  sync();
   replaced();
 }
 
@@ -402,10 +501,10 @@ async function quietly(job) {
 async function follow() {
   if (state !== 'ready' || busy || page !== 'prof' || document.hidden) return;
   const d = device, p = pad;
-  const now = await alone(d, () => busy ? null : p.inUse()).catch(() => null);
-  if (now === null || device !== d || busy || state !== 'ready' || now === inUse) return;
+  const now = await alone(d, () => busy ? undefined : p.inUse()).catch(() => null);
+  if (now === undefined || device !== d || busy || state !== 'ready' || now === inUse) return;
   inUse = now;
-  if (notes === switched) notes = []; // It said which one was in use before.
+  notes = notes.filter(n => n !== switched); // It said which one was in use before.
   sync();
 }
 
@@ -447,7 +546,7 @@ async function applyEdits() {
   notes = [];
   progress = 'Checking your controller';
   sync();
-  let r;
+  let r, seen = null, without = [];
   try {
     r = await alone(d, async () => {
       const one = await onlyOne(d);
@@ -458,16 +557,22 @@ async function applyEdits() {
       if (!fresh) throw new Error('The controller didn’t answer.');
       // It has to include everything about to change.
       const gap = keys.find(k => !same(fresh[k], from[k]));
-      if (gap) return { stopped: fresh[gap] === null ? 'unreadable' : 'moved', key: gap, results: {} };
-      points.add(`${nth(from.profile)}, before changing ${brief(keys)}`, fresh);
-      return p.apply(from, to, (n, of) => { progress = `Applying ${Math.min(n + 1, of)} of ${of}`; sync(); }, () => onlyOne(d));
+      if (gap) return { stopped: fresh[gap] === null ? 'unreadable' : 'moved', key: gap, results: {}, settings: fresh };
+      seen = fresh;
+      without = [...FIELDS.keys()].filter(k => fresh[k] === null);
+      await points.add(`${nth(from.profile)}, before changing ${brief(keys)}`, fresh);
+      if (device !== d) throw new Error('The controller was unplugged.');
+      const done = await p.apply(from, to, (n, of) => { progress = `Applying ${Math.min(n + 1, of)} of ${of}`; sync(); }, () => onlyOne(d));
+      return done.key && !Object.keys(done.results).length ? { ...done, settings: await p.readAll(undefined, {}, from.profile) } : done;
     });
   } catch (e) {
     // Controller.apply() only throws if it sent nothing.
     busy = '';
     notes = [e.name === 'QuotaExceededError' ? 'There’s no room left to save a restore point, so nothing was sent. Back up your profiles, then delete some.' : 'Nothing was sent.'];
-    if (device === d && e.name !== 'QuotaExceededError') { device = null; settings = draft = null; show('failed', e.message); } else sync();
-    return;
+    if (device !== d) return sync();
+    if (e.name !== 'QuotaExceededError') { lose(); return show('failed', e.message); }
+    refresh(seen);
+    return render();
   }
   busy = '';
   if (!r) {
@@ -477,33 +582,79 @@ async function applyEdits() {
 
   if (r.key && !Object.keys(r.results).length) {
     const why = r.stopped === 'moved' ? `${label(r.key)} changed on the controller since this page read it` : `Couldn’t read ${label(r.key).toLowerCase()} first`;
-    if (device === d) await load(d, [`${why}, so nothing was sent.`], from.profile);
-    return;
+    notes = [`${why}, so nothing was sent.`];
+    if (device === d) if (r.settings) refresh(r.settings); else missed();
+    return device === d ? render() : sync();
   }
   notes = outcome(r);
+  if (without.length) notes.push(`The restore point doesn’t have ${list(without)}, because ${without.length > 1 ? 'they' : 'it'} couldn’t be read.`);
   if (r.key) notes.push(r.stopped === 'moved' ? `Stopped because ${label(r.key)} changed on the controller at the same time.` : `Stopped because ${label(r.key)} couldn’t be read.`);
   if (r.stopped === 'crowded') notes.push('Stopped because another controller was plugged in. Unplug one, then apply again.');
   if (device !== d) return sync(); // Unplugged meanwhile: that message is already on screen, now with the outcome.
-  if (!r.settings) { device = null; settings = draft = null; return show('failed', 'The controller stopped answering partway.'); }
+  if (!r.settings) { lose(); return show('failed', 'The controller stopped answering partway.'); }
   settings = r.settings;
-  inUse = settings.info?.profile ?? inUse;
-  checked = ''; // That was about the settings before this.
-  // Keep whatever didn't stick as an unapplied change, so Apply tries it again.
+  inUse = settings.info?.profile ?? null;
+  loaded = null;
+  // Keep whatever isn't known to have stuck as an unapplied change, so Apply tries it again. Not on the page
+  // if it can't be read now: the controller may have the old value or the new one, so nothing tells what's a change.
+  const left = keys.filter(k => r.results[k].status !== 'saved'), unknown = left.filter(k => settings[k] === null);
+  stale = [];
   draft = structuredClone(settings);
-  for (const k of keys) if (['different', 'unsent'].includes(r.results[k].status) && settings[k] !== null) keepEdit(k, from[k], to[k]);
+  for (const k of left) if (settings[k] !== null) keepEdit(k, from[k], to[k]);
+  if (unknown.length) notes.push(setAside(unknown, { settings: from, draft: to }, 'the controller stopped answering'));
   const undoable = keys.filter(k => r.results[k].status === 'saved');
   previous = undoable.length ? { from, to, keys: undoable } : null;
   render();
 }
 
+// Puts other edits on the page with `put`, and sets aside the ones that were there. It reads the
+// controller first, so what the page says about the differences is true now.
+const instead = (put, before, failed) => quietly(async pad => {
+  const s = await pad.readAll(undefined, {}, editing);
+  return () => {
+    if (!s) { missed(); notes = [`Couldn’t read ${nth(editing)}, so ${failed}.`]; return; }
+    const was = loadedStill() ? null : { settings, draft };
+    refresh(s);
+    reset();
+    notes = [];
+    put();
+    const lost = was ? changes(was.settings, was.draft).filter(k => !same(draft[k], was.draft[k])) : [];
+    if (lost.length) notes.push(setAside(lost, was, before));
+  };
+}, [`Checking ${nth(editing)} first.`]);
+
+function bringBack(a) {
+  if (busy) return;
+  undoable = null;
+  instead(() => {
+    aside = aside.filter(b => b !== a);
+    const keys = changes(a.settings, a.draft), rest = keys.filter(k => again(k, a.settings[k], a.draft[k], settings[k]) === undefined);
+    for (const k of keys) if (!rest.includes(k)) keepEdit(k, a.settings[k], a.draft[k]);
+    const there = keys.filter(k => !rest.includes(k) && !edited().includes(k));
+    if (edited().length) notes.unshift('Your changes are back, but not applied yet.');
+    if (there.length) notes.push(there.length === keys.length ? 'The controller already has those changes.' : `The controller already has your ${there.length > 1 ? 'changes' : 'change'} to ${list(there)}.`);
+    if (!rest.length) return;
+    aside.unshift({ ...a, draft: { ...a.settings, ...Object.fromEntries(rest.map(k => [k, a.draft[k]])) } });
+    notes.push(`Still set aside: ${list(rest)}. ${rest.length > 1 ? 'They' : 'It'} couldn’t be read, or your change doesn’t fit what the controller has now.`);
+  }, 'you brought others back', 'nothing was brought back');
+}
+
 // Puts saved settings on the page. Like any other edit, nothing changes until Apply.
-function loadSaved(p) {
+function loadSaved(from, id) {
+  undoable = renaming = null;
+  let saved;
+  try { saved = from.get(id); } catch (e) { notes = [`That didn’t work. ${e.message}`]; return render(); }
+  const p = from === points ? { ...saved, name: when(saved.created_at) } : saved;
+  instead(() => { putOnPage(p); loaded = { from, p: saved, draft: structuredClone(draft) }; }, `you loaded “${p.name}”`, `“${p.name}” wasn’t loaded`);
+}
+// Whether the page only has what was loaded, and that can just be loaded again.
+const loadedStill = () => !!loaded && same(draft, loaded.draft) && loaded.from.all().some(q => same(q, loaded.p));
+function putOnPage(p) {
   const { values, left } = fit(p.snapshot, settings);
   draft = { ...structuredClone(settings), ...values };
   notes = [edited().length ? `Loaded “${p.name}”. Press Apply to change ${brief(edited())} in ${nth(editing)}.` :
     left.length ? `Nothing in “${p.name}” to change here.` : `Everything in “${p.name}” is the same as what ${nth(editing)} has now.`];
-  // An update cut short can leave the last version's profiles.js, which hasn't got this, for offline use.
-  const odd = (profiles.renamed?.(p) ?? []).filter(m => edited().includes(`paddle.${m}`));
+  const odd = profiles.renamed(p).filter(m => edited().includes(`paddle.${m}`));
   if (odd.length) notes.push(`“${p.name}” may be from before some button names were fixed, so ${words(odd)} may do something else than when you saved it. Check ${odd.length === 1 ? 'it' : 'them'} on the Buttons page before you apply.`);
   if (left.length) notes.push(`Left alone: ${list(left)}. This controller keeps ${left.length === 1 ? 'it' : 'them'} differently, or it couldn’t be read.`);
 }
@@ -515,27 +666,51 @@ function download(name, data) {
 const fileName = s => s.replace(/[^\p{L}\p{N} _-]/gu, '').trim() || 'profile';
 
 // Everything the Profiles page does to what's saved. None of it touches the controller.
-function keep(what, id, name) {
-  if (busy) return;
-  undoable = null;
+async function keep(what, id, name) {
+  if (busy || saving) return;
+  if (what === 'load') return loadSaved(profiles, id);
+  if (what === 'point') return loadSaved(points, id);
+  const undo = undoable, from = nth(editing);
+  // Something that was only read before counts as unread: part of it may have changed since.
+  const now = { ...draft, ...Object.fromEntries(stale.map(k => [k, null])) }, unread = [...FIELDS.keys()].filter(k => now[k] === null);
+  let said = [];
+  undoable = renaming = null;
   notes = [];
-  renaming = null;
+  saving++;
+  sync();
   try {
-    const unread = [...FIELDS.keys()].filter(k => draft[k] === null);
-    const p = what === 'add' ? null : (what === 'point' ? points : profiles).get(id);
-    if (what === 'add') notes = [`Saved “${profiles.add(name, draft)}”.`, unread.length ? `${list(unread)} couldn’t be read, so ${unread.length > 1 ? 'they aren’t' : 'it isn’t'} in it.` : ''].filter(Boolean);
-    else if (what === 'load') loadSaved(p);
-    else if (what === 'point') loadSaved({ ...p, name: when(p.created_at) });
-    else if (what === 'ask') renaming = id;
-    else if (what === 'rename') profiles.rename(id, name);
-    else if (what === 'save') download(`${fileName(p.name)}.json`, asFile(p));
-    else if (what === 'replace' && unread.some(k => fromSnapshot(p.snapshot)[k] !== undefined)) { // It would lose those.
-      notes = [`“${p.name}” wasn’t replaced, because it has settings that couldn’t be read from ${nth(editing)}: ${list(unread.filter(k => fromSnapshot(p.snapshot)[k] !== undefined))}. Press Read again and try once more, or save a new one.`];
-    } else if (what === 'replace') undoable = { what: `Replaced “${p.name}”`, p, after: profiles.replace(id, draft) };
-    else if (what === 'remove') { profiles.remove(id); undoable = { what: `Deleted “${p.name}”`, p }; }
-  } catch (e) { notes = [e.name === 'QuotaExceededError' ? 'This browser has no room left for that. Back up your profiles, then delete some.' : `That didn’t work. ${e.message}`]; }
-  render();
+    if (what === 'add') said = [`Saved “${await profiles.add(name, now)}”.`, unread.length ? `${list(unread)} couldn’t be read, so ${unread.length > 1 ? 'they aren’t' : 'it isn’t'} in it.` : ''].filter(Boolean);
+    else if (what === 'ask') renaming = profiles.get(id).id;
+    else if (what === 'rename') await profiles.rename(id, name);
+    else if (what === 'save') {
+      const p = profiles.get(id), [only, newer] = webOnlyNames(p);
+      download(`${fileName(p.name)}.json`, asFile(p));
+      if (only.length) said.push(`The PC app can’t use ${words(only)} from this file, so it leaves ${only.length === 1 ? 'that one' : 'those'} out. This page can.`);
+      if (newer.length) said.push(`PC app 2.6.8 and older can’t use ${words(newer)} from this file. Newer versions can.`);
+    } else if (what === 'replace') {
+      const { was, now: after, lost } = await profiles.replace(id, now);
+      if (lost) said = [`“${was.name}” wasn’t replaced, because it has settings that couldn’t be read from ${from}: ${list(lost)}. Press Read again and try once more, or save a new one.`];
+      else undoable = { what: `Replaced “${was.name}”`, p: was, after };
+    } else if (what === 'remove') {
+      const was = await profiles.remove(id);
+      undoable = { what: `Deleted “${was.name}”`, p: was };
+    } else if (what === 'restore') await profiles.restore(undo.p, undo.after);
+  } catch (e) {
+    said = [e.name === 'QuotaExceededError' ? 'This browser has no room left for that. Back up your profiles, then delete some.' : `That didn’t work. ${e.message}`];
+    if (what === 'restore') undoable = undo; // So it can be tried again.
+  } finally { saving--; }
+  if (undoable && !said.length && page !== 'prof') said = [`${undoable.what}. You can bring it back on the Profiles page.`];
+  told(said);
   $('page').querySelector('[data-form=rename] input')?.select();
+}
+
+// Shows what came of saving something, also if the controller was unplugged meanwhile.
+function told(said) {
+  late.push(...said);
+  outdated = true;
+  if (state === 'ready' && !busy) return render();
+  if ($('kept')) $('kept').innerHTML = stored();
+  sync();
 }
 
 function chooseFiles() {
@@ -544,88 +719,58 @@ function chooseFiles() {
   input.click();
 }
 async function importFiles(files) {
+  if (!busy) notes = [];
   const added = [], problems = [];
   let fine = 0, old = 0, tooOld = 0;
+  saving++;
+  sync();
   for (const f of files) try { const r = await importFile(f); added.push(...r.added); old += r.points; tooOld += r.tooOld; fine++; } catch (e) { problems.push(`Couldn’t import ${f.name}. ${e.name === 'QuotaExceededError' ? 'This browser has no room left.' : e.message}`); }
-  undoable = null;
+  saving--;
   const got = [...(added.length > 5 ? [`${added.length} profiles`] : added), ...(old ? [`${old} restore ${old === 1 ? 'point' : 'points'}`] : [])];
-  notes = [got.length ? `Imported ${words(got)}.` : fine && !tooOld ? 'You already have everything in there.' : '',
-    tooOld && `Left out ${tooOld} restore ${tooOld === 1 ? 'point' : 'points'} older than the ones kept here.`, ...problems].filter(Boolean);
-  if (state === 'ready' && !busy) render();
+  told([got.length ? `Imported ${words(got)}.` : fine && !tooOld ? 'You already have everything in there.' : '',
+    tooOld && `Left out ${tooOld} restore ${tooOld === 1 ? 'point' : 'points'} older than the ones kept here.`, ...problems].filter(Boolean));
 }
 
 // Shows newer values from the controller, keeping any edits on top of them.
+const KEPT = 'Your changes are still here, but not applied yet.';
 function refresh(newer) {
-  const old = settings, mine = draft, next = { ...old, ...newer };
-  inUse = newer.info?.profile ?? inUse;
+  const old = settings, mine = draft, next = { ...old, ...newer }, missed = changes(old, mine).filter(k => next[k] === null);
+  for (const k of missed) next[k] = old[k]; // Without a value to edit, the edit would be lost.
+  stale = missed;
+  if (missed.length) notes.push(`Couldn’t read ${list(missed)} just now.`);
+  inUse = newer.info?.profile ?? null;
   // Which profile is in use isn't one of its settings, and a turbo that couldn't be read hasn't changed.
-  if (same({ ...next, info: old.info, turbo: old.turbo }, old) && Object.entries(next.turbo).every(([b, v]) => v === null || v === old.turbo[b])) { settings = next; return; }
+  const differs = (a, b) => a !== null && b !== null && !same(a, b);
+  const changed = Object.keys(next).some(k => !['info', 'turbo'].includes(k) && differs(next[k], old[k])) || SLOTS.some(b => differs(next.turbo[b], old.turbo[b]));
+  if (!changed && [...FIELDS.keys()].every(k => same(next[k], old[k]))) { settings = next; return; }
   // An old-style curve next to a new-style one was never real.
   if (next['curve.left']?.length + next['curve.right']?.length === 11) for (const k of ['curve.left', 'curve.right']) if (next[k].length === 3) next[k] = null;
   settings = next;
   draft = structuredClone(next);
   previous = null;
-  notes = ['Your controller’s settings had changed, so this page now shows the new ones.'];
+  if (changed) notes.push('Your controller’s settings had changed, so this page now shows the new ones.');
   for (const k of changes(old, mine)) keepEdit(k, old[k], mine[k]);
-  if (edited().length) notes.push('Your other edits are still here, but not applied yet.');
-}
-
-async function check() {
-  if (busy) return;
-  busy = 'check';
-  notes = [];
-  sync();
-  const d = device, p = pad;
-  // Starts out unknown, in case a read gives up before getting to everything.
-  const latest = Object.fromEntries(Object.entries(settings).map(([k, v]) => [k, k === 'profile' ? v : k === 'turbo' ? Object.fromEntries(Object.keys(v).map(b => [b, null])) : null]));
-  const known = o => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== null));
-  // What any of the reads got. Something none of them could read isn't shown as if it were known.
-  // One full read as text, or null if any part of it is missing.
-  const read = async () => {
-    const seen = {};
-    try { await alone(d, () => p.readAll(undefined, seen, editing)); } finally { for (const k in seen) latest[k] = k === 'turbo' ? { ...seen.turbo, ...latest.turbo, ...known(seen.turbo) } : seen[k] ?? latest[k] ?? null; }
-    return [...Object.values(seen), ...Object.values(seen.turbo ?? {})].every(v => v !== null) ? JSON.stringify(seen) : null;
-  };
-  const first = await read().catch(() => null), started = performance.now();
-  let matched = 0, n = 0;
-  p.stats = { sent: 0, missed: 0, retried: 0, slowest: 0 };
-  try {
-    for (; n < CHECKS; n++) {
-      if (device !== d) return;
-      checked = `Reading ${n + 1} of ${CHECKS}`;
-      if (page === 'conn' && state === 'ready') render();
-      const s = await read();
-      if (s && s === first) matched++;
-    }
-    const { sent, missed, slowest } = p.stats;
-    checked = `${matched} of ${CHECKS} reads were complete and matched. ${missed} of ${sent} questions went unanswered. Slowest answer ${Math.round(slowest)} ms. Each full read took ${((performance.now() - started) / CHECKS / 1000).toFixed(2)} s.`;
-  } catch (e) {
-    if (device === d) checked = `Stopped after ${n} reads. ${e.message}`;
-  } finally {
-    busy = '';
-    if (device === d && settings) refresh(latest); // Don't go on showing something older than what was just read.
-    if (state === 'ready') render(); else sync(); // Unplugged: make the page usable again.
-    replaced();
-  }
+  if (edited().length) notes.push(KEPT);
 }
 
 async function copy(button) {
-  const text = JSON.stringify({ settings, check: checked || 'not run', stats: pad.stats, browser: navigator.userAgent }, null, 1);
+  // Which profile is in use can have changed since the settings were read.
+  const now = fresh(), text = JSON.stringify({ settings: { ...now, info: now.info && { ...now.info, profile: inUse } }, not_read_last_time: stale, stats: pad.stats, browser: navigator.userAgent }, null, 1);
   try { await navigator.clipboard.writeText(text); button.textContent = 'Copied'; } catch { button.textContent = 'Couldn’t copy'; }
 }
 
 $('nav').insertAdjacentHTML('beforeend', Object.entries(PAGES).map(([k, n]) => `<button data-page="${k}"><svg viewBox="0 0 18 18" aria-hidden="true">${ICONS[k]}</svg>${n}</button>`).join(''));
-$('nav').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { page = b.dataset.page; renaming = null; undoable = null; render(); } });
+$('nav').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { page = b.dataset.page; renaming = null; render(); } });
 $('side').addEventListener('click', e => { if (e.target.dataset.side) { side = e.target.dataset.side; render(); } });
 $('again').addEventListener('click', () => { if (device) load(device, [], editing); });
 $('which').addEventListener('change', e => choose(+e.target.value));
 setInterval(follow, 2000);
-$('undo').addEventListener('click', () => { if (busy) return; draft = structuredClone(settings); notes = []; sync(); });
+$('undo').addEventListener('click', () => { if (busy) return; reset(); notes = []; render(); });
 // Only undoes what the last Apply changed, and only on the page. Apply sends it.
 $('back').addEventListener('click', () => {
   if (busy || !previous) return;
   for (const k of previous.keys) draft[k] = putBackField(k, previous.from[k], previous.to[k], draft[k]);
-  previous = null;
+  previous = loaded = null;
   notes = [];
   sync();
 });
@@ -634,22 +779,25 @@ $('page').addEventListener('input', e => {
   const { k, p } = e.target.dataset, v = e.target.value;
   if (!k) return;
   edit(k, p, e.target.type === 'checkbox' ? e.target.checked : e.target.type === 'color' ? [1, 3, 5].map(i => parseInt(v.slice(i, i + 2), 16)) :
-    e.target.type === 'number' ? (v ? Number(v) : null) : e.target.type === 'range' || p === 'usb' ? Number(v) : v);
+    e.target.type === 'range' || p === 'usb' ? Number(v) : v);
 });
 $('page').addEventListener('click', e => {
   const b = e.target.closest('button');
   if (!b) return;
   const { id } = b.dataset;
-  if (b.dataset.do) ({ edit: () => choose(+id), use, load: () => keep('load', id), point: () => keep('point', id), points: () => { allPoints = true; render(); }, restore: () => { const { p, after } = undoable; undoable = null; try { profiles.restore(p, after); } catch { notes = ['This browser has no room left for that.']; } render(); },
-    import: chooseFiles, backup: () => download(`LegendCTL backup ${new Date().toISOString().slice(0, 10)}.json`, backup()), connect, check, copy: () => copy(b), install: () => installer.prompt() })[b.dataset.do]();
+  if (b.dataset.do) ({ edit: () => choose(+id), use, load: () => keep('load', id), point: () => keep('point', id), points: () => { allPoints = true; render(); }, restore: () => keep('restore'),
+    bring: () => bringBack(aside[+id]), forget: () => { if (busy) return; aside.splice(+id, 1); notes = []; render(); },
+    import: chooseFiles, backup: () => download(`LegendCTL backup ${new Date().toISOString().slice(0, 10)}.json`, backup()), connect, copy: () => copy(b), install: () => installer.prompt() })[b.dataset.do]();
   else if (b.dataset.preset) { const k = `curve.${side}`; edit(k, '', structuredClone(PRESETS[draft[k].length][b.dataset.preset])); }
+  else if (b.dataset.more) keep(b.dataset.more === 'rename' ? 'ask' : b.dataset.more, id);
   else if (b.dataset.k) edit(b.dataset.k, b.dataset.p, b.dataset.v);
 });
-$('page').addEventListener('change', e => {
-  if (e.target.type === 'number') { e.target.blur(); sync(); } // Shows what was understood, if it wasn't a time.
-  const id = e.target.dataset.more, what = e.target.value;
-  if (id !== undefined) keep(what === 'rename' ? 'ask' : what, id);
-});
+// An open menu closes when something else is clicked or focused, or with Escape.
+const closeMenu = (but = null) => { for (const m of $('page').querySelectorAll('details[open]')) if (!m.contains(but)) m.open = false; };
+addEventListener('pointerdown', e => closeMenu(e.target));
+addEventListener('focusin', e => closeMenu(e.target));
+$('page').addEventListener('toggle', e => { if (e.target.open) e.target.lastElementChild.scrollIntoView({ block: 'nearest' }); }, true);
+$('page').addEventListener('keydown', e => { const m = e.key === 'Escape' && e.target.closest('details[open]'); if (m) { m.open = false; m.firstElementChild.focus(); } });
 $('page').addEventListener('submit', e => {
   e.preventDefault();
   const f = e.target;
@@ -680,7 +828,7 @@ $('page').addEventListener('keydown', e => {
 addEventListener('storage', e => {
   if (e.key === 'legendctl-saved' && state === 'ready' && page === 'prof' && !busy && ![...$('page').querySelectorAll('.text')].some(t => t.value)) render();
 });
-addEventListener('beforeunload', e => { if (busy === 'apply') e.preventDefault(); });
+addEventListener('beforeunload', e => { if (busy === 'apply' || saving || edited().length || waiting().length || aside.length) e.preventDefault(); });
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); installer = e; if (state === 'ready' && page === 'conn') render(); });
 addEventListener('appinstalled', () => { installer = null; if (state === 'ready') render(); });
 
@@ -692,13 +840,15 @@ const sticks = () => {
 scene = createScene($('pad'), sticks);
 if (!scene) $('pad').hidden = true;
 
-if (!navigator.hid) show('unsupported');
+if (!whole) show('mixed');
+else if (!navigator.hid) show('unsupported');
 else {
   render();
   navigator.hid.addEventListener('disconnect', e => {
+    if (e.device === chosen?.d) { chosen = null; if (!device) show('unplugged'); }
     if (e.device !== device) return;
     pad?.drop();
-    device = settings = draft = previous = null;
+    lose();
     notes = [];
     show('unplugged');
   });

@@ -569,6 +569,86 @@ class PruneTests(unittest.TestCase):
             # The newest first_readable_connect must survive.
             self.assertNotIn("rp_20260524_110000_c0ffee", pruned)
 
+    def test_prune_keeps_the_first_launch_copy_and_points_taken_before_a_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RestorePointStore(tmp)
+            store.save(_make_rp(
+                id="rp_20260501_100000_0000aa",
+                created_at="2026-05-01T10:00:00Z",
+                trigger_type="first_readable_connect",
+                product_string="ZD Ultimate Legend",
+            ))
+            store.save(_make_rp(
+                id="rp_20260502_100000_0000bb",
+                created_at="2026-05-02T10:00:00Z",
+                trigger_type="before_safe_import_apply",
+                product_string="ZD Ultimate Legend",
+            ))
+            for day in range(10, 20):
+                store.save(_make_rp(
+                    id=f"rp_202605{day}_100000_0000{day}",
+                    created_at=f"2026-05-{day}T10:00:00Z",
+                    trigger_type="first_readable_connect",
+                    product_string="ZD Ultimate Legend",
+                ))
+
+            store.prune(max_count=4, max_disk_mb=999)
+
+            self.assertEqual(
+                {rp.id for rp in store.list()[0]},
+                {
+                    "rp_20260501_100000_0000aa",
+                    "rp_20260502_100000_0000bb",
+                    "rp_20260518_100000_000018",
+                    "rp_20260519_100000_000019",
+                },
+            )
+
+    def test_prune_keeps_the_first_and_newest_launch_copy_of_every_controller_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RestorePointStore(tmp)
+            for day in range(1, 7):
+                profile = 1 if day <= 3 else 2
+                store.save(replace(
+                    _make_rp(
+                        id=f"rp_2026050{day}_100000_00000{day}",
+                        created_at=f"2026-05-0{day}T10:00:00Z",
+                        trigger_type="first_readable_connect",
+                    ),
+                    controller_profile=profile,
+                    schema_version=SCHEMA_VERSION if profile == 1 else 3,
+                ))
+            store.prune(max_count=1, max_disk_mb=999)
+            self.assertEqual(
+                sorted(rp.created_at[8:10] for rp in store.list()[0]), ["01", "03", "04", "06"]
+            )
+
+    def test_prune_removes_the_right_file_when_two_share_an_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RestorePointStore(tmp)
+            for day, trigger in (
+                (1, "first_readable_connect"),
+                (2, "before_safe_import_apply"),
+                (3, "first_readable_connect"),
+                (4, "first_readable_connect"),
+            ):
+                store.save(_make_rp(
+                    id=f"rp_2026050{day}_100000_00000{day}",
+                    created_at=f"2026-05-0{day}T10:00:00Z",
+                    trigger_type=trigger,
+                    product_string="ZD Ultimate Legend",
+                ))
+            launch = next(Path(tmp).glob("*20260503*.json"))
+            # A hand-made copy of the third, in both possible listing orders.
+            for name in ("0_copy.json", "zz_copy.json"):
+                launch.with_name(name).write_bytes(launch.read_bytes())
+
+            store.prune(max_count=3, max_disk_mb=999)
+
+            self.assertEqual(
+                sorted(rp.created_at[8:10] for rp in store.list()[0]), ["01", "02", "04"]
+            )
+
     def test_prune_disk_cap_enforces_byte_budget(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = RestorePointStore(tmp)

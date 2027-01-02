@@ -1,18 +1,17 @@
 """Isolated REAL-render gate for the trust-front-door scroll anchor.
 
 Runs OUTSIDE unittest discovery (no ``test_`` prefix on the filename), invoked
-per-method in a subprocess by ``test_screens_diagnostics`` — the same pattern
-as ``isolated_home_reference_height``. One DPG context per process: a second
-create/destroy cycle in the same process hits the known teardown segfault.
+per-method in a subprocess by ``test_screens_diagnostics``. One DPG context per
+process: a second create/destroy cycle in the same process hits the known
+teardown segfault.
 
 Why this exists (REVISION 5 + 6): the anchor's geometry/timing was
 mock-validated and hardware-falsified THREE times — the hardcoded container
 identity, the rect_min coordinate math (child_window items expose NO rect_min,
 so the offset silently raised and focus_item's own ensure-visible scroll
 overscrolled the windowed chain by ~160px), and the attempt budget (the
-rail/wide autosize chain publishes its scroll range only on the 4th-5th
-rendered frame after a rebuild, so a 5-attempt budget had zero headroom and
-real-hardware latency at the maximized size exhausted it — the click landed at
+layout publishes its scroll range only some rendered frames after a rebuild, so
+a 5-attempt budget had zero headroom and real-hardware latency at the maximized size exhausted it — the click landed at
 the top). These tests render the REAL Diagnostics screen in a REAL viewport,
 drive the REAL consume + deferred-drain flow across rendered frames, and gate
 both the landing geometry ([0, 40]px of the discovered container's visible
@@ -157,9 +156,8 @@ class IsolatedDiagnosticsFrontDoorScrollTest(unittest.TestCase):
         """Timing gate: REAL app cadence — drain every frame from the click.
 
         This is the timing shape that failed hardware P3 (round-2 verify,
-        maximized): the rail autosize chain publishes its scroll range only
-        on the 4th-5th rendered frame after the rebuild (probe-measured), so
-        an anchor attempt budget without headroom exhausts before the range
+        maximized): the layout publishes its scroll range only some rendered
+        frames after the rebuild, so an anchor attempt budget without headroom exhausts before the range
         exists and the click lands at the top (probe: cap 4 -> final scroll
         0.0). Asserts the anchor actually landed: final scroll > 0 and equal
         to the card's pos-derived offset minus the margin (the pos API is
@@ -211,27 +209,16 @@ class IsolatedDiagnosticsFrontDoorScrollTest(unittest.TestCase):
         finally:
             dpg.destroy_context()
 
-    def test_windowed_anchor_lands_matrix_card_at_container_top(self) -> None:
-        # 1480 < the 1600 wide threshold: the windowed chain (the shape the
-        # 2026-07-06 hardware verify caught overscrolling by ~130px).
+    def test_anchor_lands_matrix_card_at_container_top(self) -> None:
         self._run_anchor_and_measure(1480)
 
-    def test_rail_anchor_lands_matrix_card_at_container_top(self) -> None:
-        # 1920 >= threshold: the rail/wide chain.
-        self._run_anchor_and_measure(1920)
-
-    def test_rail_maximized_anchor_lands_matrix_card_at_container_top(self) -> None:
-        # The operator's REAL maximized geometry (2576x1408 physical, from the
-        # round-2 verify captures) — the shape hardware P3 failed at.
+    def test_maximized_anchor_lands_matrix_card_at_container_top(self) -> None:
         self._run_anchor_and_measure(2576, 1408)
 
-    def test_rail_real_timing_anchor_scrolls(self) -> None:
-        self._run_real_timing_and_assert_landed(1920, 1040)
+    def test_real_timing_anchor_scrolls(self) -> None:
+        self._run_real_timing_and_assert_landed(1480, 1040)
 
-    def test_rail_maximized_real_timing_anchor_scrolls(self) -> None:
-        # The hardware-P3 configuration AND cadence: maximized geometry with
-        # drains from frame 0. Gates the attempt budget against the
-        # range-publish latency.
+    def test_maximized_real_timing_anchor_scrolls(self) -> None:
         self._run_real_timing_and_assert_landed(2576, 1408)
 
 

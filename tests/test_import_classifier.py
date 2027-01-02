@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from dataclasses import replace
 
 from zd_app.models import WrapperProfile
 from zd_app.services import import_classifier
@@ -21,6 +22,7 @@ from zd_app.services.settings_service import (
     ButtonSlot,
     ControllerButtonTarget,
     ControllerSnapshot,
+    FrontAction,
     LightingMode,
     LightingSettings,
     LightingZone,
@@ -28,6 +30,7 @@ from zd_app.services.settings_service import (
     MotionMappingMode,
     MotionMappingTarget,
     MotionSettings,
+    PaddleStep,
     PollingRate,
     RgbColor,
     SensitivityAnchor,
@@ -79,6 +82,47 @@ def _snapshot_payload() -> dict:
         last_modified_at="2026-05-22T00:00:00+00:00",
         snapshot=snapshot,
     ).to_dict()
+
+
+_EXTRA_BUTTONS = {
+    MacroSlot.M1: BackPaddleBinding(ControllerButtonTarget.A),
+    MacroSlot.M2: BackPaddleBinding(ControllerButtonTarget.B, press_ms=25, gap_ms=300),
+    MacroSlot.M3: BackPaddleBinding(FrontAction.CHANGE_LIGHTS),
+    MacroSlot.M4: BackPaddleBinding.from_steps(
+        (PaddleStep(0x0F, 300, 600), PaddleStep(0x04, 20, 20, keyboard=True)), loop=True
+    ),
+    MacroSlot.LM: BackPaddleBinding(None),
+}
+
+
+class ExtraButtonTests(unittest.TestCase):
+    def _classify(self, buttons=None, **options):
+        payload = _snapshot_payload()
+        snapshot = WrapperProfile.from_dict(payload).snapshot
+        payload["snapshot"] = snapshot_to_dict(
+            replace(snapshot, back_paddle_bindings=_EXTRA_BUTTONS)
+        )
+        if buttons is not None:
+            payload["snapshot"]["web_only"]["buttons"] = buttons
+        return classify_import(payload, existing_names=set(), **options)
+
+    def test_a_macro_is_left_out_and_the_rest_is_not(self) -> None:
+        for options in ({}, {"policy": ImportPolicy(fail_on_unknown=True)}):
+            with self.subTest(**options):
+                result = self._classify(**options)
+                kept = {k: v for k, v in _EXTRA_BUTTONS.items() if k is not MacroSlot.M4}
+                self.assertEqual(result.profile.snapshot.back_paddle_bindings, kept)
+                self.assertEqual(result.unknown_fields, ["snapshot.web_only.extra_buttons.M4"])
+                self.assertTrue(any("macro" in warning for warning in result.warnings))
+                [shown] = [
+                    change.imported_value for change in result.categories[RiskCategory.LAYOUT]
+                    if change.key == "back_paddle_bindings"
+                ]
+                self.assertEqual(set(shown), {slot.name for slot in kept})
+
+    def test_what_only_the_website_can_set_is_listed(self) -> None:
+        result = self._classify({"A": [2, 0, 4]})
+        self.assertIn("snapshot.web_only", result.unknown_fields)
 
 
 class HappyPathClassificationTests(unittest.TestCase):

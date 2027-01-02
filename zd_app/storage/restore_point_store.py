@@ -203,7 +203,16 @@ class RestorePointStore:
         UI disclosure per the "Atomic write and corruption behavior" rule.
         """
 
-        valid: list[RestorePoint] = []
+        files, skipped = self._read_all()
+        return [rp for _path, rp in files], skipped
+
+    def _read_all(self) -> tuple[list[tuple[Path, RestorePoint]], list[SkippedFile]]:
+        """Like :meth:`list`, with each restore point's own file.
+
+        Files can share an id, for example after one is copied by hand.
+        """
+
+        valid: list[tuple[Path, RestorePoint]] = []
         skipped: list[SkippedFile] = []
         for path in self.base_dir.glob("*.json"):
             try:
@@ -232,8 +241,8 @@ class RestorePointStore:
                 logger.warning("could not load restore point %s: %s", path.name, exc)
                 skipped.append(SkippedFile(path=str(path), error=scrub_paths(str(exc))))
                 continue
-            valid.append(self._with_attempt(rp))
-        valid.sort(key=lambda rp: rp.created_at, reverse=True)
+            valid.append((path, self._with_attempt(rp)))
+        valid.sort(key=lambda item: item[1].created_at, reverse=True)
         return valid, skipped
 
     def load(self, rp_id: str) -> RestorePoint:
@@ -293,114 +302,89 @@ class RestorePointStore:
 
         Order:
         1. Always keep ids in ``protect``.
-        2. Always keep the newest ``first_readable_connect`` per device
-           ``product_string``.
+        2. Always keep the oldest and newest ``first_readable_connect`` per
+           device ``product_string`` and controller profile. The oldest is the
+           closest thing to the settings from before LegendCTL changed anything.
         3. Prefer pruning auto-created snapshots (trigger.type != ``manual``)
-           oldest-first to satisfy ``max_count``.
+           to satisfy ``max_count``: ``first_readable_connect`` copies first,
+           then the ones taken before a write, each oldest-first.
         4. If ``max_disk_mb`` is still exceeded, allow pruning manual
            snapshots oldest-first.
         """
 
-        protect_set = set(protect)
-        valid, skipped = self.list()
-        unreadable = {file.path for file in skipped}
-        # Map id -> path so we can unlink without re-glob'ing.
-        id_to_path: dict[str, Path] = {}
-        for path in self.base_dir.glob("*.json"):
-            # A file we couldn't use may still have the id of one we could.
-            if str(path) in unreadable:
-                continue
-            try:
-                payload = read_guarded_json(path)
-            except (OSError, ValueError, RecursionError, json.JSONDecodeError):
-                continue
-            if not isinstance(payload, dict):
-                continue
-            payload_id = payload.get("id")
-            if isinstance(payload_id, str):
-                id_to_path[payload_id] = path
+        files, _skipped = self._read_all()
 
-        # Compute "newest first_readable_connect per device" protection.
-        baseline_protect: set[str] = set()
-        baseline_seen: dict[str, str] = {}   # product_string -> rp.created_at
-        for rp in valid:
-            if rp.trigger.type != "first_readable_connect":
-                continue
-            key = rp.device_identity.product_string or "__unknown__"
-            prior = baseline_seen.get(key)
-            if prior is None or rp.created_at > prior:
-                baseline_seen[key] = rp.created_at
-        for rp in valid:
-            if rp.trigger.type != "first_readable_connect":
-                continue
-            key = rp.device_identity.product_string or "__unknown__"
-            if baseline_seen.get(key) == rp.created_at:
-                baseline_protect.add(rp.id)
+        # Compute "oldest and newest first_readable_connect per device" protection.
+        def whose(rp: RestorePoint) -> tuple[str, int]:
+            return rp.device_identity.product_string or "__unknown__", rp.controller_profile
 
-        full_protect = protect_set | baseline_protect
+        baseline_times: dict[tuple[str, int], list[str]] = {}
+        for _path, rp in files:
+            if rp.trigger.type == "first_readable_connect":
+                baseline_times.setdefault(whose(rp), []).append(rp.created_at)
+        full_protect = set(protect)
+        for _path, rp in files:
+            if rp.trigger.type == "first_readable_connect":
+                times = baseline_times[whose(rp)]
+                if rp.created_at in (min(times), max(times)):
+                    full_protect.add(rp.id)
 
-        # Auto-created candidates, oldest-first. Manual snapshots are pruned
-        # only by disk cap below.
-        auto_oldest_first: list[RestorePoint] = sorted(
-            (rp for rp in valid if rp.trigger.type != "manual"),
-            key=lambda rp: rp.created_at,
+        # Auto-created candidates, launch copies first, then oldest-first.
+        # Manual snapshots are pruned only by disk cap below.
+        auto = sorted(
+            (item for item in files if item[1].trigger.type != "manual"),
+            key=lambda item: (
+                item[1].trigger.type != "first_readable_connect",
+                item[1].created_at,
+            ),
         )
-        manual_oldest_first: list[RestorePoint] = sorted(
-            (rp for rp in valid if rp.trigger.type == "manual"),
-            key=lambda rp: rp.created_at,
+        manual = sorted(
+            (item for item in files if item[1].trigger.type == "manual"),
+            key=lambda item: item[1].created_at,
         )
 
         pruned: list[str] = []
-        remaining = list(valid)
+        # By file, not id: two files can share an id.
+        remaining: dict[Path, RestorePoint] = dict(files)
 
-        def _prune_one(rp: RestorePoint) -> None:
-            path = id_to_path.get(rp.id)
-            if path is None or not path.exists():
-                return
-            path.unlink()
-            self._remove_attempt(rp.id)
+        def _prune_one(path: Path, rp: RestorePoint) -> None:
+            path.unlink(missing_ok=True)
+            del remaining[path]
+            if all(other.id != rp.id for other in remaining.values()):
+                self._remove_attempt(rp.id)
             pruned.append(rp.id)
-            remaining.remove(rp)
 
-        # Phase 1: max_count via auto-oldest-first.
-        for rp in auto_oldest_first:
+        # Phase 1: max_count via auto.
+        for path, rp in auto:
             if len(remaining) <= max_count:
                 break
-            if rp.id in full_protect:
-                continue
-            _prune_one(rp)
+            if rp.id not in full_protect:
+                _prune_one(path, rp)
 
         # Phase 2: max_disk_mb. Drop more auto first, then manual.
         budget_bytes = max_disk_mb * 1024 * 1024
+
         def _current_bytes() -> int:
             total = 0
-            for rp in remaining:
-                path = id_to_path.get(rp.id)
-                if path is not None and path.exists():
-                    try:
-                        total += path.stat().st_size
-                    except OSError:
-                        continue
+            for path in remaining:
+                try:
+                    total += path.stat().st_size
+                except OSError:
+                    continue
             return total
 
-        auto_remaining_oldest_first = [rp for rp in auto_oldest_first if rp in remaining]
-        for rp in auto_remaining_oldest_first:
+        for path, rp in auto + manual:
             if _current_bytes() <= budget_bytes:
                 break
-            if rp.id in full_protect:
+            if path not in remaining or rp.id in full_protect:
                 continue
-            _prune_one(rp)
-        for rp in manual_oldest_first:
-            if _current_bytes() <= budget_bytes:
-                break
-            if rp.id in full_protect:
-                continue
-            logger.warning(
-                "pruning manual restore point %s due to %d MB disk cap",
-                rp.id,
-                max_disk_mb,
-            )
-            _prune_one(rp)
+            if rp.trigger.type == "manual":
+                logger.warning(
+                    "pruning manual restore point %s due to %d MB disk cap",
+                    rp.id,
+                    max_disk_mb,
+                )
+            _prune_one(path, rp)
 
         return pruned
 

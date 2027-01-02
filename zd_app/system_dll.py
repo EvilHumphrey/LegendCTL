@@ -18,7 +18,7 @@ from functools import lru_cache
 LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
 _SYSTEM_DLL_NAMES = frozenset({
     "kernel32.dll", "user32.dll", "setupapi.dll", "hid.dll", "cfgmgr32.dll",
-    "dbghelp.dll", "ntdll.dll", "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll",
+    "dbghelp.dll", "dwmapi.dll", "ntdll.dll", "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll",
 })
 _native_load = getattr(_ctypes, "LoadLibrary", None)
 

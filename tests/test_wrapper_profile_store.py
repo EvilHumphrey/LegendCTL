@@ -473,6 +473,17 @@ class AtomicSaveTests(unittest.TestCase):
             self.assertEqual(loaded.description, "Ranked FPS")
             self.assertEqual(loaded.snapshot, _full_snapshot())
 
+    def test_a_profile_too_large_to_read_back_is_not_saved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = WrapperProfileStore(tmpdir)
+            store.save(_profile("Apex"))
+            before = (Path(tmpdir) / "apex.json").read_bytes()
+            for save in (store.save, store.save_new):
+                with self.assertRaises(WrapperProfileError):
+                    save(_profile("Apex", description="x" * 1024 * 1024))
+            self.assertEqual((Path(tmpdir) / "apex.json").read_bytes(), before)
+            self.assertEqual(len(list(Path(tmpdir).iterdir())), 1)
+
     def test_failed_write_leaves_existing_profile_intact(self) -> None:
         """A write that raises mid-stream must not corrupt the previous file."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -498,7 +509,7 @@ class AtomicSaveTests(unittest.TestCase):
                     self.handle.close()
 
             with patch("zd_app.storage.atomic_write.os.fdopen", FailingWriter):
-                with self.assertRaises(OSError):
+                with self.assertRaises(WrapperProfileError):
                     store.save(_profile("Apex Tuned", description="updated"))
 
             self.assertEqual(final_path.read_bytes(), before_bytes)
@@ -618,6 +629,21 @@ class AtomicSaveNewTests(unittest.TestCase):
             self.assertEqual(
                 (Path(tmpdir) / "race.json").read_bytes(), competitor_bytes
             )
+            self.assertEqual(list(Path(tmpdir).glob("*.tmp")), [])
+
+    @unittest.skipUnless(os.name == "nt", "a rename only refuses to replace on Windows")
+    def test_save_new_works_on_a_drive_without_hard_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch(
+            "zd_app.storage.wrapper_profile_store.os.link",
+            side_effect=OSError("not supported"),
+        ):
+            store = WrapperProfileStore(tmpdir)
+            first = store.save_new(_profile("Same", description="first"))
+            before = first.read_bytes()
+            second = store.save_new(_profile("Same", description="second"))
+
+            self.assertEqual((first.name, second.name), ("same.json", "same-2.json"))
+            self.assertEqual(first.read_bytes(), before)
             self.assertEqual(list(Path(tmpdir).glob("*.tmp")), [])
 
 

@@ -148,8 +148,8 @@ class ReleaseLockClosureTests(unittest.TestCase):
         self.assertIn("pyinstaller==6.22.3", build_input)
         self.assertIn("pyinstaller==6.22.3", release_lock["pyinstaller"])
         self.assertIn("pip-audit==2.10.1", release_input)
-        self.assertIn("urllib3==2.8.0", release_input)
-        self.assertIn("urllib3==2.8.0", release_lock["urllib3"])
+        self.assertIn("urllib3==2.8.1", release_input)
+        self.assertIn("urllib3==2.8.1", release_lock["urllib3"])
         self.assertIn("pip==26.2.2", release_input)
         self.assertIn("pip==26.2.2", release_lock["pip"])
         self.assertIn("filelock==4.7.0", release_input)
@@ -166,7 +166,7 @@ class ReleaseLockClosureTests(unittest.TestCase):
         self.assertIn("pip==26.2.2", lock_tools["pip"])
         self.assertIn("setuptools==84.2.1", tools_input)
         self.assertIn("setuptools==84.2.1", lock_tools["setuptools"])
-        self.assertEqual(_PINNED_PYTHON_VERSION, "3.14.10")
+        self.assertEqual(_PINNED_PYTHON_VERSION, "3.14.11")
 
     def test_release_lock_versions_match_all_recursive_build_roots(self) -> None:
         lock_versions = _locked_versions(LOCK)

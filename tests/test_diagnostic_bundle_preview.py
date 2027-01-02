@@ -29,13 +29,7 @@ def _sample_manifest() -> DiagnosticBundlePreviewManifest:
                 key="module_passports",
                 count=0,
                 member_count=0,
-                metadata={"active_count": 0, "archived_count": 0},
-            ),
-            DiagnosticBundlePreviewItem(
-                key="health_reports",
-                count=0,
-                member_count=0,
-                metadata={"markdown_count": 0, "json_count": 0},
+                metadata={"active_count": 0, "archived_count": 0, "check_count": 0},
             ),
             DiagnosticBundlePreviewItem(
                 key="wear_ledger",
@@ -121,8 +115,8 @@ class DiagnosticBundlePreviewModalTests(unittest.TestCase):
             self.assertIn("Nothing is uploaded", text)
             self.assertIn("Usernames and full paths are scrubbed", text)
             self.assertNotIn("VID/PID", text)
-            self.assertIn("Device & configuration summary (1)", text)
-            self.assertIn("Module passports (0)", text)
+            self.assertIn("Device summary (1)", text)
+            self.assertIn("Stick modules (0)", text)
             self.assertIn("Raw app/crash logs (0)", text)
             self.assertIn("Privacy:", text)
         finally:

@@ -134,6 +134,7 @@ class BoundedWriteTests(unittest.TestCase):
             open_write_handle=open_handle,
             open_read_write_handle=open_handle,
             close_handle=close_handle,
+            flush_input=lambda _handle: True,
             sleep=lambda _s: None,
         )
         service._polling_rate_suffix = ss.POLLING_RATE_SUFFIX  # Already read.
@@ -165,7 +166,7 @@ class BoundedWriteTests(unittest.TestCase):
         started = time.monotonic()
         result = service.set_polling_rate(PollingRate.HZ_1000)
         self.assertLess(time.monotonic() - started, _WAIT_S)
-        self.assertEqual(result.outcome, WriteOutcome.WRITE_FAILED)
+        self.assertEqual(result.outcome, WriteOutcome.UNKNOWN)
         self.assertEqual(result.error_code, ERROR_WRITE_TIMEOUT)
         self.assertTrue(service.connection_requires_readmission)
         self.assertEqual(self.closed, [_FIRST])
@@ -198,6 +199,8 @@ class BoundedWriteTests(unittest.TestCase):
         self.assertEqual(len(result.attempted_labels), 1)
         self.assertEqual(len(result.failed), 2)
         self.assertEqual(result.failed[0].error, t("apply.read.not_responding"))
+        self.assertEqual([f.problem for f in result.failed], ["unknown", "not_sent"])
+        self.assertTrue(result.failed[0].is_transient)
         self.assertEqual(
             result.failed[1].error, t("apply.error.not_responding_not_written")
         )
@@ -210,7 +213,9 @@ class BoundedWriteTests(unittest.TestCase):
         for again in (
             lambda: service.set_polling_rate(PollingRate.HZ_1000),
             lambda: service.set_step_size(10),
-            lambda: service.set_back_paddle_binding(ss.MacroSlot.M1, None),
+            lambda: service.set_back_paddle_binding(
+                ss.MacroSlot.M1, ss.BackPaddleBinding(None)
+            ),
         ):
             self.assertEqual(
                 result_error_text(again()), t("apply.read.not_responding")
@@ -274,7 +279,7 @@ class BoundedWriteTests(unittest.TestCase):
         with mock.patch.object(service, "_writer_started", restart_first):
             result = service.set_polling_rate(PollingRate.HZ_1000)
 
-        self.assertEqual(result.outcome, WriteOutcome.WRITE_FAILED)
+        self.assertEqual(result.outcome, WriteOutcome.NOT_SENT)
         self.assertEqual(kernel.writes, [])
         self.assertEqual(self.closed, [_FIRST])
         self.assertEqual(service._active_io_leases, {})
@@ -327,6 +332,7 @@ class BoundedWriteTests(unittest.TestCase):
             [failure.error for failure in result.failed],
             [t("apply.error.not_responding_not_written")],
         )
+        self.assertEqual([failure.problem for failure in result.failed], ["not_sent"])
         self.assertEqual(kernel.writes, [_FIRST])
 
     def test_read_error_1460_does_not_end_the_session(self) -> None:
@@ -386,12 +392,38 @@ class BoundedWriteTests(unittest.TestCase):
         self.assertFalse(service.write_timed_out)
         self.assertTrue(service.connection_requires_readmission)
 
+    def test_what_went_out_as_the_connection_ended_is_unknown(self) -> None:
+        # One that is still in the kernel may finish later, so it's the same.
+        for how in ("ok", "block"):
+            with self.subTest(how):
+                kernel = _FakeKernel32({_FIRST: [how]}, cancel_releases=False)
+                service = self._service(kernel)
+                dispatch = service._dispatch_write
+
+                def then_stop(*args, **kwargs):
+                    sent = dispatch(*args, **kwargs)
+                    service.stop()
+                    return sent
+
+                with mock.patch.object(service, "_dispatch_write", then_stop):
+                    result = service.set_step_size(10)
+                self.assertEqual(kernel.writes, [_FIRST])
+                self.assertEqual(result.outcome, WriteOutcome.UNKNOWN)
+                self.assertEqual(result_error_text(result), t("apply.read.not_responding"))
+                kernel.release.set()
+                self._wait_until(
+                    lambda: not service._active_writers, "blocked writer never cleared"
+                )
+
     def test_uncancellable_write_blocks_every_new_handle_until_it_returns(self) -> None:
         kernel = _FakeKernel32({_FIRST: ["block"], _SECOND: ["ok"]}, cancel_releases=False)
         service = self._service(kernel)
 
         result = service.set_polling_rate(PollingRate.HZ_1000)
         self.assertEqual(result.error_code, ERROR_WRITE_TIMEOUT)
+        # It may arrive at any time, so what was read before is outdated already.
+        self.assertEqual(service.setting_writes_begun, 1)
+        self.assertIsNone(service.last_setting_sent_at)
         # The kernel still owns the write: its handle must stay open, and an
         # explicit re-admission must not start a second one beside it.
         self.assertEqual(self.closed, [])
@@ -413,6 +445,7 @@ class BoundedWriteTests(unittest.TestCase):
             lambda: not service._active_writers, "blocked writer never cleared"
         )
         self.assertFalse(service.write_timed_out)
+        self.assertIsNotNone(service.last_setting_sent_at)
         self.assertEqual(self.closed, [_FIRST])
         self.assertEqual(service._active_io_leases, {})
         service._polling_rate_suffix = ss.POLLING_RATE_SUFFIX  # Read again.
@@ -432,18 +465,16 @@ class BoundedWriteTests(unittest.TestCase):
 
     def test_silent_then_blocked_controller_fails_the_whole_read_promptly(self) -> None:
         # The field sequence: the first query is accepted but never answered,
-        # then the next query blocks inside WriteFile.
+        # then the next query blocks inside WriteFile. Nothing is asked after that.
         kernel = _FakeKernel32({_FIRST: ["ok", "block"]})
         service = self._service(kernel)
 
-        with self.assertRaises(TimeoutError) as first:
-            service.get_all_settings()
-        self.assertNotIsInstance(first.exception, ControllerNotAcceptingWritesError)
-        started = time.monotonic()
-        with self.assertRaises(ControllerNotAcceptingWritesError):
-            service.get_all_settings()
-        self.assertLess(time.monotonic() - started, _WAIT_S)
-        self.assertEqual(kernel.writes, [_FIRST, _FIRST])
+        for _ in range(2):
+            started = time.monotonic()
+            with self.assertRaises(ControllerNotAcceptingWritesError):
+                service.get_all_settings()
+            self.assertLess(time.monotonic() - started, _WAIT_S)
+            self.assertEqual(kernel.writes, [_FIRST, _FIRST])
 
     def test_writer_thread_that_cannot_start_releases_its_lease(self) -> None:
         kernel = _FakeKernel32({_FIRST: ["ok"]})

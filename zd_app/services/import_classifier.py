@@ -18,14 +18,14 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Iterator, Mapping
 
 from zd_app.models import WrapperProfile
 from zd_app.storage._import_guards import MAX_IMPORT_JSON_DEPTH
-from zd_app.storage.snapshot_codec import snapshot_to_dict
+from zd_app.storage.snapshot_codec import WEB_ONLY_KEY, snapshot_to_dict
 from zd_app.storage.wrapper_profile_store import slugify, unique_display_name
 
 
@@ -467,6 +467,27 @@ def _inventory_unknown(
         result.blocked_fields.append(qualified)
 
 
+def _without_macros(profile: WrapperProfile, result: ImportResult) -> WrapperProfile:
+    """Leave the macros on extra buttons out: a file from elsewhere can't bring any."""
+
+    paddles = profile.snapshot.back_paddle_bindings or {}
+    macros = [slot for slot, binding in paddles.items() if binding.macro is not None]
+    if not macros:
+        return profile
+    for slot in macros:
+        result.unknown_fields.append(f"snapshot.{WEB_ONLY_KEY}.extra_buttons.{slot.name}")
+        result.warnings.append(f"Leaving out a macro: {slot.name}")
+    kept = {slot: binding for slot, binding in paddles.items() if slot not in macros}
+    return replace(profile, snapshot=replace(profile.snapshot, back_paddle_bindings=kept))
+
+
+def _has_buttons(snapshot: dict[str, Any]) -> bool:
+    """Whether a file from the website has buttons that only the website can set."""
+
+    web_only = snapshot.get(WEB_ONLY_KEY)
+    return isinstance(web_only, dict) and bool(web_only.get("buttons"))
+
+
 def classify_import(
     raw_payload: Any,
     *,
@@ -499,7 +520,7 @@ def classify_import(
     # Validate via the codec (schema_version + per-field ranges). A failure
     # leaves profile=None but we still surface foreign-key risks below.
     try:
-        result.profile = WrapperProfile.from_dict(raw_payload)
+        result.profile = _without_macros(WrapperProfile.from_dict(raw_payload), result)
     except (KeyError, ValueError, TypeError) as exc:
         result.warnings.append(f"Profile failed validation: {exc}")
 
@@ -516,6 +537,8 @@ def classify_import(
     snapshot = raw_payload.get("snapshot")
     if isinstance(snapshot, dict):
         for key in snapshot:
+            if key == WEB_ONLY_KEY and result.profile is not None and not _has_buttons(snapshot):
+                continue  # Extra buttons. What was left out of those is listed already.
             if key not in KNOWN_SNAPSHOT_KEYS:
                 _inventory_unknown(result, f"snapshot.{key}", policy, blocked=blocked)
 
@@ -523,7 +546,7 @@ def classify_import(
     # snapshot — foreign nested keys are already dropped, so no payload leaks
     # into a FieldChange and the preview reflects exactly what would be applied.
     if result.profile is not None:
-        normalized = snapshot_to_dict(result.profile.snapshot)
+        normalized = snapshot_to_dict(result.profile.snapshot, for_display=True)
         for preview_key, imported_value in _iter_preview_fields(normalized):
             category = FIELD_CATEGORY_MAP[preview_key]
             result.categories[category].append(

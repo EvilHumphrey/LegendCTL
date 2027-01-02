@@ -19,7 +19,7 @@ closure; they cannot introduce unrelated compatibility failures or be downgraded
 by the locked install. Any install, compatibility, or audit failure stops the job.
 
 Local release builds use the exact Python version pinned in `.python-version`
-(currently `3.14.10`, expected at `%LOCALAPPDATA%\Programs\Python\Python314\python.exe`):
+(currently `3.14.11`, expected at `%LOCALAPPDATA%\Programs\Python\Python314\python.exe`):
 
 ```powershell
 .\tools\setup_dev_env.ps1

@@ -15,16 +15,20 @@ import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Optional
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from zd_app.services.restore_point_service import (
+    any_read_succeeded,
     ControllerPresenceChangedError,
-    FRESH_READ_MAX_AGE_S,
     RestorePointService,
+    RestorePreviewOutdatedError,
     _COLLECTION_FIELDS,
     _SCALAR_FIELDS,
     _build_field_outcomes,
+    _filter_snapshot_for_restore,
+    restorable_field_names,
     verify_applied_snapshot,
 )
 from zd_app.services.settings_apply_coordinator import (
@@ -43,6 +47,7 @@ from zd_app.services.settings_service import (
     LightingSettings,
     LightingZone,
     MacroSlot,
+    PaddleStep,
     MotionMappingMode,
     MotionMappingTarget,
     MotionSettings,
@@ -76,6 +81,7 @@ from zd_app.services.settings_service import (
     TriggerSettings,
     TriggerVibrationMode,
     VibrationSettings,
+    WriteOutcome,
 )
 from zd_app.storage._import_guards import MAX_IMPORT_BYTES
 from zd_app.storage.restore_point_models import (
@@ -187,8 +193,8 @@ class _StubSettingsService:
     def get_zone_lighting(self, zone: LightingZone) -> Optional[LightingSettings]:
         return self.lighting_zones.get(zone)
 
-    def get_all_back_paddle_bindings(self):
-        return dict(self.back_paddles)
+    def get_back_paddle_binding(self, slot):
+        return self.back_paddles.get(slot)
 
     # -- setters ------------------------------------------------------------
 
@@ -438,14 +444,14 @@ class _StubSettingsService:
         # whole write+read-back op via its scripted set_zone_lighting outcome.
         return self.set_zone_lighting(zone, settings)
 
-    def set_back_paddle_binding(self, slot, target):
+    def set_back_paddle_binding(self, slot, binding):
         label = f"back_paddle_{slot.name}"
         return self._result_for(
             label,
             lambda: SetBackPaddleBindingResult(
                 outcome=SetBackPaddleBindingOutcome.OK,
                 slot=slot,
-                binding=BackPaddleBinding(target=target),
+                binding=binding,
                 error_code=None,
                 bytes_written=65,
                 payload_hex=None,
@@ -454,7 +460,7 @@ class _StubSettingsService:
             lambda: SetBackPaddleBindingResult(
                 outcome=SetBackPaddleBindingOutcome.WRITE_FAILED,
                 slot=slot,
-                binding=BackPaddleBinding(target=target),
+                binding=binding,
                 error_code=5,
                 bytes_written=0,
                 payload_hex=None,
@@ -506,7 +512,6 @@ def _prepare_and_restore(
     return service.restore(
         prepared,
         acknowledge_identity_unknown=True,
-        acknowledge_write_only_paddles=bool(prepared.write_only_paddle_slots),
         presence_guard=presence_guard,
     )
 
@@ -582,6 +587,103 @@ def _identity() -> DeviceIdentity:
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+
+
+class ReuseIdenticalCaptureTests(unittest.TestCase):
+    _TRIGGER = RestorePointTrigger(
+        type="first_readable_connect", source_label="First read", reason="test"
+    )
+
+    def _capture(self, service):
+        return service.capture(self._TRIGGER, reuse_identical=True)
+
+    def test_an_unchanged_controller_adds_no_second_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, store = _make_service(tmpdir=tmp)
+            stub.polling_rate = PollingRate.HZ_4000
+            stub.step_size = 255
+            first = self._capture(service)
+            self.assertEqual(self._capture(service).id, first.id)
+            self.assertEqual(len(store.list()[0]), 1)
+
+    def test_a_changed_or_differently_read_setting_is_saved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, store = _make_service(tmpdir=tmp)
+            stub.polling_rate = PollingRate.HZ_4000
+            stub.step_size = 255
+            self._capture(service)
+            stub.step_size = 200
+            self._capture(service)
+            stub.step_size = None
+            self._capture(service)
+            self.assertEqual(len(store.list()[0]), 3)
+
+    def test_only_copies_that_cleanup_keeps_are_reused(self) -> None:
+        # B sits between A and C, where cleanup may remove it.
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, store = _make_service(tmpdir=tmp)
+            moments = iter(range(4))
+            service._utc_now = lambda: datetime(
+                2026, 5, 24, 19, next(moments), tzinfo=timezone.utc
+            )
+            for step_size in (10, 20, 30, 20):
+                stub.step_size = step_size
+                self._capture(service)
+            points = store.list()[0]
+            self.assertEqual(len(points), 4)
+            store.prune(max_count=1)
+            self.assertEqual(
+                {rp.snapshot.step_size for rp in store.list()[0]}, {10, 20}
+            )
+
+    def test_a_copy_whose_id_is_shared_is_not_reused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, store = _make_service(tmpdir=tmp)
+            stub.step_size = 10
+            first = self._capture(service)
+            source = next(Path(tmp).glob("*.json"))
+            source.with_name(source.name.replace("first_readable_connect", "manual")).write_bytes(
+                source.read_bytes()
+            )
+            self.assertEqual([rp.id for rp in store.list()[0]], [first.id] * 2)
+            self.assertNotEqual(self._capture(service).id, first.id)
+
+    def test_nothing_is_reused_while_a_point_cannot_be_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, store = _make_service(tmpdir=tmp)
+            stub.step_size = 10
+            first = self._capture(service)
+            (Path(tmp) / "locked.json").write_text("{", encoding="utf-8")
+            self.assertNotEqual(self._capture(service).id, first.id)
+
+    def test_a_controller_change_during_the_lookup_is_noticed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, store = _make_service(tmpdir=tmp)
+            stub.step_size = 10
+            present = [True]
+            listing = store.list
+
+            def list_while_unplugged():
+                present[0] = False
+                return listing()
+
+            store.list = list_while_unplugged
+            self.assertIsNone(
+                service.capture(
+                    self._TRIGGER,
+                    reuse_identical=True,
+                    presence_guard=lambda: present[0],
+                )
+            )
+            self.assertEqual(listing()[0], [])
+
+    def test_other_captures_always_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, store = _make_service(tmpdir=tmp)
+            stub.step_size = 255
+            self._capture(service)
+            service.capture(self._TRIGGER)
+            self.assertEqual(len(store.list()[0]), 2)
 
 
 class CaptureFreshReadTests(unittest.TestCase):
@@ -661,62 +763,6 @@ class CaptureFreshReadTests(unittest.TestCase):
             rp = service.capture(_basic_trigger())
             assert rp is not None
             self.assertIn("Safe Import", rp.title)
-
-
-class CaptureCachedFallbackTests(unittest.TestCase):
-    def test_cached_snapshot_used_when_fresh_read_fails_and_cache_is_fresh(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            service, _stub, _store = _make_service(tmpdir=tmp, clock_now=1000.0)
-            cached = ControllerSnapshot(
-                polling_rate=PollingRate.HZ_2000,
-                vibration=None,
-                deadzones=None,
-                axis_inversion_left=None,
-                axis_inversion_right=None,
-                sensitivity_left=None,
-                sensitivity_right=None,
-                trigger_left=None,
-                trigger_right=None,
-                button_bindings={},
-                lighting_zones={},
-            )
-            rp = service.capture(
-                _basic_trigger(),
-                device_identity=_identity(),
-                cached_snapshot=cached,
-                cached_snapshot_ts=985.0,   # 15s old
-            )
-            assert rp is not None
-            self.assertEqual(rp.coverage.capture_source, CaptureSource.CACHED_SNAPSHOT)
-            self.assertEqual(rp.snapshot.polling_rate, PollingRate.HZ_2000)
-            self.assertEqual(
-                rp.coverage.fields["polling_rate"].state,
-                CoverageState.CAPTURED,
-            )
-
-    def test_cached_snapshot_ignored_when_too_old(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            service, _stub, _store = _make_service(tmpdir=tmp, clock_now=1000.0)
-            cached = ControllerSnapshot(
-                polling_rate=PollingRate.HZ_2000,
-                vibration=None,
-                deadzones=None,
-                axis_inversion_left=None,
-                axis_inversion_right=None,
-                sensitivity_left=None,
-                sensitivity_right=None,
-                trigger_left=None,
-                trigger_right=None,
-                button_bindings={},
-                lighting_zones={},
-            )
-            rp = service.capture(
-                _basic_trigger(),
-                device_identity=_identity(),
-                cached_snapshot=cached,
-                cached_snapshot_ts=1000.0 - (FRESH_READ_MAX_AGE_S + 5),
-            )
-            self.assertIsNone(rp)
 
 
 # ---------------------------------------------------------------------------
@@ -866,7 +912,7 @@ class CapturePruneRetentionTests(unittest.TestCase):
             apply_snapshot = service._apply_coordinator.apply_snapshot
             checkpoint_ids = []
 
-            def apply_with_checkpoint(snapshot):
+            def apply_with_checkpoint(snapshot, **_how):
                 valid, _ = store.list()
                 before = [rp for rp in valid if rp.trigger.type == "before_restore"]
                 self.assertEqual(len(before), 1)
@@ -882,6 +928,29 @@ class CapturePruneRetentionTests(unittest.TestCase):
             before = store.load(result.before_restore_point_id)
             self.assertEqual(before.trigger.type, "before_restore")
             self.assertEqual(store.load(target.id).id, target.id)
+
+    def test_the_result_says_which_of_the_controllers_profiles_it_was_for(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, _ = _make_service(tmpdir=tmp, settings_stub=_full_populated_stub())
+            stub.profile = 2
+            target = service.capture(_basic_trigger())
+            assert target is not None
+            self.assertEqual(_prepare_and_restore(service, target.id).controller_profile, 3)
+
+    def test_restoring_the_oldest_point_of_a_full_list_keeps_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _LowCapStore(tmp, max_count=2)
+            service = _make_prune_service(store)
+            target = service.capture(_basic_trigger())
+            other = service.capture(_basic_trigger())
+            assert target is not None and other is not None
+
+            result = _prepare_and_restore(service, target.id)
+
+            self.assertEqual(
+                {rp.id for rp in store.list()[0]}, {target.id, result.before_restore_point_id}
+            )
+            self.assertIsNotNone(store.load(target.id).last_restore_attempt)
 
     def test_capture_past_cap_prunes_oldest_auto_and_keeps_new_capture(self) -> None:
         # T6
@@ -1111,7 +1180,7 @@ class RestoreSessionPinningTests(unittest.TestCase):
                 reads.append(True)
                 return read()
 
-            def pinned_apply(snapshot):
+            def pinned_apply(snapshot, **_how):
                 self.assertIs(stub.bound_session, prepared.session_admission)
                 return apply(snapshot)
 
@@ -1152,7 +1221,7 @@ class RestoreSessionPinningTests(unittest.TestCase):
             prepared = service.prepare_restore(captured.id)
             apply = service._apply_coordinator.apply_snapshot
 
-            def rollover(snapshot):
+            def rollover(snapshot, **_how):
                 result = apply(snapshot)
                 stub.session = object()
                 return result
@@ -1193,7 +1262,6 @@ class RestoreKeepsWhatItCannotPutBackTests(unittest.TestCase):
             result = service.restore(
                 prepared,
                 acknowledge_identity_unknown=True,
-                acknowledge_write_only_paddles=bool(prepared.write_only_paddle_slots),
             )
             self.assertIn("vibration", stub.write_calls)
             self.assertNotIn("binding_A", stub.write_calls)
@@ -1216,7 +1284,6 @@ class RestoreKeepsWhatItCannotPutBackTests(unittest.TestCase):
                 result = service.restore(
                     prepared,
                     acknowledge_identity_unknown=True,
-                    acknowledge_write_only_paddles=bool(prepared.write_only_paddle_slots),
                 )
             self.assertIn("vibration", stub.write_calls)
             self.assertNotIn("binding_A", stub.write_calls)
@@ -1356,10 +1423,9 @@ class RestoreFlowTests(unittest.TestCase):
                             service.restore(
                                 prepared,
                                 acknowledge_identity_unknown=invalid,
-                                acknowledge_write_only_paddles=True,
                             )
                     with self.assertRaises(PermissionError):
-                        service.restore(prepared, acknowledge_write_only_paddles=True)
+                        service.restore(prepared)
                     capture.assert_not_called()
                     read.assert_not_called()
                     apply.assert_not_called()
@@ -1407,61 +1473,38 @@ class RestoreFlowTests(unittest.TestCase):
             # source edit with the older prepared payload.
             self.assertEqual(store.load(captured.id).snapshot.polling_rate, PollingRate.HZ_8000)
 
-    def test_write_only_paddles_require_ack_before_capture_or_write(self) -> None:
+    def test_extra_buttons_are_saved_and_put_back_with_their_macros(self) -> None:
+        macro = BackPaddleBinding.from_steps((PaddleStep(0x0F, 300, 600),), loop=True)
         with tempfile.TemporaryDirectory() as tmp:
             stub = _full_populated_stub()
-            stub.back_paddles = {
-                MacroSlot.M1: BackPaddleBinding(ControllerButtonTarget.A),
-            }
+            stub.back_paddles = {MacroSlot.M1: macro}
             service, _stub, store = _make_service(tmpdir=tmp, settings_stub=stub)
             captured = service.capture(_basic_trigger(), device_identity=_identity())
-            assert captured is not None
+            stub.back_paddles = {MacroSlot.M1: BackPaddleBinding(ControllerButtonTarget.A)}
             prepared = service.prepare_restore(captured.id)
-            self.assertEqual(prepared.write_only_paddle_slots, ("M1",))
-            before_ids = {rp.id for rp in store.list()[0]}
-            stub.write_calls.clear()
-
-            with patch.object(
-                service._apply_coordinator,
-                "apply_snapshot",
-                wraps=service._apply_coordinator.apply_snapshot,
-            ) as apply_snapshot:
-                for invalid_acknowledgement in (False, "false", 1, object()):
-                    with self.subTest(
-                        acknowledgement=repr(invalid_acknowledgement)
-                    ):
-                        with self.assertRaisesRegex(
-                            PermissionError,
-                            "explicit acknowledgement",
-                        ):
-                            service.restore(
-                                prepared,
-                                acknowledge_identity_unknown=True,
-                                acknowledge_write_only_paddles=(
-                                    invalid_acknowledgement  # type: ignore[arg-type]
-                                ),
-                            )
-
-                        self.assertEqual(stub.write_calls, [])
-                        self.assertEqual(
-                            {rp.id for rp in store.list()[0]},
-                            before_ids,
-                        )
-                apply_snapshot.assert_not_called()
-
+            [shown] = [
+                field for field in prepared.preview.fields
+                if field.field_name.startswith("back_paddle_bindings")
+            ]
+            self.assertEqual(shown.field_name, "back_paddle_bindings[M1]")
+            self.assertTrue(shown.will_change)
+            self.assertIn("Macro", shown.target_value)
             sent = []
-            service._on_back_paddle_apply = lambda *paddle: sent.append(paddle)
-            result = service.restore(
-                prepared,
-                acknowledge_identity_unknown=True,
-                acknowledge_write_only_paddles=True,
-            )
-            self.assertIn("back_paddle_M1", stub.write_calls)
-            # Can't be read back, so the caller has to be told what was sent.
+            stub.set_back_paddle_binding = lambda slot, binding: (
+                sent.append((slot, binding)),
+                stub.back_paddles.update({slot: binding}),
+                type(stub).set_back_paddle_binding(stub, slot, binding),
+            )[-1]
+            result = service.restore(prepared, acknowledge_identity_unknown=True)
+            self.assertEqual(sent, [(MacroSlot.M1, macro)])
+            [field] = [f for f in result.fields if f.field_name == "back_paddle_bindings"]
+            self.assertTrue(field.verify_matched)
+            # What it replaced can be put back too.
+            safety = store.load(result.before_restore_point_id).snapshot
             self.assertEqual(
-                sent, [(MacroSlot.M1, BackPaddleBinding(ControllerButtonTarget.A))]
+                safety.back_paddle_bindings,
+                {MacroSlot.M1: BackPaddleBinding(ControllerButtonTarget.A)},
             )
-            self.assertGreater(result.attempted, 0)
 
     def test_capture_guard_refuses_persistence_after_read(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1588,7 +1631,7 @@ class RestoreFlowTests(unittest.TestCase):
         def failed_read(*_args):
             raise TimeoutError("verification getter failed")
 
-        def apply_then_fail_reads(snapshot):
+        def apply_then_fail_reads(snapshot, **_how):
             applied = apply_snapshot(snapshot)
             # Exercise the real fresh_read error/provenance path after a
             # successful before-capture and write burst, without mocking it.
@@ -2004,12 +2047,252 @@ class ReadCurrentStateWithProvenanceTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+class OutdatedPreviewTests(unittest.TestCase):
+    def _prepared(self, tmp, *, before=lambda stub: None):
+        service, stub, _store = _make_service(tmpdir=tmp, settings_stub=_full_populated_stub())
+        target = service.capture(_basic_trigger(), device_identity=_identity())
+        before(stub)
+        return service, stub, target, service.prepare_restore(target.id)
+
+    def test_a_change_since_the_preview_stops_it_before_anything_is_sent(self) -> None:
+        def rate(stub):
+            stub.polling_rate = PollingRate.HZ_8000
+
+        def button(stub):
+            stub.button_bindings = {
+                ButtonSlot.A: ButtonMapping.controller_button(ControllerButtonTarget.Y)
+            }
+
+        for change in (rate, button):
+            with self.subTest(change.__name__), tempfile.TemporaryDirectory() as tmp:
+                service, stub, target, prepared = self._prepared(tmp)
+                self.assertEqual(prepared.preview.fields_changing, 0)
+                change(stub)
+                with self.assertRaises(RestorePreviewOutdatedError):
+                    service.restore(prepared, acknowledge_identity_unknown=True)
+                self.assertEqual(stub.write_calls, [])
+                # Once it was shown, it goes ahead.
+                self.assertEqual(service.prepare_restore(target.id).preview.fields_changing, 1)
+                _prepare_and_restore(service, target.id)
+                self.assertIn("vibration", stub.write_calls)
+
+    def test_a_button_that_changed_a_moment_ago_stops_it_too(self) -> None:
+        # The safety copy read it, or missed it. The last look before sending sees Y.
+        for read, stops in (
+            ("same", True),
+            ("same, but not in the preview", True),
+            ("nothing", True),
+            ("nothing, also in the preview", False),
+        ):
+            with self.subTest(read), tempfile.TemporaryDirectory() as tmp:
+                service, stub, target, _prepared = self._prepared(tmp)
+                was = dict(stub.button_bindings)
+                if "preview" in read:
+                    stub.button_bindings = {}
+                prepared = service.prepare_restore(target.id)
+                stub.button_bindings = was if "same" in read else {}
+                capture = service.capture
+
+                def changed_after(*args, **kwargs):
+                    saved = capture(*args, **kwargs)
+                    stub.button_bindings = {
+                        ButtonSlot.A: ButtonMapping.controller_button(ControllerButtonTarget.Y)
+                    }
+                    return saved
+
+                with patch.object(service, "capture", changed_after):
+                    if stops:
+                        with self.assertRaises(RestorePreviewOutdatedError):
+                            service.restore(prepared, acknowledge_identity_unknown=True)
+                        self.assertEqual(stub.write_calls, [])
+                    else:
+                        service.restore(prepared, acknowledge_identity_unknown=True)
+                        self.assertIn("vibration", stub.write_calls)
+
+    def test_a_macro_the_preview_missed_has_to_be_shown_first(self) -> None:
+        macro = BackPaddleBinding.from_steps((PaddleStep(0x0F, 300, 600), PaddleStep(0x10, 9, 9)))
+        has_it = {MacroSlot.M1: macro}
+        for found_by, first, then in (
+            ("the safety copy", has_it, {}), ("the last look", {}, has_it)
+        ):
+            with self.subTest(found_by), tempfile.TemporaryDirectory() as tmp:
+                stub = _full_populated_stub()
+                stub.back_paddles = {MacroSlot.M1: BackPaddleBinding(ControllerButtonTarget.A)}
+                service, _stub, _store = _make_service(tmpdir=tmp, settings_stub=stub)
+                target = service.capture(_basic_trigger(), device_identity=_identity())
+                stub.back_paddles = {}
+                prepared = service.prepare_restore(target.id)
+                capture = service.capture
+
+                def saved(*args, **kwargs):
+                    stub.back_paddles = dict(first)
+                    found = capture(*args, **kwargs)
+                    stub.back_paddles = dict(then)
+                    return found
+
+                with patch.object(service, "capture", saved):
+                    with self.assertRaises(RestorePreviewOutdatedError):
+                        service.restore(prepared, acknowledge_identity_unknown=True)
+                self.assertEqual(stub.write_calls, [])
+                # Once it was shown, it's replaced.
+                stub.back_paddles = dict(has_it)
+                result = _prepare_and_restore(service, target.id)
+                self.assertEqual(result.kept_bindings, ())
+                self.assertIn("back_paddle_M1", stub.write_calls)
+
+    def test_it_names_what_the_safety_copy_has_not_got(self) -> None:
+        def missed(stub):
+            stub.polling_rate = None
+            stub.button_bindings = {}
+
+        for miss, missing in ((lambda stub: None, ()), (missed, ("polling_rate", "button_bindings[A]"))):
+            with tempfile.TemporaryDirectory() as tmp:
+                service, stub, _target, prepared = self._prepared(tmp)
+                miss(stub)
+                result = service.restore(prepared, acknowledge_identity_unknown=True)
+                self.assertEqual(result.missing_before, missing)
+
+    def test_the_safety_copy_does_not_need_what_was_not_sent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, _target, prepared = self._prepared(tmp)
+            stub.polling_rate = None
+            stub.set_polling_rate = lambda _rate: SimpleNamespace(
+                outcome=SetPollingRateOutcome.NOT_SENT, error_code=None
+            )
+            result = service.restore(prepared, acknowledge_identity_unknown=True)
+            problems = {field.field_name: field.write_problem for field in result.fields}
+            self.assertEqual(problems["polling_rate"], "not_sent")
+            self.assertEqual(result.missing_before, ())
+
+    def _two_buttons(self, tmp, *, a_goes: SetButtonBindingOutcome):
+        """Restore buttons A and B, where sending A goes as given and B arrives."""
+
+        service, stub, _store = _make_service(tmpdir=tmp, settings_stub=_full_populated_stub())
+        x = ButtonMapping.controller_button(ControllerButtonTarget.X)
+        stub.button_bindings = {ButtonSlot.A: x, ButtonSlot.B: x}
+        target = service.capture(_basic_trigger(), device_identity=_identity())
+        prepared = service.prepare_restore(target.id)
+        stub.set_button_binding = lambda slot, _mapping: SimpleNamespace(
+            outcome=a_goes if slot is ButtonSlot.A else SetButtonBindingOutcome.OK, error_code=None
+        )
+        return service, stub, prepared
+
+    def test_the_safety_copy_does_not_need_one_button_that_was_not_sent(self) -> None:
+        for how, missing in (
+            (SetButtonBindingOutcome.NOT_SENT, ("button_bindings[B]",)),
+            (SetButtonBindingOutcome.UNKNOWN, ("button_bindings[A]", "button_bindings[B]")),
+        ):
+            with self.subTest(how), tempfile.TemporaryDirectory() as tmp:
+                service, stub, prepared = self._two_buttons(tmp, a_goes=how)
+                stub.button_bindings = {}
+                result = service.restore(prepared, acknowledge_identity_unknown=True)
+                self.assertEqual(result.missing_before, missing)
+
+    def test_a_button_that_went_wrong_does_not_hide_another_that_differs(self) -> None:
+        y = ButtonMapping.controller_button(ControllerButtonTarget.Y)
+        for how, problem in (
+            (SetButtonBindingOutcome.WRITE_FAILED, "failed"),
+            (SetButtonBindingOutcome.NOT_SENT, "partly_sent"),
+        ):
+            for a, b, differs in ((None, y, True), (y, None, False)):
+                with self.subTest(how=how, differs=differs), tempfile.TemporaryDirectory() as tmp:
+                    service, stub, prepared = self._two_buttons(tmp, a_goes=how)
+                    was = dict(stub.button_bindings)
+                    now = {ButtonSlot.A: a or was[ButtonSlot.A], ButtonSlot.B: b or was[ButtonSlot.B]}
+                    setter = stub.set_button_binding
+
+                    def write(slot, mapping, stub=stub, now=now, setter=setter):
+                        stub.button_bindings = now
+                        return setter(slot, mapping)
+
+                    stub.set_button_binding = write
+                    result = service.restore(prepared, acknowledge_identity_unknown=True)
+                    found = next(f for f in result.fields if f.field_name == "button_bindings")
+                    self.assertEqual(found.write_problem, problem)
+                    # What's on A was never confirmed as sent, so only B can differ.
+                    self.assertIs(found.verify_matched, False if differs else None)
+                    self.assertEqual(result.mismatched, int(differs))
+                    self.assertEqual(found.expected_value is not None, differs)
+                    if differs:
+                        self.assertTrue(found.expected_value.startswith("B="), found.expected_value)
+
+    def test_an_8_point_curve_alone_is_enough_of_an_answer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = _full_populated_stub_8point()
+            service, stub, _store = _make_service(tmpdir=tmp, settings_stub=stub)
+            read = {"sensitivity_left_8point": True, "sensitivity_right_8point": True}
+            self.assertEqual(
+                {k: v for k, v in service._do_fresh_read()[1].items() if k.endswith("_8point")}, read
+            )
+            self.assertTrue(any_read_succeeded({"vibration": False, **read}))
+            stub.supports_8point = False
+            self.assertNotIn("sensitivity_left_8point", service._do_fresh_read()[1])
+
+    def test_what_could_not_be_read_does_not_stop_it(self) -> None:
+        def unreadable(stub):
+            stub.polling_rate = None
+
+        def readable(stub):
+            stub.polling_rate = PollingRate.HZ_8000
+
+        for before, after in ((unreadable, readable), (readable, unreadable)):
+            with self.subTest(before.__name__), tempfile.TemporaryDirectory() as tmp:
+                service, stub, _target, prepared = self._prepared(tmp, before=before)
+                after(stub)
+                service.restore(prepared, acknowledge_identity_unknown=True)
+                self.assertIn("vibration", stub.write_calls)
+
+    def test_a_3_point_curve_over_an_8_point_one_is_a_change(self) -> None:
+        def finer(stub):
+            stub.supports_8point = True
+            stub.sensitivity_8point = (_LEFT_8POINT, None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prepared = self._prepared(tmp, before=finer)[3]
+        changing = [delta for delta in prepared.preview.fields if delta.will_change]
+        self.assertEqual([delta.field_name for delta in changing], ["sensitivity_left"])
+        self.assertIn("70", changing[0].current_value)
+
+    def test_a_controller_without_8_point_curves_shows_the_curve_it_has(self) -> None:
+        other = (SensitivityAnchor(20, 90), SensitivityAnchor(50, 95), SensitivityAnchor(80, 99))
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = _full_populated_stub_8point()
+            service, stub, _store = _make_service(tmpdir=tmp, settings_stub=stub)
+            target = service.capture(_basic_trigger(), device_identity=_identity())
+            stub.supports_8point = False
+            prepared = service.prepare_restore(target.id)
+            self.assertEqual(prepared.preview.fields_changing, 0)
+            self.assertEqual(prepared.preview.fields_unreadable, 0)
+            stub.sensitivity = (other, stub.sensitivity[1])
+            changing = [
+                delta
+                for delta in service.prepare_restore(target.id).preview.fields
+                if delta.will_change
+            ]
+            self.assertEqual([delta.field_name for delta in changing], ["sensitivity_left"])
+            self.assertIn("95", changing[0].current_value)
+            with self.assertRaises(RestorePreviewOutdatedError):
+                service.restore(prepared, acknowledge_identity_unknown=True)
+            self.assertEqual(stub.write_calls, [])
+
+    def test_another_kind_of_curve_than_the_one_shown_stops_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service, stub, _store = _make_service(
+                tmpdir=tmp, settings_stub=_full_populated_stub_8point()
+            )
+            target = service.capture(_basic_trigger(), device_identity=_identity())
+            prepared = service.prepare_restore(target.id)
+            stub.supports_8point = False
+            with self.assertRaises(RestorePreviewOutdatedError):
+                service.restore(prepared, acknowledge_identity_unknown=True)
+            self.assertEqual(stub.write_calls, [])
+
+
 class ComputeRestorePreviewTests(unittest.TestCase):
     """Coverage for :meth:`RestorePointService.compute_restore_preview`.
 
-    The preview mirrors the field surface of :meth:`restore` (minus the
-    write-only ``back_paddle_bindings``) and never raises — read failures
-    become per-field notes. These tests pin the count fields, the per-field
+    The preview mirrors the field surface of :meth:`restore` and never
+    raises — read failures become per-field notes. These tests pin the count fields, the per-field
     will_change semantics, and the unreadable-fallback wording so the
     CONFIRM modal's render logic stays trustworthy.
     """
@@ -2189,34 +2472,6 @@ class ComputeRestorePreviewTests(unittest.TestCase):
             self.assertIn("button_bindings[A]", names)
             self.assertIn("lighting_zones[HOME]", names)
 
-    def test_preview_excludes_back_paddle_bindings_even_if_captured(self) -> None:
-        """back_paddle_bindings is a write-only device surface — there's
-        no read path, so the preview would always render it as
-        "unreadable". The spec excludes it explicitly to avoid noise.
-        """
-        with tempfile.TemporaryDirectory() as tmp:
-            stub = _full_populated_stub()
-            from zd_app.services.settings_service import (
-                BackPaddleBinding,
-                ControllerButtonTarget,
-                MacroSlot,
-            )
-            stub.back_paddles = {
-                MacroSlot.M1: BackPaddleBinding(
-                    target=ControllerButtonTarget.A
-                ),
-            }
-            service, _stub, _store = _make_service(tmpdir=tmp, settings_stub=stub)
-            captured = service.capture(_basic_trigger(), device_identity=_identity())
-            assert captured is not None
-            preview = service.compute_restore_preview(captured.id)
-            names = {d.field_name for d in preview.fields}
-            for name in names:
-                self.assertFalse(
-                    name.startswith("back_paddle_bindings"),
-                    f"preview unexpectedly included {name}",
-                )
-
     def test_preview_renders_scalar_str_values_inline(self) -> None:
         """Per-field ``target_value`` / ``current_value`` are compact
         renderings (same convention the restore-result-enrichment work uses on
@@ -2382,7 +2637,7 @@ class ComputeRestorePreviewTests(unittest.TestCase):
             stub.get_step_size = _raise
             stub.get_button_binding = lambda _slot: _raise()
             stub.get_zone_lighting = lambda _zone: _raise()
-            stub.get_all_back_paddle_bindings = _raise
+            stub.get_back_paddle_binding = lambda _slot: _raise()
 
             preview = service.compute_restore_preview(captured.id)
             self.assertEqual(preview.fields_changing, 0)
@@ -2479,6 +2734,43 @@ class WearLedgerIntegrationTests(unittest.TestCase):
             stub.button_bindings = {ButtonSlot.A: ButtonMapping(0x03, 0x00, 0x01)}
             self.assertTrue(_prepare_and_restore(service, rp.id).nothing_written)
             self.assertNotIn("rp_restore", [e.event_type for e in ledger.read_events()])
+
+    def test_a_restore_refused_before_sending_is_not_an_event_either(self) -> None:
+        for outcome, sent in (
+            (WriteOutcome.NOT_SENT, False), (WriteOutcome.WRITE_FAILED, True),
+            (RuntimeError("boom"), True),
+        ):
+            with self.subTest(outcome), tempfile.TemporaryDirectory() as tmp:
+                service, stub, ledger = self._service_with_ledger(tmp)
+                stub.__init__()
+                stub.polling_rate = PollingRate.HZ_8000
+                rp = service.capture(_basic_trigger(), device_identity=_identity())
+                assert rp is not None
+                stub.polling_rate = PollingRate.HZ_1000
+                wrong = isinstance(outcome, Exception)
+                stub.set_polling_rate = MagicMock(
+                    side_effect=outcome if wrong else None,
+                    return_value=SimpleNamespace(outcome=outcome, error_code=None),
+                )
+                result = _prepare_and_restore(service, rp.id)
+                counts = {
+                    "attempted": 1, "write_failed": int(sent and not wrong),
+                    "not_sent": int(not sent), "write_unknown": int(wrong),
+                }
+                self.assertEqual({name: getattr(result, name) for name in counts}, counts)
+                self.assertEqual(result.label, RestoreResultLabel.RESTORE_FAILED)
+                self.assertEqual(result.nothing_written, not sent)
+                self.assertEqual(
+                    "rp_restore" in [e.event_type for e in ledger.read_events()], sent
+                )
+                attempt = service._store.load(rp.id).last_restore_attempt
+                self.assertEqual(attempt is not None, sent)
+                if sent:
+                    self.assertEqual({name: getattr(attempt, name) for name in counts}, counts)
+                    (details,) = (
+                        e.details for e in ledger.read_events() if e.event_type == "rp_restore"
+                    )
+                    self.assertEqual({name: details[name] for name in counts}, counts)
 
     def test_restore_emits_rp_restore_event_with_result_label(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2618,6 +2910,77 @@ class Restore8PointSensitivityTests(unittest.TestCase):
                 ).verify_matched
             )
 
+    def test_a_3_point_curve_is_only_confirmed_if_the_8_point_one_goes_through_it(self) -> None:
+        bend = (SensitivityAnchor(25, 10), SensitivityAnchor(50, 30), SensitivityAnchor(75, 65))
+
+        def finer(*points):
+            return tuple(SensitivityAnchor(x, y) for x, y in points)
+
+        through = finer((5, 2), (25, 10), (30, 14), (45, 26), (60, 41), (75, 65), (90, 85), (100, 100))
+        straight = finer(*((x, x) for x in (10, 20, 30, 40, 55, 70, 85, 100)))
+        short = finer(*((x, x) for x in (30, 35, 40, 45, 50, 55, 60, 65)))
+        for curve, matched in ((through, True), (straight, None), (short, None)):
+            with self.subTest(curve=curve), tempfile.TemporaryDirectory() as tmp:
+                stub = _full_populated_stub()
+                stub.sensitivity = (bend, bend)
+                service, stub, _store = _make_service(tmpdir=tmp, settings_stub=stub)
+                target = service.capture(_basic_trigger(), device_identity=_identity())
+                stub.supports_8point = True
+                stub.sensitivity_8point = (curve, through)
+                result = _prepare_and_restore(service, target.id)
+                left, right = (
+                    next(field for field in result.fields if field.field_name == name)
+                    for name in ("sensitivity_left", "sensitivity_right")
+                )
+                self.assertTrue(left.write_succeeded)
+                self.assertIs(left.verify_matched, matched)
+                self.assertIs(right.verify_matched, True)
+                unclear = verify_applied_snapshot(
+                    target.snapshot,
+                    replace(
+                        target.snapshot,
+                        sensitivity_left_8point=curve,
+                        sensitivity_right_8point=through,
+                    ),
+                )[1]
+                self.assertEqual("sensitivity_left" in unclear, matched is None)
+                self.assertNotIn("sensitivity_right", unclear)
+
+    def test_an_8_point_curve_can_be_put_back_without_its_3_point_one(self) -> None:
+        for capable in (True, False):
+            with self.subTest(capable=capable), tempfile.TemporaryDirectory() as tmp:
+                stub = _full_populated_stub_8point()
+                curves = stub.sensitivity
+                stub.sensitivity = None  # That answer was missed.
+                service, stub, _store = _make_service(tmpdir=tmp, settings_stub=stub)
+                saved = service.capture(_basic_trigger(), device_identity=_identity())
+                self.assertEqual(saved.coverage.fields["sensitivity_left"].state, CoverageState.CAPTURED)
+                self.assertIn("sensitivity_left_8point", restorable_field_names(saved))
+                self.assertNotIn(
+                    "sensitivity_left_8point",
+                    _filter_snapshot_for_restore(saved.snapshot, saved.coverage, {"sensitivity_left"})[1],
+                )
+                stub.sensitivity = curves
+                stub.supports_8point = capable
+                preview = service.prepare_restore(saved.id).preview
+                self.assertEqual(
+                    [d.field_name for d in preview.fields if d.current_value is None],
+                    [] if capable else ["sensitivity_left_8point", "sensitivity_right_8point"],
+                )
+                self.assertEqual(preview.fields_changing, 0)
+                stub.sensitivity = None if capable else curves
+                result = _prepare_and_restore(service, saved.id)
+                sent = [call for call in stub.write_calls if call.startswith("sens")]
+                self.assertEqual(sent, ["sens_left", "sens_right"] if capable else [])
+                # On its own it was enough to go back to.
+                self.assertEqual(result.missing_before, ())
+                self.assertEqual(
+                    result.left_out_curves, () if capable else ("sens_left", "sens_right")
+                )
+                names = [field.field_name for field in result.fields]
+                self.assertEqual("sensitivity_left_8point" in names, capable)
+                self.assertNotIn("sensitivity_left", names)
+
     def test_restore_8point_uses_0x86_setter_not_3point(self) -> None:
         # The coordinator must reach for the 8-point setter on a capable device;
         # the 3-point setter must not fire for a stick that has an 8-point curve.
@@ -2684,10 +3047,40 @@ class Restore8PointSensitivityTests(unittest.TestCase):
             self.assertIsNotNone(left.expected_value)
             self.assertIsNotNone(left.observed_value)
 
-    def test_mixed_one_stick_8point_other_3point(self) -> None:
+    def test_a_rough_copy_of_an_unread_curve_is_not_saved(self) -> None:
+        both, left, neither = (
+            {"sensitivity_left", "sensitivity_right"}, {"sensitivity_left"}, set()
+        )
+        for curves, capable, known, saved in (
+            ((_LEFT_8POINT, _RIGHT_8POINT), True, True, both),
+            ((_LEFT_8POINT, None), True, True, left),
+            ((None, None), True, True, neither),
+            ((None, None), False, None, neither),  # It didn't get to answer.
+            ((None, None), False, False, both),  # It only has 3-point curves.
+        ):
+            with self.subTest(curves=curves, known=known), tempfile.TemporaryDirectory() as tmp:
+                stub = _full_populated_stub_8point()
+                stub.sensitivity_8point = curves
+                stub.supports_8point = capable
+                stub.has_8point_sensitivity = known
+                service, _stub, _store = _make_service(tmpdir=tmp, settings_stub=stub)
+                captured = service.capture(_basic_trigger(), device_identity=_identity())
+                for field in both:
+                    self.assertEqual(
+                        getattr(captured.snapshot, field) is not None, field in saved, field
+                    )
+                    self.assertEqual(
+                        captured.coverage.fields[field].state is CoverageState.CAPTURED,
+                        field in saved,
+                        field,
+                    )
+                    _snapshot, _read, errors = service._do_fresh_read()
+                    self.assertEqual(field in errors, field not in saved, field)
+
+    def test_mixed_one_stick_8point_other_unread(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             stub = _full_populated_stub_8point()
-            # Only LEFT carries an 8-point curve; RIGHT falls back to 3-point.
+            # Only LEFT could be read.
             stub.sensitivity_8point = (_LEFT_8POINT, None)
             service, _stub, _store = _make_service(tmpdir=tmp, settings_stub=stub)
             captured = service.capture(_basic_trigger(), device_identity=_identity())
@@ -2696,7 +3089,7 @@ class Restore8PointSensitivityTests(unittest.TestCase):
 
             names = {f.field_name for f in result.fields}
             self.assertIn("sensitivity_left_8point", names)
-            self.assertIn("sensitivity_right", names)
+            self.assertNotIn("sensitivity_right", names)
             self.assertNotIn("sensitivity_left", names)
             self.assertNotIn("sensitivity_right_8point", names)
             self.assertEqual(result.label, RestoreResultLabel.VERIFIED)
@@ -3231,18 +3624,15 @@ class VerifyAppliedSnapshotTests(unittest.TestCase):
             verify_applied_snapshot(applied, readback), (["sensitivity_left"], [])
         )
 
-    def test_back_paddle_applied_is_unverifiable(self) -> None:
-        # Write-only HID surface: the device cannot echo paddles back, so an
-        # applied paddle can never flip to "mismatched" — only unverifiable.
-        applied = _verify_snapshot(
-            back_paddle_bindings={
-                MacroSlot.M1: BackPaddleBinding(target=ControllerButtonTarget.A)
-            }
+    def test_an_extra_button_is_compared_like_the_others(self) -> None:
+        a, b = (
+            _verify_snapshot(back_paddle_bindings={MacroSlot.M1: BackPaddleBinding(target)})
+            for target in (ControllerButtonTarget.A, ControllerButtonTarget.B)
         )
-        self.assertEqual(
-            verify_applied_snapshot(applied, _verify_snapshot()),
-            ([], ["back_paddle_bindings[M1]"]),
-        )
+        name = ["back_paddle_bindings[M1]"]
+        self.assertEqual(verify_applied_snapshot(a, a), ([], []))
+        self.assertEqual(verify_applied_snapshot(a, b), (name, []))
+        self.assertEqual(verify_applied_snapshot(a, _verify_snapshot()), ([], name))
 
     def test_readable_collection_missing_key_is_unverifiable(self) -> None:
         # The getters give None when a read failed, so a slot that's missing
@@ -3453,27 +3843,17 @@ class PartialCaptureCollectionVerifyTests(unittest.TestCase):
         self.assertEqual(outcome.verify_note, "read-back did not return a value")
         self.assertIsNone(outcome.observed_value)
 
-    def test_field_outcomes_back_paddles_stay_could_not_verify(self) -> None:
-        applied = _verify_snapshot(
-            back_paddle_bindings={
-                MacroSlot.M1: BackPaddleBinding(target=ControllerButtonTarget.A)
-            }
+    def test_field_outcomes_compare_extra_buttons(self) -> None:
+        a, b = (
+            _verify_snapshot(back_paddle_bindings={MacroSlot.M1: BackPaddleBinding(target)})
+            for target in (ControllerButtonTarget.A, ControllerButtonTarget.B)
         )
-        readback = _verify_snapshot()  # write-only surface: nothing to read
-
-        outcomes = _build_field_outcomes(
-            ["back_paddle_bindings"],
-            applied,
-            readback,
-            _successful_apply_result("back_paddle_M1"),
-            {},
-        )
-
-        outcome = outcomes[0]
-        self.assertIsNone(outcome.verify_matched)
-        self.assertEqual(outcome.verify_note, "read-back did not return a value")
-        self.assertIsNone(outcome.expected_value)
-        self.assertIsNone(outcome.observed_value)
+        for readback, matched in ((a, True), (b, False), (_verify_snapshot(), None)):
+            [outcome] = _build_field_outcomes(
+                ["back_paddle_bindings"], a, readback,
+                _successful_apply_result("back_paddle_M1"), {},
+            )
+            self.assertIs(outcome.verify_matched, matched)
 
     def test_field_outcomes_empty_readable_readback_keeps_read_error_note(self) -> None:
         # A READABLE collection whose readback is entirely empty is a failed

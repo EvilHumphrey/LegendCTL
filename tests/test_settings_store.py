@@ -29,43 +29,21 @@ class AppSettingsModelTests(unittest.TestCase):
     def test_from_dict_unknown_language_falls_back_to_default(self) -> None:
         self.assertEqual(AppSettings.from_dict({"language": "not-a-locale"}).language, "en")
 
-    def test_developer_panels_visible_default_false(self) -> None:
-        settings = AppSettings()
-        self.assertFalse(settings.developer_panels_visible)
-
-    def test_to_dict_includes_developer_panels_visible(self) -> None:
-        settings = AppSettings(developer_panels_visible=True)
-        payload = settings.to_dict()
-        self.assertIn("developer_panels_visible", payload)
-        self.assertTrue(payload["developer_panels_visible"])
-
-    def test_from_dict_handles_missing_developer_field(self) -> None:
-        # Forward-compat: settings.json from before the UX-cleanup pass has
-        # no developer_panels_visible field. Loader must default to False
-        # rather than raising KeyError.
-        legacy_payload = {
-            "language": "en",
-            "logging_verbosity": "Normal",
+    def test_settings_that_no_longer_exist_are_ignored_and_not_written_again(self) -> None:
+        gone = {
             "auto_read_on_connect": True,
-            "diagnostics_bundle_dir": "zd_data/diagnostics",
             "show_legacy_screens": False,
-        }
-        settings = AppSettings.from_dict(legacy_payload)
-        self.assertFalse(settings.developer_panels_visible)
-
-    def test_from_dict_preserves_developer_field_when_present(self) -> None:
-        settings = AppSettings.from_dict({
-            "language": "en",
             "developer_panels_visible": True,
-        })
-        self.assertTrue(settings.developer_panels_visible)
-
-    def test_from_dict_coerces_developer_field_to_bool(self) -> None:
-        # Tolerate stray truthy values from hand-edited settings.json
-        settings = AppSettings.from_dict({"developer_panels_visible": 1})
-        self.assertTrue(settings.developer_panels_visible)
-        settings = AppSettings.from_dict({"developer_panels_visible": 0})
-        self.assertFalse(settings.developer_panels_visible)
+            "setup_drawer_dismissed": True,
+        }
+        settings = AppSettings.from_dict(
+            {**gone, "language": "ko", "logging_verbosity": "Verbose", "first_run_acknowledged": True}
+        )
+        self.assertEqual(
+            (settings.language, settings.logging_verbosity, settings.first_run_acknowledged),
+            ("ko", "Verbose", True),
+        )
+        self.assertFalse(set(gone) & set(settings.to_dict()))
 
     def test_first_run_acknowledged_default_false(self) -> None:
         self.assertFalse(AppSettings().first_run_acknowledged)
@@ -97,35 +75,6 @@ class SettingsStoreRoundTripTests(unittest.TestCase):
     def _store(self, tmp: Path) -> SettingsStore:
         return SettingsStore(path=tmp / "settings.json")
 
-    def test_developer_field_round_trips_to_disk(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_str:
-            tmp = Path(tmp_str)
-            store = self._store(tmp)
-            settings = AppSettings(developer_panels_visible=True)
-            store.save(settings)
-
-            disk = json.loads((tmp / "settings.json").read_text(encoding="utf-8"))
-            self.assertTrue(disk["developer_panels_visible"])
-
-            reloaded = store.load()
-            self.assertTrue(reloaded.developer_panels_visible)
-
-    def test_load_handles_legacy_settings_without_developer_field(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_str:
-            tmp = Path(tmp_str)
-            (tmp / "settings.json").write_text(
-                json.dumps({
-                    "language": "en",
-                    "logging_verbosity": "Normal",
-                    "auto_read_on_connect": True,
-                    "show_legacy_screens": False,
-                }),
-                encoding="utf-8",
-            )
-            store = self._store(tmp)
-            settings = store.load()
-            self.assertFalse(settings.developer_panels_visible)
-
     def test_first_run_acknowledged_round_trips_to_disk(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
@@ -137,31 +86,64 @@ class SettingsStoreRoundTripTests(unittest.TestCase):
 
             self.assertTrue(store.load().first_run_acknowledged)
 
-    def test_setup_drawer_dismissed_accessor_defaults_false(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_str:
-            store = self._store(Path(tmp_str))
-            self.assertFalse(store.get_setup_drawer_dismissed())
-            self.assertFalse(getattr(store.load(), "setup_drawer_dismissed"))
 
-    def test_setup_drawer_dismissed_accessor_round_trips_and_survives_save(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_str:
-            tmp = Path(tmp_str)
-            store = self._store(tmp)
+class SettingsStoreUnreadableTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "settings.json"
 
-            store.set_setup_drawer_dismissed(True)
+    def _copies(self) -> list[Path]:
+        return list(self.path.parent.glob("settings.unreadable-*.json"))
 
-            disk = json.loads((tmp / "settings.json").read_text(encoding="utf-8"))
-            self.assertTrue(disk["setup_drawer_dismissed"])
-            self.assertTrue(store.get_setup_drawer_dismissed())
-            self.assertTrue(getattr(store.load(), "setup_drawer_dismissed"))
+    def test_saving_after_a_failed_read_keeps_the_old_file(self) -> None:
+        self.path.write_bytes(b'{"language": "ko", ')
+        store = SettingsStore(self.path)
+        settings = store.load()
+        self.assertEqual(self._copies(), [])
+        store.save(settings)
+        store.save(settings)
+        (copy,) = self._copies()
+        self.assertEqual(copy.read_bytes(), b'{"language": "ko", ')
 
-            store.save(AppSettings(language="zh-CN"))
-            disk = json.loads((tmp / "settings.json").read_text(encoding="utf-8"))
-            self.assertTrue(disk["setup_drawer_dismissed"])
+    def test_a_file_that_cannot_be_reached_is_not_taken_as_missing(self) -> None:
+        SettingsStore(self.path).save(AppSettings(language="ko"))
+        before = self.path.read_bytes()
+        store = SettingsStore(self.path)
+        with mock.patch(
+            "zd_app.storage.settings_store.read_guarded_json",
+            side_effect=PermissionError("denied"),
+        ), mock.patch.object(Path, "exists", return_value=False):
+            store.save(store.load())
+        (copy,) = self._copies()
+        self.assertEqual(copy.read_bytes(), before)
 
-            store.set_setup_drawer_dismissed(False)
-            disk = json.loads((tmp / "settings.json").read_text(encoding="utf-8"))
-            self.assertFalse(disk["setup_drawer_dismissed"])
+    def test_a_file_damaged_since_it_was_loaded_is_kept(self) -> None:
+        store = SettingsStore(self.path)
+        store.save(AppSettings(language="ko"))
+        settings = store.load()
+        self.path.write_bytes(b'{"language": ')
+        store.save(settings)
+        (copy,) = self._copies()
+        self.assertEqual(copy.read_bytes(), b'{"language": ')
+        self.assertEqual(SettingsStore(self.path).load().language, "ko")
+
+    def test_a_first_save_makes_no_copy(self) -> None:
+        store = SettingsStore(self.path)
+        store.save(store.load())
+        self.assertEqual(self._copies(), [])
+
+    def test_a_file_in_use_for_a_moment_is_read_again(self) -> None:
+        store = SettingsStore(self.path)
+        store.save(AppSettings(language="ko"))
+        with mock.patch(
+            "zd_app.storage.settings_store.read_guarded_json",
+            side_effect=[PermissionError("in use"), {"language": "ko"}],
+        ):
+            settings = store.load()
+        self.assertEqual(settings.language, "ko")
+        store.save(settings)
+        self.assertEqual(self._copies(), [])
 
 
 class SettingsStoreCorruptionTests(unittest.TestCase):

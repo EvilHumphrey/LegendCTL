@@ -12,7 +12,6 @@ the tests are fully deterministic and never touch the filesystem.
 
 from __future__ import annotations
 
-from dataclasses import replace
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -27,7 +26,6 @@ from zd_app.services.restore_points import (
 )
 from zd_app.services.settings_service import (
     AxisInversion,
-    BackPaddleBinding,
     ButtonMapping,
     ButtonSlot,
     ControllerButtonTarget,
@@ -35,7 +33,6 @@ from zd_app.services.settings_service import (
     LightingMode,
     LightingSettings,
     LightingZone,
-    MacroSlot,
     PollingRate,
     RgbColor,
     SensitivityAnchor,
@@ -66,6 +63,8 @@ from zd_app.storage.restore_point_models import (
     SkippedFile,
 )
 from zd_app.ui.screens import restore_points as screen
+from zd_app.ui.trust_labels import local_time
+from zd_app.ui.verification_details import verification_field_label
 
 
 # ---------------------------------------------------------------------------
@@ -187,30 +186,6 @@ def _rp(
     )
 
 
-def _rp_with_paddle(
-    id: str = "rp_20260524_190355_9b42de",
-) -> RestorePoint:
-    rp = _rp(id=id)
-    fields = dict(rp.coverage.fields)
-    fields["back_paddle_bindings"] = FieldCoverage(
-        state=CoverageState.CAPTURED,
-        readable=False,
-        writable=True,
-        category=CoverageCategory.LAYOUT,
-        note="Write-only; cannot be read back.",
-    )
-    return replace(
-        rp,
-        snapshot=replace(
-            rp.snapshot,
-            back_paddle_bindings={
-                MacroSlot.M1: BackPaddleBinding(ControllerButtonTarget.A),
-            },
-        ),
-        coverage=replace(rp.coverage, fields=fields),
-    )
-
-
 def _result() -> RestoreResult:
     return RestoreResult(
         label=RestoreResultLabel.VERIFIED,
@@ -270,16 +245,13 @@ class _FakeService:
         self.calls.append(("list_with_skipped", (), {}))
         return list(self._valid), list(self._skipped)
 
-    def restore(self, prepared: PreparedRestore, *, acknowledge_identity_unknown=False, acknowledge_write_only_paddles=False, presence_guard=None):
+    def restore(self, prepared: PreparedRestore, *, acknowledge_identity_unknown=False, presence_guard=None):
         self.calls.append(
             (
                 "restore",
                 (prepared.restore_point_id,),
                 {
                     "acknowledge_identity_unknown": acknowledge_identity_unknown,
-                    "acknowledge_write_only_paddles": (
-                        acknowledge_write_only_paddles
-                    )
                 },
             )
         )
@@ -313,24 +285,7 @@ class _FakeService:
             raise self._preview_raises
         rp = self._fake_load(rp_id)
         preview = self.compute_restore_preview(rp_id)
-        paddle_coverage = rp.coverage.fields.get("back_paddle_bindings")
-        paddle_slots: tuple[str, ...] = ()
-        if (
-            paddle_coverage is not None
-            and paddle_coverage.writable
-            and paddle_coverage.state
-            in (CoverageState.CAPTURED, CoverageState.PARTIAL)
-        ):
-            paddle_slots = tuple(
-                slot.name
-                for slot in MacroSlot
-                if slot in (rp.snapshot.back_paddle_bindings or {})
-            )
-        return PreparedRestore.from_restore_point(
-            rp,
-            preview=preview,
-            write_only_paddle_slots=paddle_slots,
-        )
+        return PreparedRestore.from_restore_point(rp, preview=preview)
 
 
 def _shell_with(
@@ -341,6 +296,7 @@ def _shell_with(
     return SimpleNamespace(
         restore_point_service=service,
         restore_points_screen_state=screen_state,
+        edited_profile=1,
         COLORS={
             "accent": (1, 1, 1, 1),
             "muted": (2, 2, 2, 2),
@@ -349,6 +305,7 @@ def _shell_with(
             "text": (5, 5, 5, 5),
         },
         rebuild_current_screen=MagicMock(),
+        _hid_available_or_refuse=lambda: True,
     )
 
 
@@ -564,8 +521,8 @@ class ListViewTests(unittest.TestCase):
             ps.build()
         all_text = " ".join(ps.text_strings())
         self.assertIn(rp.title, all_text)
-        self.assertIn(rp.created_at, all_text)
-        self.assertIn("ZD Ultimate Legend", all_text)
+        self.assertIn(local_time(rp.created_at), all_text)
+        self.assertIn("Profile 1  Before Safe Import", all_text)
         self.assertIn("8 / 13 fields", all_text)
         self.assertIn("Never restored", all_text)
 
@@ -770,7 +727,13 @@ class ManualSaveButtonTests(unittest.TestCase):
 
     def _shell(self, service, *, capture_return):
         shell = _shell_with(service)
-        shell.manual_save_restore_point = MagicMock(return_value=capture_return)
+        shell.current_screen = "restore_points"
+
+        def save(on_done):
+            on_done(capture_return)
+            return True
+
+        shell.manual_save_restore_point = MagicMock(side_effect=save)
         return shell
 
     def test_manual_save_button_renders_in_list_view(self) -> None:
@@ -797,9 +760,15 @@ class ManualSaveButtonTests(unittest.TestCase):
         self.assertEqual(state.status_kind, "info")
         self.assertEqual(state.status_text, i18n.t("restore_points.manual.success"))
 
+    def test_manual_save_while_busy_leaves_the_reason_to_the_footer(self) -> None:
+        shell = self._shell(_FakeService(valid=[]), capture_return=None)
+        shell.manual_save_restore_point = lambda _on_done: False
+        screen._ensure_state(shell).status_text = "Saved"
+        screen._on_manual_save(shell)
+        self.assertEqual(shell.restore_points_screen_state.status_text, "")
+        shell.rebuild_current_screen.assert_called_once()
+
     def test_manual_save_failure_sets_warn_status(self) -> None:
-        # ``manual_save_restore_point`` returns None on failure or HID-busy
-        # refusal; the screen surfaces a warn-coloured status line.
         service = _FakeService(valid=[])
         shell = self._shell(service, capture_return=None)
         with _PatchedScreen(shell) as ps:
@@ -913,41 +882,30 @@ class ConfirmViewTests(unittest.TestCase):
         finally:
             ps.__exit__(None, None, None)
 
-    def test_identity_and_paddle_checkboxes_are_independent_and_unchecking_disables_restore(self):
-        rp = _rp_with_paddle()
-        service = _FakeService(valid=[rp])
-        ps = self._open_confirm(service, rp.id)
+    def test_unchecking_disables_restore(self):
+        rp = _rp()
+        ps = self._open_confirm(_FakeService(valid=[rp]), rp.id)
         try:
             state = ps.shell.restore_points_screen_state
-            identity = next(x for x in ps.checkboxes if x.get("tag") == screen.TAG_CONFIRM_IDENTITY_ACK)
-            paddle = next(x for x in ps.checkboxes if x.get("tag") == screen.TAG_CONFIRM_PADDLE_ACK)
-            identity["callback"]("unused", True, None)
-            self.assertTrue(state.identity_unknown_acknowledged)
-            self.assertFalse(state.write_only_paddles_acknowledged)
-            paddle["callback"]("unused", True, None)
-            ps.build()
-            self.assertTrue(next(x for x in reversed(ps.buttons) if x.get("tag") == screen.TAG_CONFIRM_RESTORE_BUTTON)["enabled"])
-            identity["callback"]("unused", False, None)
-            ps.build()
-            self.assertFalse(state.identity_unknown_acknowledged)
-            self.assertTrue(state.write_only_paddles_acknowledged)
-            self.assertFalse(next(x for x in reversed(ps.buttons) if x.get("tag") == screen.TAG_CONFIRM_RESTORE_BUTTON)["enabled"])
+            [identity] = ps.checkboxes
+            for ticked in (True, False):
+                identity["callback"]("unused", ticked, None)
+                ps.build()
+                self.assertIs(state.identity_unknown_acknowledged, ticked)
+                self.assertIs(next(x for x in reversed(ps.buttons) if x.get("tag") == screen.TAG_CONFIRM_RESTORE_BUTTON)["enabled"], ticked)
         finally:
             ps.__exit__(None, None, None)
 
-    def test_old_checkbox_callbacks_cannot_acknowledge_replacement_payload(self):
-        rp = _rp_with_paddle()
+    def test_an_old_checkbox_callback_cannot_acknowledge_replacement_payload(self):
+        rp = _rp()
         service = _FakeService(valid=[rp])
         ps = self._open_confirm(service, rp.id)
         try:
             state = ps.shell.restore_points_screen_state
-            old_callbacks = [x["callback"] for x in ps.checkboxes if x.get("tag") in (screen.TAG_CONFIRM_IDENTITY_ACK, screen.TAG_CONFIRM_PADDLE_ACK)]
-            self.assertEqual(len(old_callbacks), 2)
+            [old] = ps.checkboxes
             state.prepared_restore = replace(state.prepared_restore)
-            for callback in old_callbacks:
-                callback("unused", True, None)
+            old["callback"]("unused", True, None)
             self.assertFalse(state.identity_unknown_acknowledged)
-            self.assertFalse(state.write_only_paddles_acknowledged)
         finally:
             ps.__exit__(None, None, None)
 
@@ -982,32 +940,58 @@ class ConfirmViewTests(unittest.TestCase):
         finally:
             ps.__exit__(None, None, None)
 
-    def test_stale_session_withdraws_both_acknowledgements_without_repreparing(self):
+    def test_stale_session_withdraws_the_acknowledgement_without_repreparing(self):
         class SessionService(_FakeService):
             current = True
 
             def prepared_session_matches_cached(self, prepared):
                 return self.current
 
-        rp = _rp_with_paddle()
+        rp = _rp()
         service = SessionService(valid=[rp])
         ps = self._open_confirm(service, rp.id)
         try:
             _acknowledge_identity(ps.shell)
             state = ps.shell.restore_points_screen_state
-            screen._on_paddle_ack_changed(ps.shell, True, state.prepared_restore, (state.presence_key, state.presence_generation))
             before = len([c for c in service.calls if c[0] == "prepare_restore"])
             service.current = False
             self.assertTrue(screen.invalidate_if_session_changed(ps.shell))
             self.assertFalse(screen.invalidate_if_session_changed(ps.shell))
             self.assertIsNone(state.prepared_restore)
             self.assertFalse(state.identity_unknown_acknowledged)
-            self.assertFalse(state.write_only_paddles_acknowledged)
             self.assertEqual(state.view, screen.VIEW_DETAIL)
             self.assertEqual(state.status_text, i18n.t("restore_points.confirm.connection_expired"))
             ps.build()
             self.assertIn(i18n.t("restore_points.confirm.connection_expired"), ps.text_strings())
             self.assertEqual(len([c for c in service.calls if c[0] == "prepare_restore"]), before)
+        finally:
+            ps.__exit__(None, None, None)
+
+    def test_a_preview_is_read_again_once_something_was_sent(self):
+        self._is_read_again(SimpleNamespace(last_setting_sent_at=12.5))
+
+    def test_a_preview_is_read_again_once_something_else_was_read(self):
+        self._is_read_again(SimpleNamespace(answers_changed=1))
+
+    def _is_read_again(self, after):
+        service = _FakeService(valid=[_rp()])
+        ps = self._open_confirm(service, _rp().id)
+        try:
+            shell, state = ps.shell, ps.shell.restore_points_screen_state
+            _acknowledge_identity(shell)
+            first = state.prepared_restore
+            self.assertFalse(screen.invalidate_if_session_changed(shell))
+            shell.settings_service = after
+            shell.hid_busy = True  # It's still being sent.
+            self.assertFalse(screen.invalidate_if_session_changed(shell))
+            shell.hid_busy = False
+            self.assertTrue(screen.invalidate_if_session_changed(shell))
+            self.assertEqual(state.view, screen.VIEW_CONFIRM)
+            ps.build()
+            self.assertIsNotNone(state.prepared_restore)
+            self.assertIsNot(state.prepared_restore, first)
+            self.assertFalse(state.identity_unknown_acknowledged)
+            self.assertFalse(screen.invalidate_if_session_changed(shell))
         finally:
             ps.__exit__(None, None, None)
 
@@ -1025,7 +1009,6 @@ class ConfirmViewTests(unittest.TestCase):
             self.assertEqual(state.view, screen.VIEW_DETAIL)
             self.assertIsNone(state.prepared_restore)
             self.assertFalse(state.identity_unknown_acknowledged)
-            self.assertFalse(state.write_only_paddles_acknowledged)
             self.assertIn(i18n.t("restore_points.confirm.connection_expired"), ps.text_strings())
             self.assertNotIn(screen.TAG_CONFIRM_RESTORE_BUTTON, ps.button_tags())
         finally:
@@ -1110,45 +1093,6 @@ class ConfirmViewTests(unittest.TestCase):
         state = ps.shell.restore_points_screen_state
         self.assertEqual(state.view, screen.VIEW_IN_PROGRESS)
         ps.shell.rebuild_current_screen.assert_called()
-
-    def test_write_only_paddle_requires_visible_acknowledgement(self) -> None:
-        rp = _rp_with_paddle()
-        service = _FakeService(valid=[rp])
-        ps = self._open_confirm(service, rp.id)
-        try:
-            all_text = " ".join(ps.text_strings())
-            restore_button = next(
-                kw
-                for kw in ps.buttons
-                if kw.get("tag") == screen.TAG_CONFIRM_RESTORE_BUTTON
-            )
-            acknowledgement = next(
-                kw
-                for kw in ps.checkboxes
-                if kw.get("tag") == screen.TAG_CONFIRM_PADDLE_ACK
-            )
-        finally:
-            ps.__exit__(None, None, None)
-
-        self.assertIn("Write-only back-paddle bindings", all_text)
-        self.assertIn("M1: →A", all_text)
-        self.assertIn("cannot read these bindings back", all_text)
-        self.assertNotIn("No changes detected", all_text)
-        self.assertFalse(restore_button["enabled"])
-        self.assertIn("cannot be read back or verified", acknowledgement["label"])
-
-        _acknowledge_identity(ps.shell)
-        screen._on_confirm_restore(ps.shell)
-        state = ps.shell.restore_points_screen_state
-        self.assertEqual(state.view, screen.VIEW_CONFIRM)
-        self.assertEqual(
-            state.status_text,
-            i18n.t("restore_points.confirm.paddle_ack_required"),
-        )
-
-        screen._on_paddle_ack_changed(ps.shell, True, state.prepared_restore, (state.presence_key, state.presence_generation))
-        screen._on_confirm_restore(ps.shell)
-        self.assertEqual(state.view, screen.VIEW_IN_PROGRESS)
 
     def test_selection_change_invalidates_prepared_restore_before_write(self) -> None:
         first = _rp(id="rp_20260524_190355_000001")
@@ -1352,6 +1296,101 @@ class ConfirmViewTests(unittest.TestCase):
         self.assertNotIn("What this restore will change", all_text)
 
 
+class WorkerPreviewTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.first, self.second = _rp(), _rp(id="rp_20260524_190355_9b42df")
+        self.service = _FakeService(valid=[self.first, self.second])
+        self.state = screen.RestorePointsScreenState(
+            view=screen.VIEW_CONFIRM, selected_rp_id=self.first.id
+        )
+        self.shell = _shell_with(self.service, screen_state=self.state)
+        self.shell.current_screen = "restore_points"
+        self.shell.hid_busy = False
+        self.jobs = []
+        self.shell._run_hid_job = self._start
+
+    def _start(self, read, done) -> None:
+        self.shell.hid_busy = True
+        self.jobs.append((read, done))
+
+    def _answer(self) -> None:
+        read, done = self.jobs.pop(0)
+        try:
+            outcome = read()
+        except Exception as exc:  # noqa: BLE001
+            outcome = exc
+        self.shell.hid_busy = False
+        done(outcome)
+
+    def _build(self) -> tuple[list[str], str]:
+        with _PatchedScreen(self.shell) as ps:
+            ps.build()
+        return ps.button_tags(), " ".join(ps.text_strings())
+
+    def test_it_reads_once_the_controller_is_free(self) -> None:
+        self.shell.hid_busy = True
+        self._build()
+        self.assertEqual(self.jobs, [])
+        self.assertFalse(screen.can_prepare_now(self.shell))
+        self.shell.hid_busy = False
+        self.assertTrue(screen.can_prepare_now(self.shell))
+        self._build()
+        self.assertEqual(len(self.jobs), 1)
+        self._answer()
+        self._build()
+        self.shell.hid_busy = True
+        self._build()
+        self.shell.hid_busy = False
+        self.assertFalse(screen.can_prepare_now(self.shell))
+
+    def test_it_says_that_it_is_reading(self) -> None:
+        for _ in range(2):
+            tags, text = self._build()
+            self.assertEqual(tags, [screen.TAG_CONFIRM_CANCEL_BUTTON])
+            self.assertIn(i18n.t("controller.loading"), text)
+            self.assertEqual(len(self.jobs), 1)
+        self._answer()
+        self.shell.rebuild_current_screen.assert_called_once_with()
+        self.assertIn(screen.TAG_CONFIRM_RESTORE_BUTTON, self._build()[0])
+        self.assertEqual(self.state.prepared_restore.restore_point_id, self.first.id)
+        self.assertEqual(self.jobs, [])
+
+    def test_a_failed_one_is_tried_again_only_when_asked(self) -> None:
+        self.service._preview_raises = RuntimeError("no answer")
+        self._build()
+        with self.assertLogs(screen.logger, level="ERROR"):
+            self._answer()
+        for _ in range(2):
+            tags, text = self._build()
+            self.assertIn(screen.TAG_CONFIRM_CANCEL_BUTTON, tags)
+            self.assertIn(i18n.t("restore_points.confirm.prepare_failed"), text)
+            self.assertEqual(self.jobs, [])
+        screen._on_back_to_detail(self.shell)
+        self.state.view = screen.VIEW_CONFIRM
+        self._build()
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_one_for_another_restore_point_is_not_used(self) -> None:
+        self._build()
+        screen._on_back_to_detail(self.shell)
+        self.state.view = screen.VIEW_CONFIRM
+        self.state.selected_rp_id = self.second.id
+        self.assertEqual(self._build()[0], [screen.TAG_CONFIRM_CANCEL_BUTTON])
+        self._answer()
+        self.assertIsNone(self.state.prepared_restore)
+        self._build()
+        self._answer()
+        self.assertEqual(self.state.prepared_restore.restore_point_id, self.second.id)
+
+    def test_leaving_meanwhile_keeps_the_page_left_for(self) -> None:
+        self._build()
+        screen._on_back_to_detail(self.shell)
+        self._answer()
+        self.assertEqual(self.state.view, screen.VIEW_DETAIL)
+        self.assertIsNone(self.state.prepared_restore)
+        self.assertEqual(self.state.status_text, "")
+
+
 class InProgressViewTests(unittest.TestCase):
     def test_in_progress_view_renders_spinner_text(self) -> None:
         rp_id = "rp_20260524_190355_000999"
@@ -1445,6 +1484,23 @@ class ResultViewTests(unittest.TestCase):
         self.assertIn("Wrote successfully: 3", all_text)
         self.assertIn("Verified matched: 3", all_text)
         self.assertIn("Verified", all_text)  # result header
+        self.assertNotIn(i18n.t("restore_points.result.from_before"), all_text)
+
+    def test_a_result_from_before_the_controller_changed_says_so(self) -> None:
+        state = screen.RestorePointsScreenState(
+            view=screen.VIEW_RESULT, result=_result(), result_is_from_before=True,
+        )
+        with _PatchedScreen(_shell_with(_FakeService(), screen_state=state)) as ps:
+            ps.build()
+        self.assertIn(i18n.t("restore_points.result.from_before"), ps.text_strings())
+
+    def test_a_result_says_which_of_the_controllers_profiles_it_was_for(self) -> None:
+        state = screen.RestorePointsScreenState(
+            view=screen.VIEW_RESULT, result=replace(_result(), controller_profile=3)
+        )
+        with _PatchedScreen(_shell_with(_FakeService(), screen_state=state)) as ps:
+            ps.build()
+        self.assertIn("Profile 3", ps.text_strings())
 
     def test_result_view_renders_sensitivity_downgrade_disclosure(self) -> None:
         from zd_app.i18n import t
@@ -1488,11 +1544,48 @@ class ResultViewTests(unittest.TestCase):
             screen._result_header_key(replace(result, kept_bindings=())),
             "restore_points.result.header.restore_failed",
         )
+        self.assertTrue(replace(result, kept_bindings=(), left_out_curves=("sens_left",)).nothing_written)
         # Nor is there a write to call a success or a failure.
         shell = MagicMock()
         for shown, success in ((result, None), (replace(result, kept_bindings=()), False)):
             screen._record_restore_footer_result(shell, shown)
             self.assertIs(shell._record_settings_apply_result.call_args.args[0], success)
+
+    def test_a_restore_refused_before_sending_says_nothing_was_written(self) -> None:
+        refused = replace(
+            _result(), label=RestoreResultLabel.RESTORE_FAILED, nothing_sent=True,
+        )
+        for result in (refused, replace(refused, nothing_sent=False)):
+            state = screen.RestorePointsScreenState(
+                view=screen.VIEW_RESULT, selected_rp_id="rp_test", result=result
+            )
+            shell = _shell_with(_FakeService(valid=[_rp(id="rp_test")]), screen_state=state)
+            with _PatchedScreen(shell) as ps:
+                ps.build()
+            shown = " ".join(ps.text_strings())
+            self.assertEqual(i18n.t("apply.result.nothing_written") in shown, result.nothing_sent)
+            self.assertEqual("Write failed: " in shown, not result.nothing_sent)
+            record = MagicMock()
+            screen._record_restore_footer_result(record, result)
+            self.assertIs(
+                record._record_settings_apply_result.call_args.args[0],
+                None if result.nothing_sent else False,
+            )
+
+    def test_a_curve_is_listed_once(self) -> None:
+        rp = _rp(id="rp_test")
+        captured = next(field for field in rp.coverage.fields.values() if field.writable)
+        coverage = {**rp.coverage.fields, "sensitivity_left": captured}
+        rp = replace(
+            rp,
+            snapshot=replace(rp.snapshot, sensitivity_left_8point=((0, 0),) * 8),
+            coverage=replace(rp.coverage, fields=coverage),
+        )
+        with patch.object(screen, "card"), patch.object(screen, "dpg") as gui:
+            screen._build_will_restore_lists(MagicMock(), rp)
+        listed = [call.args[0].strip() for call in gui.add_text.call_args_list]
+        self.assertIn("sensitivity_left_8point", listed)
+        self.assertNotIn("sensitivity_left", listed)
 
     def test_result_view_renders_both_apply_disclosures(self) -> None:
         state = screen.RestorePointsScreenState(
@@ -1502,6 +1595,8 @@ class ResultViewTests(unittest.TestCase):
                 _result(),
                 sensitivity_downgrades=("sens_left",),
                 unverified_writes=("step_size",),
+                left_out_curves=("sens_right",),
+                missing_before=("button_bindings[A]",),
             ),
         )
         service = _FakeService(valid=[_rp(id="rp_test")])
@@ -1512,6 +1607,14 @@ class ResultViewTests(unittest.TestCase):
         rendered = " ".join(ps.text_strings())
         self.assertIn(i18n.t("apply.result.sens_8point_downgraded"), rendered)
         self.assertIn(i18n.t("apply.result.write_unverified"), rendered)
+        self.assertIn(i18n.t("apply.result.sens_curve_left_out"), rendered)
+        self.assertIn(
+            i18n.t(
+                "restore_points.result.before_restore_missing",
+                names=verification_field_label("button_bindings[A]"),
+            ),
+            rendered,
+        )
 
     def test_result_view_renders_each_label_correctly(self) -> None:
         for label, expected_header in (
@@ -2426,9 +2529,6 @@ class ListTableStructureTests(unittest.TestCase):
         # The whole point of table-ifying: no widget pins a POSITIVE fixed pixel
         # height, so the View/Restore/Export buttons can't be clipped below the
         # fold like the pre-table cards were (92 @ 2026-05-26, 150 @ 2026-05-29).
-        # A NEGATIVE height is allowed and expected: it is the fill-height footer
-        # reserve (see test_list_table_card_reserves_footer) that makes the table
-        # card the single scroll surface, not a per-row clip.
         rp = _rp()
         service = _FakeService(valid=[rp])
         shell = _shell_with(service)
@@ -2445,59 +2545,29 @@ class ListTableStructureTests(unittest.TestCase):
             f"rows auto-fit; a clip would hide the action buttons); got {positive}.",
         )
 
-    def test_list_table_card_reserves_footer_for_single_scroll(self) -> None:
-        # Scroll discipline: with valid points and no skipped files, the table
-        # card fills the height remaining below the top controls MINUS the footer
-        # reserve (negative height = ImGui fill-minus), so it scrolls INTERNALLY
-        # and the page (autosize_y root) does NOT grow a second scrollbar. Pin the
-        # exact reserve so a revert to the autosize_y fill (which put the caveat
-        # below the filling card and produced the two-scrollbar bug) fails here.
-        rp = _rp()
-        service = _FakeService(valid=[rp])
-        shell = _shell_with(service)
+    def test_list_has_one_scrollbar_and_says_what_it_keeps_on_top(self) -> None:
+        # The table card fills the rest of the page and scrolls inside, so
+        # nothing may come after it.
+        shell = _shell_with(_FakeService(valid=[_rp()]))
         with _PatchedScreen(shell) as ps:
             ps.build()
-        heights = [kw.get("height") for kw in ps.child_windows]
-        self.assertIn(
-            -screen.FOOTER_RESERVE_PX, heights,
-            f"LIST table card must reserve the footer via height="
-            f"-{screen.FOOTER_RESERVE_PX} so it is the single scroll surface; "
-            f"got child_window heights {heights}.",
-        )
-        # And the pinned caveat must still render (visible without a page scroll).
-        self.assertIn(
-            screen.TAG_LIST_FOOTER_CAVEAT,
-            [kw.get("tag") for _fn, _a, kw in ps.calls if _fn == "add_text"],
-            "LIST view dropped the pinned footer caveat.",
-        )
+        card = ps.child_windows[-1]
+        self.assertTrue(card.get("autosize_y"))
+        self.assertFalse(card.get("auto_resize_y"))
+        texts = [kw.get("tag") for fn, _a, kw in ps.calls if fn == "add_text"]
+        self.assertEqual(texts.count(screen.TAG_LIST_CAVEAT), 1)
 
-    def test_list_with_skipped_uses_content_fit_not_footer_reserve(self) -> None:
-        # Degraded path (valid points AND skipped/corrupt files): the bottom
-        # carries a variable-height disclosure card, so the table can't reserve a
-        # fixed footer band. It is content-fit instead (auto_resize_y, no fixed
-        # height) and the whole page scrolls as ONE bar. Assert: no footer-reserve
-        # height, no positive fixed height, and the caveat still renders.
-        rp = _rp()
+    def test_list_with_skipped_files_fits_its_rows(self) -> None:
+        # A card for the unreadable files comes below, so the page scrolls and
+        # the table doesn't.
         skipped = [SkippedFile(path="C:/temp/rp_bad_1.json", error="corrupt")]
-        service = _FakeService(valid=[rp], skipped=skipped)
-        shell = _shell_with(service)
+        shell = _shell_with(_FakeService(valid=[_rp()], skipped=skipped))
         with _PatchedScreen(shell) as ps:
             ps.build()
-        heights = [kw.get("height") for kw in ps.child_windows if kw.get("height") is not None]
-        self.assertEqual(
-            heights, [],
-            f"skipped-files LIST path must be content-fit (no fixed/negative "
-            f"child_window height); got {heights}.",
-        )
         fit_cards = [kw for kw in ps.child_windows if kw.get("auto_resize_y") is True]
-        self.assertGreaterEqual(
-            len(fit_cards), 2,
-            "expected the table card AND the skipped card to be content-fit.",
-        )
-        self.assertIn(
-            screen.TAG_LIST_FOOTER_CAVEAT,
-            [kw.get("tag") for _fn, _a, kw in ps.calls if _fn == "add_text"],
-        )
+        self.assertGreaterEqual(len(fit_cards), 2)
+        texts = [kw.get("tag") for fn, _a, kw in ps.calls if fn == "add_text"]
+        self.assertEqual(texts.count(screen.TAG_LIST_CAVEAT), 1)
 
     def test_list_table_columns_cover_metadata_and_actions(self) -> None:
         rp = _rp()

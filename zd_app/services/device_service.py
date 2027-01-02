@@ -7,16 +7,16 @@ import logging
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field
 from ctypes import wintypes as w
-from typing import Any, NamedTuple
+from typing import Any
 
-from src.xinput import describe_battery_level, get_connected_controllers, set_vibration
+from zd_app.services.xinput import describe_battery_level, get_connected_controllers
 from zd_app.system_dll import load_system_dll
 from zd_app.i18n import t
-from zd_app.models import DeviceClass, DeviceState, utc_now_iso
+from zd_app.models import DeviceClass, DeviceState, SyncStatus, utc_now_iso
 from zd_app.services.model_fingerprint import collect_model_fingerprint
 from zd_app.services.official_app_summary_service import OfficialAppSummary, OfficialAppSummaryService
+from zd_app.services.settings_service import ControllerInfo
 
 
 logger = logging.getLogger(__name__)
@@ -25,7 +25,6 @@ logger = logging.getLogger(__name__)
 from zd_app.services._log_entry import (
     ComposedLogEntry,
     LogEntry,
-    _render_log_fmt_args,
     render_log_entry,
     render_log_message,
 )
@@ -74,6 +73,7 @@ class _Win32:
 
     _kernel32 = None
     _setupapi = None
+    _cfgmgr32 = None
 
     @classmethod
     def kernel32(cls):
@@ -82,6 +82,18 @@ class _Win32:
             cls._kernel32.GetLastError.argtypes = []
             cls._kernel32.GetLastError.restype = w.DWORD
         return cls._kernel32
+
+    @classmethod
+    def cfgmgr32(cls):
+        if cls._cfgmgr32 is None:
+            dll = load_system_dll("cfgmgr32")
+            dll.CM_Locate_DevNodeW.argtypes = [c.POINTER(w.DWORD), w.LPCWSTR, w.ULONG]
+            dll.CM_Get_Parent.argtypes = [c.POINTER(w.DWORD), w.DWORD, w.ULONG]
+            dll.CM_Get_Device_IDW.argtypes = [w.DWORD, w.LPWSTR, w.ULONG, w.ULONG]
+            for name in ("CM_Locate_DevNodeW", "CM_Get_Parent", "CM_Get_Device_IDW"):
+                getattr(dll, name).restype = w.DWORD
+            cls._cfgmgr32 = dll
+        return cls._cfgmgr32
 
     @classmethod
     def setupapi(cls):
@@ -214,6 +226,37 @@ def _setupdi_device_description(setupapi, info_set, device_info: _SP_DEVINFO_DAT
     return buffer.value.strip() or "Unknown device"
 
 
+def _instance_id_of_path(path: str) -> str:
+    """``\\\\?\\hid#vid_...#8&2f...#{guid}`` names the device ``hid\\vid_...\\8&2f...``."""
+
+    return path.removeprefix("\\\\?\\").rsplit("#{", 1)[0].replace("#", "\\")
+
+
+def _controller_of(instance_id: str) -> str | None:
+    """The whole ZD controller that this is a part of, if it's plugged in now.
+
+    Windows shows one controller as several devices, one under the other. The
+    highest one that's still a ZD stands for all of them.
+    """
+
+    device = w.DWORD()
+    found = None
+    try:
+        windows = _Win32.cfgmgr32()
+        failed = windows.CM_Locate_DevNodeW(c.byref(device), instance_id, 0)
+        while not failed:
+            name = c.create_unicode_buffer(_DEVICE_INSTANCE_ID_BUFFER_CHARS)
+            failed = windows.CM_Get_Device_IDW(device, name, len(name), 0)
+            if failed or not instance_id_is_allowlisted_zd(name.value):
+                break
+            found = name.value.lower()
+            failed = windows.CM_Get_Parent(c.byref(device), device, 0)
+    except (OSError, AttributeError):
+        logger.warning("Couldn't ask Windows which controller this is", exc_info=True)
+        return None
+    return found
+
+
 def _enumerate_present_device_entries_for(enumerator: str | None) -> list[dict[str, str]]:
     try:
         setupapi = _Win32.setupapi()
@@ -314,19 +357,6 @@ def _entry_instance_ids(entries: list[dict[str, str]]) -> list[str]:
     ]
 
 
-class OfficialSummaryReadResult(NamedTuple):
-    """Outcome of a best-effort official-app summary scrape (see
-    :meth:`DeviceService.read_official_summary_into_state`).
-
-    ``applied`` is True only when a summary was found and folded into state;
-    ``retained_protocol_active_profile`` is True when a protocol-owned active
-    profile was kept instead of being overwritten by the (lagging) scrape.
-    """
-
-    applied: bool
-    retained_protocol_active_profile: bool
-
-
 class DeviceService:
     UNKNOWN_SUMMARY_SOURCE_KEY = "device.summary.source.unknown_fallback"
     SUMMARY_SOURCE_KEY_FOR = {
@@ -341,18 +371,6 @@ class DeviceService:
         "active_profile": "device.summary.field.active_profile",
         "sleep": "device.summary.field.sleep",
     }
-    # Canonical battery_level / firmware values stay Latin in state for
-    # discriminator stability (see _apply_official_app_summary, summary_sources
-    # branching, etc.); the formatter methods below route them through
-    # locale-aware keys for display only.
-    BATTERY_LEVEL_KEY_FOR = {
-        "Unknown": "device.battery.unknown",
-        "Wired": "device.battery.wired",
-        "Empty": "device.battery.empty",
-        "Low": "device.battery.low",
-        "Medium": "device.battery.medium",
-        "Full": "device.battery.full",
-    }
 
     def __init__(
         self,
@@ -360,29 +378,18 @@ class DeviceService:
         presence_cache_ttl_connected_seconds: float = 10.0,
         presence_cache_ttl_disconnected_seconds: float = 2.0,
     ):
-        self.state = DeviceState(
-            supported_capabilities={
-                "Buttons": "supported",
-                "Sticks": "supported",
-                "Triggers": "supported",
-                "Profiles": "supported",
-                "Diagnostics": "supported",
-                "Lighting": "supported",
-                "Gyro": "unknown_pending_protocol_work",
-                "Macros": "unknown_pending_protocol_work",
-                "Firmware": "unknown_pending_protocol_work",
-            }
-        )
+        self.state = DeviceState()
         self.event_log: deque[str | LogEntry | ComposedLogEntry] = deque(maxlen=80)
         self.last_apply_result: str | LogEntry | ComposedLogEntry | None = None
-        self.last_read_duration_ms: float | None = None
-        self.last_write_duration_ms: float | None = None
         self._last_presence_signature: tuple[str, str] = ("", "")
         self._last_connected_identifier: str = ""
         # Summary values may intentionally remain visible across a disconnect,
         # but their "current" qualifier is valid only after a live source has
         # refreshed that field during this connection.
         self._summary_fields_refreshed_this_connection: set[str] = set()
+        # ZD's app was read while no controller was connected. What it showed isn't
+        # kept for the next one that connects, whichever that is.
+        self._summary_belongs_to_nobody = False
         self._clock = clock or time.monotonic
         self._presence_cache_ttl_connected_seconds = max(0.0, presence_cache_ttl_connected_seconds)
         self._presence_cache_ttl_disconnected_seconds = max(0.0, presence_cache_ttl_disconnected_seconds)
@@ -417,7 +424,6 @@ class DeviceService:
         promptly; the ZD-specific identification rides the primed cache.
         ``force_probe`` (startup / reconnect / explicit Read) always probes.
         """
-        started = time.perf_counter()
         pnp_entries = self._find_zd_entries(force_refresh=force_probe, allow_probe=allow_probe)
         xinput_slots = get_connected_controllers()
 
@@ -435,7 +441,7 @@ class DeviceService:
             stable_identifier = chosen["instance_id"]
             connection_mode = self._infer_transport(chosen["instance_id"])
             connection_state = "connected"
-            sync_status = self.state.sync_status if was_connected and self.state.last_read_time else "Connected"
+            sync_status = self._sync_status_while_connected(was_connected)
         elif xinput_slots:
             # A connected XInput pad that is NOT an allowlisted ZD: the read-only
             # live tester works for it, but writes stay gated + labeled.
@@ -444,7 +450,7 @@ class DeviceService:
             stable_identifier = f"xinput-slot-{slot}"
             connection_mode = "XInput"
             connection_state = "connected"
-            sync_status = self.state.sync_status if was_connected and self.state.last_read_time else "Connected"
+            sync_status = self._sync_status_while_connected(was_connected)
         else:
             product_name = "No controller detected"
             device_class = "none"
@@ -478,7 +484,9 @@ class DeviceService:
                 self.state.stable_identifier
             ):
                 previous_identifier = self.state.stable_identifier
-            if previous_identifier and stable_identifier != previous_identifier:
+            if (
+                previous_identifier and stable_identifier != previous_identifier
+            ) or self._summary_belongs_to_nobody:
                 self._clear_retained_read_state_for_identity_change()
                 identity_changed = True
             self._last_connected_identifier = stable_identifier
@@ -496,97 +504,116 @@ class DeviceService:
         self.state.sync_status = "Connected" if identity_changed else sync_status
         self.state.xinput_slot = slot
         if connection_state == "no_device" and was_connected:
-            self._summary_fields_refreshed_this_connection.clear()
+            self.forget_this_connection()
             self.state.data_freshness = "stale"
-            # A disconnect ends the validity of any protocol profile readback:
-            # the onboard profile can be switched on the controller itself
-            # (START+D-Pad) while unplugged, invisibly to us. Downgrade the
-            # protocol verification so the active-profile row renders INFERRED
-            # (retained), never re-greens to "Verified from device" on a
-            # same-unit reconnect without a fresh readback, and becomes
-            # overwritable again by a later official-app scrape. The retained
-            # value (active_onboard_profile + summary_sources) is intentionally
-            # left intact so the last-known slot stays visible as inferred.
-            self.state.active_profile_protocol_verified_this_connection = False
+            self.state.settings_read_failed = False
         if connection_state == "connected" and device_class == "zd_ultimate_legend":
             self._schedule_model_fingerprint_collection(stable_identifier, pnp_entries)
         else:
             self._clear_model_fingerprint()
-        self.last_read_duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
         return self.state
 
-    def read_device_state(self) -> DeviceState:
-        self.state.sync_status = "Reading"
-        self.state.data_freshness = "reading"
-        started = time.perf_counter()
-        state = self.refresh_state(background=False, force_probe=True)
-        summary = self.official_app_summary_service.read_summary(force_refresh=True)
-        retained_protocol_active_profile = False
-        if summary is not None:
-            retained_protocol_active_profile = self._apply_official_app_summary(summary)
-        if state.connection_state == "connected":
-            state.last_read_time = utc_now_iso()
-            state.data_freshness = "fresh"
-            state.sync_status = "Ready"
-            if summary is not None:
-                if retained_protocol_active_profile:
-                    self.log_i18n_event(
-                        "log.read.official_summary_protocol_retained"
-                    )
-                else:
-                    self.log_i18n_event("log.read.official_summary")
-            else:
-                self.log_i18n_event("log.read.success")
-        elif summary is not None:
-            state.last_read_time = utc_now_iso()
-            state.data_freshness = "stale"
-            state.sync_status = "Disconnected"
-            if retained_protocol_active_profile:
-                self.log_i18n_event(
-                    "log.read.official_summary_disconnected_protocol_retained"
-                )
-            else:
-                self.log_i18n_event("log.read.official_summary_disconnected")
-        else:
-            state.data_freshness = "never_read"
-            state.sync_status = "Disconnected"
-        self.last_read_duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        return state
+    def forget_this_connection(self) -> None:
+        """What was read is from before the controller was last connected.
 
-    def identify_controller(self) -> tuple[bool, str]:
-        slot = self.state.xinput_slot
-        if slot is None:
-            message = "No XInput slot available for identify."
-            self.log_event(message)
-            return False, message
+        Also for a reconnect too quick for a presence poll to see. Whether the
+        last read failed stays: that can be how the lost connection was noticed.
+        """
 
-        def pulse() -> None:
-            set_vibration(slot, 45000, 30000)
-            time.sleep(0.35)
-            set_vibration(slot, 0, 0)
+        self._summary_fields_refreshed_this_connection.clear()
+        if self.state.data_freshness != "never_read":
+            self.state.data_freshness = "stale"
+        # Reads are about one connection, and so is a battery level.
+        self.state.last_read_time = None
+        self.state.battery_level = "Unknown"
+        self.state.summary_sources["battery"] = "unknown"
+        # A disconnect ends the validity of any protocol profile readback:
+        # the onboard profile can be switched on the controller itself
+        # (START+D-Pad) while unplugged, invisibly to us. Downgrade the
+        # protocol verification so the active-profile row renders INFERRED
+        # (retained), never re-greens to "Verified from device" on a
+        # same-unit reconnect without a fresh readback, and becomes
+        # overwritable again by a later official-app scrape. The retained
+        # value (active_onboard_profile + summary_sources) is intentionally
+        # left intact so the last-known slot stays visible as inferred.
+        self.state.active_profile_protocol_verified_this_connection = False
 
-        threading.Thread(target=pulse, daemon=True).start()
-        message = f"Identify pulse sent to XInput slot {slot}."
-        self.log_event(message)
-        return True, message
+    def _sync_status_while_connected(self, was_connected: bool) -> SyncStatus:
+        """What the last read or write left, or just that it's connected."""
 
-    def restore_safe_defaults(self) -> str:
-        message = "Restored local safe defaults. Device write remains explicit."
-        self.log_event(message)
-        return message
+        if was_connected and (
+            self.state.last_read_time
+            or self.state.last_write_result
+            or self.state.settings_read_failed
+        ):
+            return self.state.sync_status
+        return "Connected"
 
     def record_apply_result(
-        self, success: bool, message: str | LogEntry | ComposedLogEntry
+        self,
+        success: bool,
+        message: str | LogEntry | ComposedLogEntry,
+        *,
+        confirmed: bool | None = True,
     ) -> None:
+        """``confirmed`` is False for what was sent and not (all) read back the same,
+        and None if it isn't known whether it was sent."""
+
         self.last_apply_result = message
-        self.last_write_duration_ms = 0.0
         self.state.last_apply_time = utc_now_iso()
-        self.state.data_freshness = "write_success" if success else "write_failed"
-        self.state.sync_status = "Ready" if success else "Apply Failed"
+        if confirmed is None:
+            self.state.last_write_result = "unknown"
+        else:
+            self.state.last_write_result = (
+                "unconfirmed" if not confirmed else "worked" if success else "failed"
+            )
+        # A write doesn't make up for the settings that couldn't be read.
+        self.state.sync_status = {
+            "worked": "Read Failed" if self.state.settings_read_failed else "Ready",
+            "failed": "Apply Failed",
+        }.get(self.state.last_write_result, "Apply Unclear")
         if isinstance(message, (LogEntry, ComposedLogEntry)):
             self.event_log.appendleft(message)
         else:
             self.log_event(message)
+
+    def forget_last_write(self) -> None:
+        """Once another controller is connected: reports must not say it was written to."""
+
+        self.state.last_apply_time = None
+        self.state.last_write_result = None
+
+    @property
+    def says_a_write_went_wrong(self) -> bool:
+        """Whether the status is about a write that failed or can't be confirmed."""
+
+        return self.state.sync_status in ("Apply Failed", "Apply Unclear")
+
+    def record_settings_read(self, worked: bool, *, asked_for: bool = True) -> None:
+        """A read nobody ``asked_for``, like the one after a write, doesn't take
+        down that the write went wrong."""
+
+        if self.state.connection_state == "no_device":
+            return  # It was about a controller that has been unplugged since.
+        if worked:
+            self.state.last_read_time = utc_now_iso()
+            self.state.data_freshness = "fresh"
+        elif self.state.data_freshness != "never_read":
+            self.state.data_freshness = "stale"
+        if self.state.connection_state == "connected" and (
+            asked_for or not self.says_a_write_went_wrong
+        ):
+            self.state.sync_status = "Ready" if worked else "Read Failed"
+        self.state.settings_read_failed = not worked
+
+    def record_controller_info(self, info: ControllerInfo) -> None:
+        """What the controller itself said about its firmware and the profile in use."""
+
+        self.state.firmware_version = info.firmware_version
+        self.state.summary_sources["firmware"] = "protocol"
+        self._mark_summary_field_refreshed_this_connection("firmware")
+        if info.profile_in_use is not None:
+            self.record_protocol_active_profile(info.profile_in_use + 1)
 
     def record_protocol_active_profile(self, slot_id: int) -> None:
         self.state.active_onboard_profile = slot_id
@@ -596,6 +623,12 @@ class DeviceService:
         # is cleared on the next disconnect / identity change (see
         # refresh_state / _clear_retained_read_state_for_identity_change).
         self.state.active_profile_protocol_verified_this_connection = True
+
+    def forget_active_profile(self) -> None:
+        """It may have changed, and the controller didn't say to what."""
+
+        self._summary_fields_refreshed_this_connection.discard("active_profile")
+        self.state.active_profile_protocol_verified_this_connection = False
 
     def log_event(self, message: str) -> None:
         timestamp = time.strftime("%H:%M:%S")
@@ -761,50 +794,12 @@ class DeviceService:
             parts.append(f"{', '.join(fields)}: {label}")
         return "; ".join(parts)
 
-    def summary_fields_from_source(self, source_name: str) -> list[str]:
-        return [
-            self._summary_field_label(field_name)
-            for field_name in ("battery", "firmware", "active_profile", "sleep")
-            if self.state.summary_sources.get(field_name) == source_name
-        ]
-
-    def summary_source_label_for(self, field_name: str) -> str:
-        source = self.state.summary_sources.get(field_name, "unknown")
-        return self._summary_source_label(source)
-
     def _summary_source_label(self, source: str) -> str:
         key = self.SUMMARY_SOURCE_KEY_FOR.get(source)
         if key is not None:
             return t(key)
         logger.warning("Unmapped summary source label requested: %s", source)
         return t(self.UNKNOWN_SUMMARY_SOURCE_KEY)
-
-    def format_battery_level(self) -> str:
-        """Return the localized display string for the current ``battery_level``.
-
-        ``state.battery_level`` stays canonical (Latin "Unknown" / "Wired" /
-        "Empty" / "Low" / "Medium" / "Full") so callers can branch on it as
-        a stable discriminator. UI rendering paths route through this method
-        so the displayed string localizes for zh-CN.
-        """
-        canonical = self.state.battery_level
-        key = self.BATTERY_LEVEL_KEY_FOR.get(canonical)
-        if key is not None:
-            return t(key)
-        # Unmapped values pass through verbatim (forward-compat for
-        # battery states added by future XInput SDK versions).
-        return canonical
-
-    def format_firmware_version(self) -> str:
-        """Return the localized display string for the current ``firmware_version``.
-
-        Numeric versions ("1.18", etc.) pass through unchanged; the
-        sentinel "Unknown" / empty value routes through the locale.
-        """
-        canonical = self.state.firmware_version
-        if not canonical or canonical == "Unknown":
-            return t("device.firmware.unknown")
-        return canonical
 
     def _summary_field_label(self, field_name: str) -> str:
         key = self.SUMMARY_FIELD_KEY_FOR.get(field_name)
@@ -872,6 +867,16 @@ class DeviceService:
             self._last_zd_probe_at = now
         return [entry.copy() for entry in normalized]
 
+    def zd_in_state_is_at(self, path: str) -> bool:
+        """Ask Windows right now whether this connection is to the ZD in ``state``.
+
+        Changes nothing, so the HID worker can ask. ``state`` itself only follows
+        at the next presence poll.
+        """
+
+        shown = _controller_of(self.state.stable_identifier)
+        return shown is not None and shown == _controller_of(_instance_id_of_path(path))
+
     def refresh_presence_cache(self) -> None:
         """Refresh the SetupDi presence cache, honoring the configured TTL.
 
@@ -922,6 +927,8 @@ class DeviceService:
 
     def _apply_official_app_summary(self, summary: OfficialAppSummary) -> bool:
         retained_protocol_active_profile = False
+        if self.state.connection_state != "connected":
+            self._summary_belongs_to_nobody = True
         if summary.battery_level:
             self.state.battery_level = summary.battery_level
             self.state.summary_sources["battery"] = "official_app_ui"
@@ -950,51 +957,13 @@ class DeviceService:
             self._mark_summary_field_refreshed_this_connection("sleep")
         return retained_protocol_active_profile
 
-    def read_official_summary_into_state(self) -> "OfficialSummaryReadResult":
-        """Best-effort official-app UI scrape folded into ``state``.
-
-        Mirrors the summary handling in :meth:`read_device_state`: probe the
-        official ZD app's "Controller Settings" window (present only while that
-        app is open) and, if found, apply firmware / active profile / battery /
-        sleep with source ``official_app_ui`` — honoring the protocol-owned
-        active-profile retention guard inside :meth:`_apply_official_app_summary`.
-
-        SILENT DEGRADATION by contract. The scrape is a short PowerShell UI
-        Automation subprocess the caller runs from the HID read job *after* the
-        primary settings batch. Any failure — no window, subprocess error,
-        timeout, parse failure — returns ``applied=False`` and leaves ``state``
-        untouched. The settings snapshot is the read's primary deliverable and
-        must never be delayed or failed by this enrichment. The no-window path
-        fast-returns (~0.27s measured, well under the probe's 3s ceiling), so a
-        Read while the vendor app is closed does not stall.
-        """
-
-        try:
-            summary = self.official_app_summary_service.read_summary(force_refresh=True)
-        except Exception:  # noqa: BLE001 - enrichment must never break the read
-            logger.debug("Official app summary scrape failed", exc_info=True)
-            return OfficialSummaryReadResult(
-                applied=False, retained_protocol_active_profile=False
-            )
-        if summary is None:
-            return OfficialSummaryReadResult(
-                applied=False, retained_protocol_active_profile=False
-            )
-        retained = self._apply_official_app_summary(summary)
-        if retained:
-            self.log_i18n_event("log.read.official_summary_protocol_retained")
-        else:
-            self.log_i18n_event("log.read.official_summary")
-        return OfficialSummaryReadResult(
-            applied=True, retained_protocol_active_profile=retained
-        )
-
     @staticmethod
     def _known_device_identifier(value: str | None) -> bool:
         text = (value or "").strip()
         return bool(text and text.lower() != "unknown")
 
     def _clear_retained_read_state_for_identity_change(self) -> None:
+        self._summary_belongs_to_nobody = False
         self._summary_fields_refreshed_this_connection.clear()
         self.state.firmware_version = "Unknown"
         self.state.battery_level = "Unknown"
@@ -1002,6 +971,7 @@ class DeviceService:
         self.state.active_onboard_profile = 1
         self.state.active_profile_protocol_verified_this_connection = False
         self.state.last_read_time = None
+        self.state.settings_read_failed = False
         self.state.data_freshness = "never_read"
         for field_name in ("battery", "firmware", "active_profile", "sleep"):
             self.state.summary_sources[field_name] = "unknown"

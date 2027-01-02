@@ -28,7 +28,7 @@ from zd_app.services.restore_points.boundary import (
     CLAIM_BOUNDARY_PARAGRAPH,
     CLAIM_BOUNDARY_SHORT_UI,
 )
-from zd_app.services.settings_service import ControllerSnapshot
+from zd_app.services.settings_service import CONTROLLER_PROFILES, ControllerSnapshot
 from zd_app.storage.snapshot_codec import (
     BUTTON_NAMES_BEFORE,
     BUTTON_NAMES_VERSION,
@@ -41,11 +41,14 @@ from zd_app.storage.snapshot_codec import (
 
 
 SCHEMA_VERSION = 2
+# For one from the controller's Profile 2, 3 or 4. Versions of this app from before
+# it knew those would put it into Profile 1, and this keeps them from opening it.
+OTHER_PROFILE_SCHEMA_VERSION = 3
 KIND = "zd_restore_point"
 # Schema versions this codec can read. v1 files predate the
 # ``claim_boundary_*`` fields and synthesize them from the module constants
 # on load; v2 files include them verbatim. Future bumps extend this set.
-SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2})
+SUPPORTED_SCHEMA_VERSIONS = frozenset({1, 2, OTHER_PROFILE_SCHEMA_VERSION})
 
 # Canonical restore-point id shape, exactly what ``_generate_id`` mints:
 # ``rp_YYYYMMDD_HHMMSS_<6 lowercase hex>``. Enforced at load so an id can never
@@ -196,6 +199,13 @@ class RestoreFieldOutcome:
     verify_note: Optional[str] = None
     expected_value: Optional[str] = None
     observed_value: Optional[str] = None
+    # Why it didn't succeed: ``failed``, ``not_sent``, ``partly_sent`` (some of its
+    # entries were sent, others never went out) or ``unknown`` (sending went wrong).
+    write_problem: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if not self.write_succeeded and self.write_problem is None:
+            object.__setattr__(self, "write_problem", "failed")
 
 
 @dataclass(frozen=True)
@@ -218,14 +228,27 @@ class RestoreResult:
     unverified_writes: tuple[str, ...] = ()
     # Button slots left alone; see ``ApplyResult.kept_bindings``.
     kept_bindings: tuple[str, ...] = ()
+    # See ``ApplyResult.left_out_curves``.
+    left_out_curves: tuple[str, ...] = ()
+    # What was sent but isn't in the "before restore" point, because it wasn't read.
+    missing_before: tuple[str, ...] = ()
+    # Nothing got as far as the controller, also if something was tried.
+    nothing_sent: bool = False
+    # Neither is in ``write_failed``. ``not_sent`` includes fields sent in part.
+    not_sent: int = 0
+    write_unknown: int = 0
     # Reuse the restore readback for the caller's cache; not persisted.
     readback_snapshot: ControllerSnapshot | None = None
+    # Which of the controller's profiles it was for, from 1.
+    controller_profile: int | None = None
 
     @property
     def nothing_written(self) -> bool:
-        """Every setting was left alone, so there was nothing to fail either."""
+        """The controller wasn't changed: all was left alone, or refused before sending."""
 
-        return self.attempted == 0 and bool(self.kept_bindings)
+        return self.nothing_sent or (
+            self.attempted == 0 and bool(self.kept_bindings or self.left_out_curves)
+        )
 
 
 @dataclass(frozen=True)
@@ -286,6 +309,8 @@ class RestoreAttemptRecord:
     verified_matched: int
     could_not_verify: int
     mismatched: int
+    not_sent: int = 0
+    write_unknown: int = 0
 
 
 @dataclass(frozen=True)
@@ -315,6 +340,8 @@ class RestorePoint:
     last_restore_attempt: Optional[RestoreAttemptRecord] = None
     claim_boundary_paragraph: str = CLAIM_BOUNDARY_PARAGRAPH
     claim_boundary_short: str = CLAIM_BOUNDARY_SHORT_UI
+    # Which of the controller's profiles it's from, 1 to 4, and goes back into.
+    controller_profile: int = 1
 
 
 @dataclass(frozen=True)
@@ -334,7 +361,6 @@ class PreparedRestore:
     payload_json: str
     preview: RestorePreview
     excluded_fields: tuple[str, ...]
-    write_only_paddle_slots: tuple[str, ...]
     # Ephemeral endpoint-session proof; never serialized or shown as unit identity.
     session_admission: object | None = field(default=None, repr=False, compare=False)
 
@@ -345,7 +371,6 @@ class PreparedRestore:
         *,
         preview: RestorePreview,
         excluded_fields: tuple[str, ...] = (),
-        write_only_paddle_slots: tuple[str, ...] = (),
         session_admission: object | None = None,
     ) -> "PreparedRestore":
         payload_json = json.dumps(
@@ -361,7 +386,6 @@ class PreparedRestore:
             payload_json=payload_json,
             preview=preview,
             excluded_fields=tuple(sorted(set(excluded_fields))),
-            write_only_paddle_slots=tuple(write_only_paddle_slots),
             session_admission=session_admission,
         )
 
@@ -456,6 +480,9 @@ def restore_point_to_dict(rp: RestorePoint) -> dict[str, Any]:
     }
     if paddles_with_changed_names(rp.snapshot):
         payload["button_names"] = BUTTON_NAMES_VERSION
+    if rp.controller_profile != 1:
+        payload["controller_profile"] = rp.controller_profile
+        payload["schema_version"] = OTHER_PROFILE_SCHEMA_VERSION
     return payload
 
 
@@ -478,6 +505,15 @@ def restore_point_from_dict(payload: dict[str, Any]) -> RestorePoint:
     raw_schema = payload.get("schema_version")
     if type(raw_schema) is not int or raw_schema not in SUPPORTED_SCHEMA_VERSIONS:
         raise RestorePointSchemaError(f"unsupported schema_version: {raw_schema!r}")
+
+    # Before other profiles could be read, everything was from Profile 1.
+    controller_profile = payload.get("controller_profile", 1)
+    if type(controller_profile) is not int or not 1 <= controller_profile <= CONTROLLER_PROFILES:
+        raise RestorePointParseError(f"invalid controller_profile: {controller_profile!r}")
+    if (raw_schema == OTHER_PROFILE_SCHEMA_VERSION) != (controller_profile != 1):
+        raise RestorePointParseError(
+            f"controller_profile {controller_profile} in schema_version {raw_schema}"
+        )
 
     # Only a file from before the mark has the old names. One that names a
     # version this app doesn't know would be restored to the wrong buttons.
@@ -556,6 +592,7 @@ def restore_point_from_dict(payload: dict[str, Any]) -> RestorePoint:
             ),
             claim_boundary_paragraph=str(claim_paragraph),
             claim_boundary_short=str(claim_short),
+            controller_profile=controller_profile,
         )
     except RestorePointSchemaError:
         raise
@@ -610,6 +647,8 @@ def _restore_attempt_to_dict(record: RestoreAttemptRecord) -> dict[str, Any]:
         "verified_matched": record.verified_matched,
         "could_not_verify": record.could_not_verify,
         "mismatched": record.mismatched,
+        "not_sent": record.not_sent,
+        "write_unknown": record.write_unknown,
     }
 
 
@@ -624,6 +663,9 @@ def _restore_attempt_from_dict(payload: Mapping[str, Any]) -> RestoreAttemptReco
         verified_matched=int(payload["verified_matched"]),
         could_not_verify=int(payload["could_not_verify"]),
         mismatched=int(payload["mismatched"]),
+        # Not in older files.
+        not_sent=int(payload.get("not_sent", 0)),
+        write_unknown=int(payload.get("write_unknown", 0)),
     )
 
 
@@ -634,6 +676,7 @@ def _optional_str(value: Any) -> Optional[str]:
 
 
 __all__ = [
+    "OTHER_PROFILE_SCHEMA_VERSION",
     "SCHEMA_VERSION",
     "SUPPORTED_SCHEMA_VERSIONS",
     "KIND",

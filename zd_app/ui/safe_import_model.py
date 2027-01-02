@@ -39,6 +39,7 @@ from zd_app.i18n import t
 from zd_app.models import WrapperProfile
 from zd_app.services import import_classifier
 from zd_app.services.import_classifier import DEVICE_SETTING_KEYS, RiskCategory
+from zd_app.services.settings_service import MacroSlot
 from zd_app.storage.snapshot_codec import snapshot_to_dict
 from zd_app.storage.wrapper_profile_store import (
     MAX_PROFILE_NAME_LEN as MAX_DISPLAY_NAME_LEN,
@@ -144,11 +145,12 @@ class ImportAudit:
     omitted_coupled_fields: list[str] = field(default_factory=list)
     blocked_field_names: list[str] = field(default_factory=list)
     blocked_automation_count: int = 0
-    controller_write: str = "not_performed"  # not_performed | sent | verified | aborted
+    controller_write: str = "not_performed"  # not_performed | unknown | sent | verified | aborted
     verified: bool = False
     restore_point_name: str | None = None
     aborted_no_restore_point: bool = False
     sensitivity_downgrades: tuple[str, ...] = ()
+    left_out_curves: tuple[str, ...] = ()
     unverified_writes: tuple[str, ...] = ()
     kept_bindings: tuple[str, ...] = ()
     maybe_renamed_paddles: tuple[str, ...] = ()
@@ -322,7 +324,7 @@ def classify_import(raw_payload: dict, *, existing_names: set[str]) -> ImportRes
 
 
 def _bucket_snapshot(profile: WrapperProfile) -> dict[RiskCategory, list[FieldChange]]:
-    serialized = snapshot_to_dict(profile.snapshot)
+    serialized = snapshot_to_dict(profile.snapshot, for_display=True)
     categories: dict[RiskCategory, list[FieldChange]] = {}
     for key, category in FIELD_CATEGORY_MAP.items():
         value = _serialized_field_value(serialized, key)
@@ -371,8 +373,7 @@ def current_field_value(serialized: dict[str, Any], field_key: str) -> Any:
 def prepare_import(path: str, *, existing_names: set[str]) -> ImportResult:
     """Read + guard + parse a file, then classify it.
 
-    Enforces the size + depth guards BEFORE parsing (DoS protection), mirroring
-    v1 ``ProfileStore.import_profile``. Returns an ``ok=False`` result with an
+    Enforces the size + depth guards BEFORE parsing (DoS protection). Returns an ``ok=False`` result with an
     ``error_key`` for any read/parse failure; the classifier handles validation.
     """
 
@@ -428,14 +429,6 @@ def filtered_snapshot(snapshot: Any, selected: set[RiskCategory]) -> Any:
     return dataclasses.replace(copy.deepcopy(snapshot), **cleared)
 
 
-# Categories that stay when Device overrides are dropped (Save As default /
-# "Apply profile only"). Derived so it can't drift from the field map.
-_NON_DEVICE_CATEGORIES = frozenset(
-    category for category in FIELD_CATEGORY_MAP.values()
-    if category is not RiskCategory.DEVICE
-)
-
-
 def coupled_field_omissions(snapshot: Any, selected: set[RiskCategory]) -> list[str]:
     """Top-level indivisible fields omitted because one category is excluded."""
 
@@ -454,7 +447,7 @@ def retained_categories(
 ) -> set[RiskCategory]:
     """Categories with at least one field present in the effective snapshot."""
 
-    serialized = snapshot_to_dict(snapshot)
+    serialized = snapshot_to_dict(snapshot, for_display=True)
     retained: set[RiskCategory] = set()
     for category, changes in categories.items():
         for change in changes:
@@ -467,27 +460,33 @@ def retained_categories(
     return retained
 
 
-def has_device_settings(snapshot: Any) -> bool:
-    """True if ``snapshot`` carries any Device override (polling rate / step-size).
+def presses_by_itself(snapshot: Any) -> bool:
+    """Whether an extra button has a macro, or a time after which to press again."""
 
-    Tolerant of objects missing those attributes (e.g. test stand-ins) so the
-    profile-card badge never raises on an unexpected shape.
-    """
-
-    return any(getattr(snapshot, key, None) is not None for key in DEVICE_SETTING_KEYS)
-
-
-def without_device_settings(snapshot: Any) -> Any:
-    """Copy of ``snapshot`` with Device-category fields (polling rate, step-size)
-    cleared to ``None`` — the "Profile settings only" save/apply path."""
-
-    return filtered_snapshot(snapshot, _NON_DEVICE_CATEGORIES)
+    return any(
+        binding.macro is not None or (binding.target is not None and binding.gap_ms > 0)
+        for binding in (getattr(snapshot, "back_paddle_bindings", None) or {}).values()
+    )
 
 
 def summarize_field(change: FieldChange) -> str:
     """A compact, human-readable summary of an imported field value."""
 
     return summarize_value(change.key, change.imported_value)
+
+
+def _summarize_paddle(value: dict[str, Any]) -> str:
+    if "steps" in value:
+        return t("controller.back_paddles.macro")
+    target = value["target"]
+    if target is None:
+        return t("controller.back_paddles.unbound")
+    target = t(f"controller.back_paddles.target.{target}")
+    if not value["gap_ms"]:
+        return target
+    return t(
+        "restore_field.paddle.timing", target=target, press=value["press_ms"], gap=value["gap_ms"]
+    )
 
 
 def summarize_value(key: str, value: Any) -> str:
@@ -534,7 +533,11 @@ def summarize_value(key: str, value: Any) -> str:
         if key == "lighting_zones":
             return t("safe_import.value.zones", count=len(value))
         if key == "back_paddle_bindings":
-            return t("safe_import.value.paddles", count=len(value))
+            return "; ".join(
+                f"{slot.name}: {_summarize_paddle(value[slot.name])}"
+                for slot in MacroSlot
+                if slot.name in value
+            )
         if key == "motion_settings":
             return t("safe_import.value.sensitivity", value=value.get("sensitivity"))
     except (KeyError, TypeError, IndexError):

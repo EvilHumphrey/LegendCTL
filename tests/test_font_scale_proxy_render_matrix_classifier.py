@@ -3,14 +3,24 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from tests.isolated_font_scale_proxy_common import ALL_CELLS
 from tests import test_font_scale_proxy_render_matrix as render_matrix
 
 
 _CELL_BY_METHOD = {cell.wrapper_method: cell for cell in ALL_CELLS}
-_STABLE_METHOD = "test_screens_font_scale_proxy_125_en_1180x760"
+_STABLE_METHOD = "test_wide_font_scale_proxy_200_en_1920x1040"
 _VARIANT_METHOD = "test_modals_font_scale_proxy_125_zh_CN_1180x760"
+# The matrix has no stable finding right now, so these tests bring their own.
+_STABLE_FINDING = render_matrix.KnownRenderFinding(
+    reason="A card on Diagnostics overflows.",
+    required_fragments=(
+        _CELL_BY_METHOD[_STABLE_METHOD].describe("Diagnostics"),
+        "hidden child-card overflow detected",
+        "tag=some_card",
+    ),
+)
 
 
 def _failure_output(method: str) -> str:
@@ -24,6 +34,11 @@ def _success_output() -> str:
 
 
 class RenderChildClassifierTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(
+            patch.dict(render_matrix._STABLE_FINDINGS, {_STABLE_METHOD: _STABLE_FINDING})
+        )
+
     def test_timeout_is_hard_failure_even_with_known_signature(self) -> None:
         classification = render_matrix._classify_child_result(
             _CELL_BY_METHOD[_STABLE_METHOD],
@@ -68,7 +83,7 @@ class RenderChildClassifierTests(unittest.TestCase):
         classification = render_matrix._classify_child_result(
             _CELL_BY_METHOD[method],
             returncode=0,
-            output="RENDER_MATRIX_CHILD surface=Home\nRan 1 test in 0.001s\n",
+            output="RENDER_MATRIX_CHILD surface=profiles\nRan 1 test in 0.001s\n",
         )
 
         self.assertIs(classification.verdict, render_matrix.RenderCellVerdict.HARD_FAILURE)
@@ -95,7 +110,7 @@ class RenderChildClassifierTests(unittest.TestCase):
 
     def test_wrong_known_tag_is_hard_failure(self) -> None:
         output = _failure_output(_STABLE_METHOD).replace(
-            "tag=home_orientation_card",
+            "tag=some_card",
             "tag=unrelated_card",
         )
         classification = render_matrix._classify_child_result(
@@ -106,23 +121,6 @@ class RenderChildClassifierTests(unittest.TestCase):
 
         self.assertIs(classification.verdict, render_matrix.RenderCellVerdict.HARD_FAILURE)
         self.assertIn("exact known layout signature", classification.message)
-
-    def test_zh_125_home_cells_require_the_documented_device_profile_sibling(self) -> None:
-        for method in (
-            "test_screens_font_scale_proxy_125_zh_CN_1180x760",
-            "test_screens_font_scale_proxy_125_zh_CN_1480x1040",
-        ):
-            with self.subTest(method=method):
-                finding = render_matrix._STABLE_FINDINGS[method]
-                classification = render_matrix._classify_child_result(
-                    _CELL_BY_METHOD[method],
-                    returncode=1,
-                    output=_failure_output(method),
-                )
-
-                self.assertIn("tag=home_device_profile_status_card", finding.required_fragments)
-                self.assertIn("home_device_profile_status_card", finding.reason)
-                self.assertIs(classification.verdict, render_matrix.RenderCellVerdict.KNOWN_FINDING)
 
     def test_unrelated_assertion_in_registered_cell_is_hard_failure(self) -> None:
         classification = render_matrix._classify_child_result(
@@ -195,7 +193,7 @@ class RenderFindingRegistryIntegrityTests(unittest.TestCase):
     def test_every_finding_signature_names_its_exact_cell_descriptor(self) -> None:
         findings = render_matrix._STABLE_FINDINGS | render_matrix._ENVIRONMENT_VARIANT_FINDINGS
         surfaces = {
-            "screens": "Home",
+            "screens": "sticks left",
             "wide": "Diagnostics",
             "modals": "first-run acknowledgment",
         }

@@ -16,8 +16,8 @@ open-source, standalone Windows settings tool — fits.
   calibration and firmware.
 - **Settings** are values like deadzones, sensitivity curves, step size, and axis inversion. **This is LegendCTL's
   job**, over USB-HID, standalone.
-- **Testing** is observing the live output. LegendCTL's **read-only** Live Verify view shows stick position and
-  per-stick circularity so you can see the result of a calibration or a settings change.
+- **Testing** is observing the live output. LegendCTL's **read-only** Stick Check measures jitter, where the
+  stick stops and its circle, so you can see the result of a calibration or a settings change.
 
 Do them in that order: calibrate → adjust settings → verify.
 
@@ -25,13 +25,14 @@ Do them in that order: calibrate → adjust settings → verify.
 
 Before you change anything, capture a baseline so you can tell what the swap actually changed:
 
-1. Open LegendCTL's **Live Verify** view and watch both sticks at rest and through full travel.
-2. Save a **profile** of your current settings (tick **Include device settings** to capture polling rate and step-size) and let LegendCTL take a **Restore Point**.
-3. Note the live readings (center behavior, how far each axis reaches, circularity) — you'll compare against these.
+1. Before the swap, run **Stick Check** in LegendCTL and save the result with a name for the module that's in there.
+2. Save the controller's settings as a **profile** on the Profiles page.
+3. After the swap, press **I put in a different module**, name it, and run the check again. You can compare the two, and
+   LegendCTL says so when they were measured with different settings.
 
 ## Check center, full range, circularity, and phantom input
 
-With the live read-only view open:
+In the Stick Check results, or with **Live Input** open:
 
 - **Center** — does the stick rest at (near) zero, or sit off-center?
 - **Full range** — does each axis reach its edges cleanly?
@@ -42,8 +43,7 @@ With the live read-only view open:
 ## Use LegendCTL for supported USB-HID settings
 
 Once the stick is calibrated, LegendCTL can apply the supported settings around it — deadzones, sensitivity curves,
-step size, axis inversion — reporting each write's outcome and refreshing from the device (profile Apply and the
-inline-deadzone, Restore, and Safe Import writes additionally read back and compare readable values). See the
+step size, axis inversion — reporting each write's outcome and reading the values back to compare them. See the
 [deadzone & circularity tuning guide](zd-ultimate-legend-deadzone-circularity.md) for the details of each setting.
 
 ## When to use official ZD calibration or firmware resources
@@ -55,7 +55,7 @@ them.
 ## What LegendCTL does not do
 
 - **No firmware flashing/updating** and **no calibration** — those are separate, official operations.
-- **No drivers, virtual devices, or background service**; **no macros/turbo/input injection**; **no network calls.**
+- **No drivers, virtual devices, or background service**; **no macro editor, turbo or input injection**; **no network calls.**
 
 ## If the stick still drifts after settings changes
 
@@ -66,7 +66,7 @@ a hardware matter.
 
 ## Safe rollback: restore points and profile hygiene
 
-If a change makes things worse, roll back: re-apply your saved baseline **profile** (with **Include device settings** if you captured polling/step-size), or use a **Restore Point**.
+If a change makes things worse, roll back: load your saved baseline **profile** and press Apply, or use a **Restore Point**.
 Keeping a clean "known-good" profile before experimenting is the cheapest insurance there is.
 
 ## See also

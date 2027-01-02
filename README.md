@@ -29,38 +29,33 @@ app, and not LegendCTL.)
 ## A look at it
 
 <p align="center">
-  <img src="docs/media/v261-01_home.png" alt="LegendCTL Home screen — device and profile status, a 'don't take our word for it' trust card, and recent activity" width="100%">
+  <img src="docs/media/v300-sticks-dark.png" alt="LegendCTL Sticks page in the dark look: a picture of the controller, the sensitivity curve, deadzones and step size, with one Apply button at the bottom" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/media/v261-06_trust_matrix.png" alt="LegendCTL Trust Matrix — each row states where its value came from, with a muted 'Verification policy' chip on the applied-changes row" width="49%">
-  <img src="docs/media/v261-03_sticks_sensitivity.png" alt="LegendCTL stick settings — deadzones and sensitivity-curve editors" width="49%">
+  <img src="docs/media/v300-profiles-light.png" alt="LegendCTL Profiles page in the light look: the four profiles on the controller, and the ones saved on the PC" width="49%">
+  <img src="docs/media/v300-stick-check.png" alt="LegendCTL Stick Check results: stick jitter, where each stick stops, the circle and the triggers" width="49%">
 </p>
 
-**Live Verify** reads both sticks straight from XInput. Start a stick test and sweep — each stick's trace fills its circle, sweep-coverage climbs, and the per-stick circularity settles to a percentage, so you can see how round your sticks really are and catch a flat spot or off-center rest. Everything runs locally; no network, no telemetry.
+<sub>The pictures show example data.</sub>
 
-![LegendCTL Live Verify: sweeping both analog sticks while each stick's circularity readout traces its real XInput output and settles to a percentage.](docs/media/legendctl-liveverify-demo.gif)
+**Stick Check** measures your sticks and triggers in five short steps, about a minute in all: how much each stick
+jitters at rest, where it stops when you let go, the circle it makes, and how far the triggers travel. Results are kept
+per stick module, so you can compare before and after a swap. It only reads, and works with any XInput controller.
 
-## Web version (new)
+## Web version
 
-**[Open LegendCTL in Chrome or Edge](https://evilhumphrey.github.io/LegendCTL/app/)** — nothing to install. It changes the same
-settings as the Windows app, keeps profiles and restore points in your browser, and imports profiles from the Windows app.
+**[Open LegendCTL in Chrome or Edge](https://evilhumphrey.github.io/LegendCTL/app/)** — nothing to install. It looks the same as
+the Windows app and changes the same settings. Its profiles and restore points stay in your browser, and profile files work in both.
 
 - **Before you start:** plug in only one controller by USB, on firmware 1.18 or newer, and close the ZD app and the LegendCTL Windows app.
   Chrome shows the page only the controllers you've allowed, so it may not notice a second one.
 - **Settings only change when you press Apply.** Switching profiles happens right away. Apply then reads each setting back. A restore point is saved first.
-- **All four profiles on the controller** are on the first page: switch to one, edit it, or load a saved one into it.
-  They're the same four the ZD app shows, so you can use both, one at a time.
-- **Extra buttons (M1–M4, LM, RM, LK, RK)** show what they're set to, and can have a press length and a gap in milliseconds.
-  Macros, keyboard keys, button combos, turbo, motion and the sleep timer are shown, and set in the ZD app. Saved profiles keep
-  macros, keys and combos.
+- **Nothing you typed gets lost:** if the controller is unplugged, changes you hadn't applied are set aside, and you can bring them back.
 - **Network:** your browser loads the page's own files from GitHub Pages, and checks for newer ones when you open it. The page sends
   your settings nowhere, and its content policy blocks other connections. Everything below about zero network calls is about the Windows app.
-- **It's new.** It has been tried on one real controller, on firmware 1.24. An earlier version of this page changed
-  every kind of setting it had there, apart from the extra buttons and the 3-point curves of older firmware, read them back and
-  put them back. The new parts, switching profiles and the extra buttons, were tried on the same controller with the page's
-  controller code running outside the browser. The new page itself hasn't been tried in Chrome with a real controller yet.
-  The Windows app is still here and has live stick testing, which the web version doesn't.
+- **It has been tried on one real controller**, on firmware 1.24. The 3-point curves of older firmware haven't been.
+- Stick Check and Live Input are only in the Windows app.
 - The code is in [`docs/app`](docs/app), as readable files with no build step.
 
 ## Why LegendCTL?
@@ -81,20 +76,16 @@ short version is **trust you can verify**:
   driver or sits running in the background. Close the app and no process or
   service of it is left running.
 - **Honest write reporting.** Every controller write reports its real outcome.
-  A profile Apply also refreshes the on-screen state from the device and runs a
-  post-apply read-back sweep over every readable field it attempted; the
-  Restore, Safe Import, and inline deadzone flows perform their own read-back
-  checks. Individual setting writes use only the verification stated for that
-  setting — so a write that the device demonstrably didn't
-  commit is surfaced honestly instead of flashing "success."
-- **No macros, turbo, or automation.** It configures your controller; it never
+  Apply, Restore and Safe Import then read back every readable value they wrote
+  and compare it, and say which ones are different or couldn't be read.
+- **No macro editor, turbo, or automation.** It configures your controller; it never
   plays for you. That's a deliberate constraint enforced by tests, not a missing
-  feature.
+  feature. A macro you made in the ZD app is shown, and kept when you save or
+  restore a profile with it.
 - **A safety net by default, with optional file logging.** Device-touching
-  changes — applying device settings, deadzone tuning — capture a **Restore
-  Point** first where one can be taken, wrapper events are written to a local
-  Wear Ledger (append-only active log, keeps up to 10 rotated archives), and
-  there are two [Recovery](#recovery--if-your-controller-feels-off) paths back.
+  changes capture a **Restore Point** first, and LegendCTL asks before it goes on
+  without a complete one. What the app did is written to a local record
+  (`wear_ledger/`, keeps up to 10 older files), and there are two [Recovery](#recovery--if-your-controller-feels-off) paths back.
   Rotating operational logs (`logs/zd_wrapper.log`, home-path and
   device-instance scrubbed) are configurable in **Settings → Logging
   Verbosity** (`Off` / `Quiet` / `Normal` / `Verbose`), so you can disable
@@ -180,10 +171,9 @@ reproduces verbatim:
 Beyond that: LegendCTL is provided **"as is", without warranty of any kind**,
 express or implied, to the maximum extent permitted by applicable law. You
 assume all risk arising from its use. It writes settings to controller hardware
-over USB/HID and reports each field's write outcome; profile Apply and the
-Restore, Safe Import, and inline deadzone flows additionally verify readable
-fields by read-back, while the write-only
-back-paddle bindings are reported as sent. There is always a **Recovery** path
+over USB/HID and reports each field's write outcome; Apply, Restore and Safe
+Import additionally read back and compare every readable field they wrote. There
+is always a **Recovery** path
 (see below), but you are responsible for how you use it.
 
 See [SECURITY.md](.github/SECURITY.md) for the security posture,
@@ -203,67 +193,49 @@ how releases are (will be) signed.
    Run anyway** only if you independently trust the source and accept the
    unsigned-build risk.
 3. The app auto-reads current controller state on connect.
-4. Adjust settings via the sidebar tabs. Controls labeled as live write immediately;
-   for other settings, use the tab's Apply button or apply a saved profile from the footer.
+4. Pick a page on the left, change what you like, and press **Apply** at the bottom.
+   Nothing is sent before that. The Profiles page shows all four profiles on the
+   controller and the ones saved on your PC.
 
 ## Features
 
-Feature-complete for normal use.
+Controller settings. They're sent together when you press Apply, which saves a
+Restore Point first, reports each setting's write outcome, and then reads every
+readable one back to compare it:
 
-Controller settings (all written as standard HID feature reports; every write
-reports its outcome. A profile Apply reads back and compares every readable field
-it attempted — showing per-field matched / mismatched / could-not-verify results
-— and refreshes the on-screen state from the device. Restore, Safe Import, and
-inline deadzone flows perform their own read-back checks; individual setting
-writes have narrower, setting-specific verification. The write-only back-paddle
-bindings are reported as sent, not verified):
+- **All four profiles on the controller:** look at one, change it, or switch to it.
+  They're the same four the ZD app shows
+- Sticks: deadzones, sensitivity curves (3-point, plus 8-point on firmware v1.24+),
+  flipped directions, step size
+- Triggers: range, travel and trigger rumble
+- All 16 buttons
+- Extra buttons (M1–M4, LM, RM, LK, RK): each presses a controller button for as
+  long as you hold it. Macros and keyboard keys from the ZD app are shown and kept,
+  not made or edited here
+- Rumble, and the three lights
+- USB polling rate (250–8000 Hz; 8000 needs firmware v1.18+)
+- Saved profiles: save, load and delete them on your PC, or import a file. Import
+  shows what's in it before anything is sent
 
-- USB polling rate (250–8000 Hz; 8K requires firmware v1.18+)
-- 16×16 button binding matrix, with a Current Bindings display read from the
-  controller
-- Sticks: deadzones (4 zones), sensitivity curves (3-anchor, plus 8-point curves on
-  firmware v1.24+), axis inversion, joystick step-size
-- Triggers: range, mode, vibration mode
-- Lighting: per-zone (Home / Left / Right) — on/off, mode, brightness, RGB
-- Vibration: per-motor + trigger vibration mode
-- Back-paddle bindings: 1-step controller-button-only (8 paddles: M1–M4, LM, RM, LK, RK);
-  the Windows app doesn't read existing on-controller paddle mappings, so it
-  says plainly when a value is "Not set in LegendCTL" instead of inventing one.
-  **Known issue up to v2.6.7:** six buttons have each other's names in the Windows
-  app. LT sets Back, RT sets Start, Back sets LS, Start sets RS, LS sets LT and RS
-  sets RT. It's fixed in v2.6.8
-- Wrapper profiles: save / apply / delete profile-scoped controller settings,
-  with optional polling-rate and step-size capture
+Checking and safety:
 
-Controller lifecycle & trust surfaces:
-
-- Restore Points: full-state capture before risky operations, per-entry verified
-  restore, retention pruning
-- Device vs Profile: read-only three-way diff (live device / saved profile /
-  last-applied) with per-field drift highlighting
-- Live controller visualizer: controls light as you press them, but it is honest
-  that the live view reflects XInput output — not the physical source of a
-  remapped input
-- Health Report (guided multi-step measurement workflow, exportable) and Readiness
-  Check (20-second pre-match verdict)
-- Wear Ledger: append-only audit log of wrapper events
-- Module Passport: per-side stick-module fingerprints with longitudinal trends
-- Diagnostic Bundle: operator-triggered, path-sanitized shareable evidence export
-- Trust card at first connect; English, Simplified Chinese, and Korean UI throughout
-- Live Verify: live XInput stick + per-stick circularity readout, plus inline
-  firmware-deadzone tuning — each deadzone change captures a Restore Point first,
-  and its settled value is read back to confirm, with the panel saying so when the
-  confirm read can't be completed
+- **Restore Points:** saved before every change, and restored setting by setting with
+  a read-back
+- **Stick Check:** jitter, where the sticks stop, their circle and trigger travel in
+  about a minute, kept per stick module to compare
+- **Live Input:** sticks, triggers and buttons as Windows gets them, to try a change.
+  An extra button shows up as the button it presses
+- **Controller Guide:** the shortcuts that work on the controller itself
+- **Diagnostics:** a self-check of the app's own code, a compatibility report, and a
+  Diagnostic Bundle with local paths removed, which you choose to make
+- Dark and light look, and English, Simplified Chinese and Korean
 
 Deliberately absent (constraint architecture, enforced by tests): no drivers, no
-virtual devices, no input injection, no macros/turbo/automation, no background
+virtual devices, no input injection, no macro editor/turbo/automation, no background
 service, no network calls, no telemetry, no auto-update. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). You can confirm the no-network
 behavior yourself in a couple of minutes — see
 [docs/verifying-no-network.md](docs/verifying-no-network.md).
-
-Profile sharing ("Safe Import") exists in the codebase but is dev-gated and parked —
-the Import button is hidden unless the Developer toggle is enabled.
 
 ## Will it work on my controller?
 
@@ -320,7 +292,7 @@ logs attached or they will be closed.
 
 ## Build from source
 
-Requires **64-bit Python matching `.python-version`** (currently `3.14.10`;
+Requires **64-bit Python matching `.python-version`** (currently `3.14.11`;
 both CI tests and official release builds use the exact pin in
 `.python-version` — see
 [docs/code-signing-policy.md](docs/code-signing-policy.md)). The pinned
@@ -374,14 +346,13 @@ too; the build falls back to ZIP-only when Inno isn't present.
 Full technical architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Short map:
 
 - `zd_app/services/` — business logic, zero UI imports: settings transport + apply
-  coordinator (per-field write outcomes, firmware-quirk trailers, and best-effort
-  verify/retry setters for step size and lighting zones), restore points, snapshot
-  differ, health
-  report, wear ledger, module passport, diagnostic bundle.
+  coordinator (per-field write outcomes, and verify/retry for step size and
+  lighting zones), restore points, stick check, diagnostic bundle, and a
+  check that only one copy runs.
 - `zd_app/storage/` — JSON/JSONL stores with atomic writes: wrapper profiles, app
-  settings, restore points, last-applied record, snapshot codec.
-- `zd_app/ui/` — Dear PyGui screens + the AppShell coordinator, including the
-  profile Apply post-write read-back sweep, the threaded HID-job seam (long device
+  settings, restore points, snapshot codec.
+- `zd_app/ui/` — Dear PyGui pages + the AppShell coordinator, including Apply and its
+  read-back, the threaded HID-job seam (long device
   flows run off the render thread), and the modal-swap seam (encodes DearPyGui's
   modal-rendering law).
 - `zd_app/i18n/` — locale loader + `en.json` / `zh-CN.json` / `ko.json` (full parity gate).

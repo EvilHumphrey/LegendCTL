@@ -1,83 +1,38 @@
-"""Tests for the Diagnostics screen's dev-panel gating (UX cleanup)."""
+"""Tests for the Diagnostics screen."""
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import dearpygui.dearpygui as dpg
 
 from tests.r2_shell_test_helpers import empty_snapshot, make_shell
 from zd_app import i18n
-from zd_app.models import AppSettings
+from zd_app.models import AppSettings, DeviceState
 from zd_app.services.model_fingerprint import InterfaceInventory, ModelFingerprint
-from zd_app.ui import right_rail, trust_front_door
-from zd_app.ui import typography
+from zd_app.ui import app_shell, components, trust_front_door, typography
+from zd_app.ui.pages import frame
 from zd_app.ui.screens import diagnostics
 
 
-_DEV_ONLY_TAGS = (
-    "diag_raw_hid_log",
-)
-# Tags rendered regardless of toggle state.
-_ALWAYS_PRESENT_TAGS = (
-    "diag_health_summary",
-    "diag_event_log",
-)
-
-
 def _build_in_fresh_context(shell) -> None:
+    shell._dpg_context_ready = True
     with dpg.window():
         with dpg.child_window(tag="content_region"):
             pass
     diagnostics.build(shell, "content_region")
 
 
-class DiagnosticsDevPanelGatingTests(unittest.TestCase):
-    def setUp(self) -> None:
-        i18n._loaded.clear()
-        i18n._reverse_en.clear()
-        i18n.set_locale("en")
-
-    def test_dev_panels_hidden_when_toggle_off(self) -> None:
-        # Default AppSettings has developer_panels_visible=False
-        settings = AppSettings(developer_panels_visible=False)
-        shell = make_shell(settings_service=MagicMock(), settings=settings)
-        dpg.create_context()
-        try:
-            _build_in_fresh_context(shell)
-
-            for tag in _DEV_ONLY_TAGS:
-                self.assertFalse(
-                    dpg.does_item_exist(tag),
-                    f"Dev-only tag {tag!r} should be hidden when toggle is off",
-                )
-            # Always-present sections still render.
-            for tag in _ALWAYS_PRESENT_TAGS:
-                self.assertTrue(
-                    dpg.does_item_exist(tag),
-                    f"Always-present tag {tag!r} should still render",
-                )
-        finally:
-            dpg.destroy_context()
-
-    def test_dev_panels_visible_when_toggle_on(self) -> None:
-        settings = AppSettings(developer_panels_visible=True)
-        shell = make_shell(settings_service=MagicMock(), settings=settings)
-        dpg.create_context()
-        try:
-            _build_in_fresh_context(shell)
-
-            for tag in _DEV_ONLY_TAGS:
-                self.assertTrue(
-                    dpg.does_item_exist(tag),
-                    f"Dev-only tag {tag!r} should render when toggle is on",
-                )
-        finally:
-            dpg.destroy_context()
+def _connection_details(state: DeviceState, source: str = "Not verified") -> str:
+    return diagnostics.connection_details_text(
+        SimpleNamespace(state=state, summary_source_summary=lambda: source)
+    )
 
 
 class _DiagnosticsChildWindowRecorder:
@@ -140,15 +95,12 @@ class _DiagnosticsChildWindowRecorder:
         cm = patch.object(diagnostics, "dpg", fake_dpg)
         cm.__enter__()
         self._patches.append(cm)
+        cm_card = patch.object(components, "dpg", fake_dpg)
+        cm_card.__enter__()
+        self._patches.append(cm_card)
         cm_trust = patch.object(trust_front_door, "dpg", fake_dpg)
         cm_trust.__enter__()
         self._patches.append(cm_trust)
-        cm_right_rail = patch.object(right_rail, "dpg", fake_dpg)
-        cm_right_rail.__enter__()
-        self._patches.append(cm_right_rail)
-        cm_right_rail_wide = patch.object(right_rail, "is_wide", return_value=False)
-        cm_right_rail_wide.__enter__()
-        self._patches.append(cm_right_rail_wide)
         # The typography helpers (screen_title/section_title/helper_text)
         # use their own module-level ``dpg``; patch it too so title rendering
         # routes through the fake instead of hitting a real (absent) context.
@@ -163,113 +115,25 @@ class _DiagnosticsChildWindowRecorder:
 
 
 class DiagnosticsCardHeightTests(unittest.TestCase):
-    """Regressions for the 2026-05-26 DPG card-height audit.
-
-    The "Actions" and "Calibration And Recovery" cards in the second
-    horizontal row of Diagnostics (sized 280×246 / 400×246 pre-fix) had
-    fixed heights well below the content they render. With the theme
-    (``ItemSpacing=8`` + ``WindowPadding=16``, button rows ~25px, text
-    rows ~13-15px including wrap), the audit measured:
-
-    - **Actions** card needs ~349px: 1 label + 8 buttons + 1 wrap=260
-      helper text (2 lines) + 9 ItemSpacings + 32 padding. Pre-fix value
-      (246) clipped the last 3 buttons + their preceding helper.
-    - **Calibration** card needs ~391px: 1 label + 2-line summary + 5
-      mixed 1- and 2-line bullets + 2-line firmware_target_split + 4-line
-      windows-support paragraph + 2 spacers + 11 ItemSpacings + padding.
-      Pre-fix value (246) clipped the entire windows-support paragraph.
-
-    Tests pin computed floors so future content edits cannot drop back
-    below the safe range without surfacing the regression here.
-    """
-
-    _ACTIONS_FLOOR = 340           # 8 buttons + 2-line helper + padding
-    _CALIBRATION_FLOOR = 390       # 5 bullets + 2 paragraphs + padding
+    """The cards fit what's in them, so nothing is cut off (2026-05-26 audit)."""
 
     def setUp(self) -> None:
         i18n._loaded.clear()
         i18n._reverse_en.clear()
         i18n.set_locale("en")
 
-    def test_actions_card_clears_minimum_height(self) -> None:
-        settings = AppSettings(developer_panels_visible=False)
-        shell = make_shell(settings_service=MagicMock(), settings=settings)
+    def test_health_and_connection_details_wrap_in_cards_that_grow(self) -> None:
+        shell = make_shell(settings_service=MagicMock(), settings=AppSettings())
         with _DiagnosticsChildWindowRecorder() as rec:
-            diagnostics.build(shell, "content_region")
-        # The Actions card is the first 280-wide sized child_window in
-        # the second card row.
-        actions_cards = [
-            kw for kw in rec.child_windows
-            if kw.get("width") == 280 and kw.get("height") is not None
-        ]
-        self.assertEqual(
-            len(actions_cards), 1,
-            f"Expected exactly one width=280 sized card (Actions); "
-            f"got {[kw.get('height') for kw in actions_cards]}",
-        )
-        height = actions_cards[0]["height"]
-        self.assertGreaterEqual(
-            height, self._ACTIONS_FLOOR,
-            f"Diagnostics 'Actions' card height={height} cannot fit its "
-            f"8 buttons + helper text. Pre-fix value (246) clipped the "
-            f"trailing Open Firmware / Open Stack / Clear Logs buttons.",
-        )
+            diagnostics._build_health_card(shell, shell.device_service.state)
+            diagnostics._build_connection_card(shell)
 
-    def test_calibration_card_clears_minimum_height(self) -> None:
-        settings = AppSettings(developer_panels_visible=False)
-        shell = make_shell(settings_service=MagicMock(), settings=settings)
-        with _DiagnosticsChildWindowRecorder() as rec:
-            diagnostics.build(shell, "content_region")
-        # The Calibration And Recovery card is the only 400-wide sized
-        # child_window in the second card row.
-        cal_cards = [
-            kw for kw in rec.child_windows
-            if kw.get("width") == 400 and kw.get("height") is not None
-        ]
-        self.assertEqual(
-            len(cal_cards), 1,
-            f"Expected exactly one width=400 sized card (Calibration); "
-            f"got {[kw.get('height') for kw in cal_cards]}",
-        )
-        height = cal_cards[0]["height"]
-        self.assertGreaterEqual(
-            height, self._CALIBRATION_FLOOR,
-            f"Diagnostics 'Calibration And Recovery' card height={height} "
-            f"cannot fit its summary + 5 bullets + 2 paragraphs at "
-            f"wrap=360. Pre-fix value (246) clipped the entire "
-            f"windows-support paragraph at the bottom.",
-        )
-
-    def test_connection_details_card_wraps_trust_evidence(self) -> None:
-        settings = AppSettings(developer_panels_visible=False)
-        shell = make_shell(settings_service=MagicMock(), settings=settings)
-        with _DiagnosticsChildWindowRecorder() as rec:
-            diagnostics.build(shell, "content_region")
-
-        connection_cards = [
-            kw for kw in rec.child_windows
-            if kw.get("width") == diagnostics._CONNECTION_DETAILS_CARD_WIDTH
-        ]
-        self.assertEqual(len(connection_cards), 1)
-        self.assertGreater(
-            connection_cards[0]["width"],
-            320,
-            "Connection Details must be wider than the old clipping card.",
-        )
-
-        details = [
-            kw for kw in rec.text_items
-            if kw.get("tag") == "diag_connection_details"
-        ]
-        self.assertEqual(len(details), 1)
-        self.assertGreater(
-            details[0].get("wrap", 0),
-            0,
-            "Connection Details evidence text must wrap inside the card.",
-        )
+        self.assertEqual([kw["auto_resize_y"] for kw in rec.child_windows], [True, True])
+        wraps = {kw["tag"]: kw["wrap"] for kw in rec.text_items if "tag" in kw}
+        self.assertEqual(wraps, {"diag_health_summary": 0, "diag_connection_details": 0})
 
     def test_compat_report_preview_height_is_reduced_to_avoid_scroll_trap(self) -> None:
-        settings = AppSettings(developer_panels_visible=False)
+        settings = AppSettings()
         shell = make_shell(settings_service=MagicMock(), settings=settings)
         with _DiagnosticsChildWindowRecorder() as rec:
             diagnostics.build(shell, "content_region")
@@ -288,14 +152,9 @@ class DiagnosticsCardHeightTests(unittest.TestCase):
 
 
 class DiagnosticsTrustCardTests(unittest.TestCase):
-    """Regression for the DPG card-clip lane (2026-06-21).
+    """"What To Trust" has a row of its own and grows with its text.
 
-    "What To Trust" used to be the 3rd, width=-1 (flex) card in the
-    Actions/Calibration row, where its width collapsed to ~187px at the minimum
-    window and its fixed wrap=780 prose overran the right edge (269px at 1480,
-    302px at 1180 — tools/diag_dpg_card_clip.py). It now renders on its OWN
-    full-width row and fits its content (auto_resize_y), so it can never be
-    squeezed or clipped.
+    As a third column it got so narrow that its text was cut off.
     """
 
     def setUp(self) -> None:
@@ -304,7 +163,7 @@ class DiagnosticsTrustCardTests(unittest.TestCase):
         i18n.set_locale("en")
 
     def test_trust_card_is_full_width_content_fit_not_a_fixed_column(self) -> None:
-        settings = AppSettings(developer_panels_visible=False)
+        settings = AppSettings()
         shell = make_shell(settings_service=MagicMock(), settings=settings)
         with _DiagnosticsChildWindowRecorder() as rec:
             diagnostics.build(shell, "content_region")
@@ -337,65 +196,9 @@ class DiagnosticsTrustCardTests(unittest.TestCase):
         )
 
 
-class DiagnosticsPhase1RelocationTests(unittest.TestCase):
-    """Phase-1 leaner-screen cleanups (2026-06-21):
-
-    - Raw HID frame log is now gated behind ``developer_panels_visible`` (a
-      research affordance, not an everyday diagnostic).
-    - The manual Save-Restore-Point button moved to the Restore Points screen.
-    - The Legacy-screens toggle moved to Preferences.
-    - The Build-info card was deleted (About already shows version + commit).
-    """
-
-    def setUp(self) -> None:
-        i18n._loaded.clear()
-        i18n._reverse_en.clear()
-        i18n.set_locale("en")
-
-    def test_raw_hid_section_hidden_when_developer_toggle_off(self) -> None:
-        settings = AppSettings(developer_panels_visible=False)
-        shell = make_shell(settings_service=MagicMock(), settings=settings)
-        dpg.create_context()
-        try:
-            _build_in_fresh_context(shell)
-            self.assertFalse(dpg.does_item_exist("diag_raw_hid_enabled"))
-            self.assertFalse(dpg.does_item_exist("diag_raw_hid_log"))
-        finally:
-            dpg.destroy_context()
-
-    def test_raw_hid_section_visible_when_developer_toggle_on(self) -> None:
-        settings = AppSettings(developer_panels_visible=True)
-        shell = make_shell(settings_service=MagicMock(), settings=settings)
-        dpg.create_context()
-        try:
-            _build_in_fresh_context(shell)
-            self.assertFalse(dpg.does_item_exist("diag_raw_hid_enabled"))
-            self.assertTrue(dpg.does_item_exist("diag_raw_hid_log"))
-        finally:
-            dpg.destroy_context()
-
-    def test_relocated_and_deleted_sections_absent_from_diagnostics(self) -> None:
-        # Save-Restore-Point button (moved to Restore Points) and the legacy
-        # toggle (moved to Preferences) no longer render on Diagnostics in
-        # either toggle state.
-        for dev in (False, True):
-            with self.subTest(developer_panels_visible=dev):
-                settings = AppSettings(developer_panels_visible=dev)
-                shell = make_shell(settings_service=MagicMock(), settings=settings)
-                dpg.create_context()
-                try:
-                    _build_in_fresh_context(shell)
-                    self.assertFalse(dpg.does_item_exist("diag_restore_point_save_button"))
-                    self.assertFalse(dpg.does_item_exist("diag_restore_point_status_text"))
-                    self.assertFalse(dpg.does_item_exist("diag_show_legacy_screens"))
-                finally:
-                    dpg.destroy_context()
-
-
 class DiagnosticsTabStructureTests(unittest.TestCase):
     """Phase-2 tab restructure (2026-06-21): the cards are distributed across a
-    Status / Actions / Guidance / Developer tab bar (mirroring the Controller
-    screen) so each view fits the window instead of one long page scroll."""
+    Status / Actions / Guidance tab bar so each view fits the window instead of one long page scroll."""
 
     def setUp(self) -> None:
         i18n._loaded.clear()
@@ -407,25 +210,13 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
         return make_shell(settings_service=MagicMock(), settings=settings)
 
     def test_tab_bar_and_shipping_tabs_mount(self) -> None:
-        shell = self._shell(developer_panels_visible=False)
+        shell = self._shell()
         dpg.create_context()
         try:
             _build_in_fresh_context(shell)
             self.assertTrue(dpg.does_item_exist("diagnostics_tab_bar"))
             for tag in ("diag_tab_status", "diag_tab_actions", "diag_tab_guidance"):
                 self.assertTrue(dpg.does_item_exist(tag), f"missing tab {tag}")
-            self.assertFalse(dpg.does_item_exist("diag_tab_developer"))
-        finally:
-            dpg.destroy_context()
-
-    def test_developer_tab_present_and_holds_dev_cards_when_dev_on(self) -> None:
-        shell = self._shell(developer_panels_visible=True)
-        dpg.create_context()
-        try:
-            _build_in_fresh_context(shell)
-            self.assertTrue(dpg.does_item_exist("diag_tab_developer"))
-            self.assertTrue(dpg.does_item_exist("diag_raw_hid_log"))
-            self.assertFalse(dpg.does_item_exist("diag_raw_hid_enabled"))
         finally:
             dpg.destroy_context()
 
@@ -433,7 +224,7 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
         # Status (health + connection), Guidance (event log) tags render
         # regardless of which tab is active (all tab children exist in the
         # registry — the tick path addresses them by tag).
-        shell = self._shell(developer_panels_visible=False)
+        shell = self._shell()
         dpg.create_context()
         try:
             _build_in_fresh_context(shell)
@@ -448,7 +239,6 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
             self.assertTrue(dpg.does_item_exist(diagnostics.SHARE_CARD_SAVE_TAG))
             self.assertTrue(dpg.does_item_exist(diagnostics.SHARE_CARD_COPY_TAG))
             self.assertTrue(dpg.does_item_exist("diag_event_log"))
-            self.assertTrue(dpg.does_item_exist(diagnostics.OPEN_LIVE_VERIFY_BUTTON_TAG))
             for link in trust_front_door.TRUST_FRONT_DOOR_LINKS:
                 self.assertTrue(
                     dpg.does_item_exist(
@@ -461,20 +251,51 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
         finally:
             dpg.destroy_context()
 
-    def test_status_tab_uses_two_column_grid_on_wide_viewports(self) -> None:
-        shell = self._shell(developer_panels_visible=False)
-        shell._viewport_client_width = lambda: 2560
+    def test_open_page_keeps_up_with_reads_and_the_log(self) -> None:
+        shell = self._shell()
+        shell.current_screen = "diagnostics"
+        shell.device_service.state.connection_state = "connected"
         dpg.create_context()
         try:
             _build_in_fresh_context(shell)
-            self.assertTrue(dpg.does_item_exist("diagnostics_status_grid"))
-            self.assertTrue(dpg.does_item_exist("diag_health_summary"))
-            self.assertTrue(dpg.does_item_exist("diag_connection_details"))
+            self.assertIn("Last Read: No read recorded", dpg.get_value("diag_connection_details"))
+            self.assertIn("Never Read", dpg.get_value("diag_health_summary"))
+            shell.device_service.state.last_read_time = "2026-06-01T14:30:00"
+            shell.device_service.recent_events.return_value = ["from the controller"]
+            shell.refresh_current_screen()
+            self.assertIn("Last Read: 2026-06-01 14:30", dpg.get_value("diag_connection_details"))
+            self.assertIn("Settings Read", dpg.get_value("diag_health_summary"))
+            self.assertEqual(dpg.get_value("diag_event_log"), "from the controller")
+
+            def warned() -> bool:
+                shell.refresh_shell()
+                return dpg.get_item_configuration(diagnostics.STALE_WARNING_TAG)["show"]
+
+            self.assertFalse(warned())
+            shell.device_service.state.data_freshness = "stale"
+            self.assertTrue(warned())
+            shell.device_service.state.data_freshness = "fresh"
+            self.assertFalse(warned())
+        finally:
+            dpg.destroy_context()
+
+    def test_read_now_reads_the_settings(self) -> None:
+        shell = self._shell()
+        shell.read_current_connection = MagicMock()
+        dpg.create_context()
+        try:
+            _build_in_fresh_context(shell)
+            button = next(
+                item for item in dpg.get_all_items()
+                if dpg.get_item_label(item) == i18n.t("ui.read_now_1d9d0f1e")
+            )
+            dpg.get_item_callback(button)()
+            shell.read_current_connection.assert_called_once_with()
         finally:
             dpg.destroy_context()
 
     def test_status_trust_front_door_links_route_to_guidance(self) -> None:
-        shell = self._shell(developer_panels_visible=False)
+        shell = self._shell()
         shell.switch_screen = MagicMock()
         dpg.create_context()
         try:
@@ -497,40 +318,25 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
         )
         shell.switch_screen.assert_called_once_with("diagnostics")
 
-    def test_status_trust_front_door_strip_keeps_single_row_structure(self) -> None:
-        # Regression pin for the Home 2x2 wrap (visual review 2026-07-06): the
-        # status strip is height-budgeted at 66px, so this call site must keep
-        # the original single horizontal row — all four buttons as direct
-        # children of the links group, no wrapped row subgroups — at any
-        # viewport width.
-        for viewport_width in (1480, 2560):
-            with self.subTest(viewport_width=viewport_width):
-                shell = self._shell(developer_panels_visible=False)
-                shell._viewport_client_width = lambda width=viewport_width: width
-                links_tag = "diagnostics_status_trust_front_door_links"
-                dpg.create_context()
-                try:
-                    _build_in_fresh_context(shell)
-                    self.assertTrue(dpg.does_item_exist(links_tag))
-                    self.assertTrue(
-                        dpg.get_item_configuration(links_tag)["horizontal"]
-                    )
-                    self.assertFalse(dpg.does_item_exist(f"{links_tag}_row_0"))
-                    children = dpg.get_item_children(links_tag, 1) or []
-                    self.assertEqual(
-                        [dpg.get_item_alias(child) for child in children],
-                        [
-                            trust_front_door.button_tag(
-                                "diagnostics_status_trust_front_door", link.target
-                            )
-                            for link in trust_front_door.TRUST_FRONT_DOOR_LINKS
-                        ],
-                    )
-                finally:
-                    dpg.destroy_context()
+    def test_status_trust_front_door_links_are_in_one_row(self) -> None:
+        shell = self._shell()
+        links_tag = "diagnostics_status_trust_front_door_links"
+        dpg.create_context()
+        try:
+            _build_in_fresh_context(shell)
+            self.assertTrue(dpg.get_item_configuration(links_tag)["horizontal"])
+            self.assertEqual(
+                [dpg.get_item_alias(child) for child in dpg.get_item_children(links_tag, 1)],
+                [
+                    trust_front_door.button_tag("diagnostics_status_trust_front_door", link.target)
+                    for link in trust_front_door.TRUST_FRONT_DOOR_LINKS
+                ],
+            )
+        finally:
+            dpg.destroy_context()
 
     def test_trust_self_check_display_caveat_is_consolidated(self) -> None:
-        shell = self._shell(developer_panels_visible=False)
+        shell = self._shell()
         dpg.create_context()
         try:
             _build_in_fresh_context(shell)
@@ -568,7 +374,7 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
             dpg.destroy_context()
 
     def test_trust_self_check_mounts_model_fingerprint_block_when_collected(self) -> None:
-        shell = self._shell(developer_panels_visible=False)
+        shell = self._shell()
         shell.device_service.state.model_fingerprint = ModelFingerprint(
             vid=0x413D,
             pid=0x2104,
@@ -607,7 +413,7 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
         # so the Diagnostics trust card is first built with model_fingerprint=None
         # (block absent). A later rebuild that sees it must mount the block, and a
         # rebuild after it clears must drop it (symmetric).
-        shell = self._shell(developer_panels_visible=False)
+        shell = self._shell()
         fingerprint = ModelFingerprint(
             vid=0x413D,
             pid=0x2104,
@@ -643,7 +449,7 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
             dpg.destroy_context()
 
     def test_drivers_extra_boundary_is_visible_not_inside_scope_details(self) -> None:
-        shell = self._shell(developer_panels_visible=False)
+        shell = self._shell()
         dpg.create_context()
         try:
             _build_in_fresh_context(shell)
@@ -676,7 +482,7 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
             ("evidence_card", diagnostics.SHARE_CARD_COPY_TAG, True),
         ):
             with self.subTest(target=target):
-                shell = self._shell(developer_panels_visible=False)
+                shell = self._shell()
                 setattr(shell, trust_front_door.TRUST_FRONT_DOOR_FOCUS_ATTR, target)
                 fake_dpg = MagicMock()
                 fake_dpg.does_item_exist.return_value = True
@@ -705,7 +511,7 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
                     fake_dpg.focus_item.assert_not_called()
 
     def test_stale_warning_pinned_above_tab_bar(self) -> None:
-        shell = self._shell(developer_panels_visible=False)
+        shell = self._shell()
         shell.device_service.state.data_freshness = "stale"
         dpg.create_context()
         try:
@@ -716,12 +522,14 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
                 i for i, k in enumerate(kids)
                 if dpg.get_item_alias(k) == "diagnostics_tab_bar"
             )
-            child_window_idxs = [
+            warning_idx = next(
                 i for i, k in enumerate(kids)
-                if dpg.get_item_type(k).endswith("mvChildWindow")
-            ]
-            self.assertTrue(
-                any(i < tab_bar_idx for i in child_window_idxs),
+                if dpg.get_item_alias(k) == diagnostics.STALE_WARNING_TAG
+            )
+            self.assertTrue(dpg.get_item_configuration(kids[warning_idx])["show"])
+            self.assertLess(
+                warning_idx,
+                tab_bar_idx,
                 "Stale warning must render as a direct sibling ABOVE the tab bar, "
                 "never tucked behind a tab.",
             )
@@ -729,7 +537,7 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
             dpg.destroy_context()
 
     def test_no_card_directly_above_tab_bar_when_fresh(self) -> None:
-        shell = self._shell(developer_panels_visible=False)
+        shell = self._shell()
         shell.device_service.state.data_freshness = "fresh"
         dpg.create_context()
         try:
@@ -740,8 +548,11 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
                 i for i, k in enumerate(kids)
                 if dpg.get_item_type(k).endswith("mvChildWindow")
             ]
+            self.assertFalse(
+                dpg.get_item_configuration(diagnostics.STALE_WARNING_TAG)["show"]
+            )
             # Tab content cards are nested inside the tabs, not direct children
-            # of the screen root; only the (absent) stale card would be.
+            # of the screen root; the hidden stale card is in its own group.
             self.assertEqual(
                 child_window_idxs, [],
                 "No card should render directly under the screen root when fresh.",
@@ -750,7 +561,7 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
             dpg.destroy_context()
 
     def test_active_tab_persists_across_rebuild(self) -> None:
-        shell = self._shell(developer_panels_visible=False)
+        shell = self._shell()
         shell.diagnostics_active_tab = "guidance"
         dpg.create_context()
         try:
@@ -762,16 +573,13 @@ class DiagnosticsTabStructureTests(unittest.TestCase):
         finally:
             dpg.destroy_context()
 
-    def test_persisted_developer_tab_skips_cleanly_when_dev_off(self) -> None:
-        # User was on Developer, then turned dev panels off: the rebuild has no
-        # diag_tab_developer to re-select. The does_item_exist guard must skip
-        # without raising, leaving the default tab.
-        shell = self._shell(developer_panels_visible=False)
+    def test_a_tab_that_is_gone_leaves_the_default_one(self) -> None:
+        # Versions before this one had a Developer tab.
+        shell = self._shell()
         shell.diagnostics_active_tab = "developer"
         dpg.create_context()
         try:
             _build_in_fresh_context(shell)  # must not raise
-            self.assertFalse(dpg.does_item_exist("diag_tab_developer"))
         finally:
             dpg.destroy_context()
 
@@ -797,7 +605,7 @@ class DiagnosticsTabPersistenceHelpersTests(unittest.TestCase):
 
     def test_tab_bar_callback_updates_active_tab(self) -> None:
         i18n.set_locale("en")
-        settings = AppSettings(developer_panels_visible=False)
+        settings = AppSettings()
         shell = make_shell(settings_service=MagicMock(), settings=settings)
         dpg.create_context()
         try:
@@ -819,7 +627,7 @@ class DiagnosticsTabPersistenceHelpersTests(unittest.TestCase):
         # REAL int id from a REAL built tab to guard the integer-app_data path
         # a mocked string invocation cannot exercise.
         i18n.set_locale("en")
-        settings = AppSettings(developer_panels_visible=False)
+        settings = AppSettings()
         shell = make_shell(settings_service=MagicMock(), settings=settings)
         dpg.create_context()
         try:
@@ -841,44 +649,6 @@ class DiagnosticsTabPersistenceHelpersTests(unittest.TestCase):
             dpg.destroy_context()
 
 
-class DiagnosticsDeveloperCardFitTests(unittest.TestCase):
-    """Phase-2: Developer-tab cards fit their content (auto_resize_y) so they
-    never grow an inner scrollbar; the old fixed dev-card heights are gone."""
-
-    # Old fixed dev-card heights: captured-replay (210), priority-7 + probe
-    # (160), raw-hid (150), hidden-transport (220).
-    _OLD_DEV_FIXED_HEIGHTS = {210, 160, 150, 220}
-
-    def setUp(self) -> None:
-        i18n._loaded.clear()
-        i18n._reverse_en.clear()
-        i18n.set_locale("en")
-
-    def test_developer_cards_are_content_fit_not_fixed_height(self) -> None:
-        settings = AppSettings(developer_panels_visible=True)
-        shell = make_shell(settings_service=MagicMock(), settings=settings)
-        with _DiagnosticsChildWindowRecorder() as rec:
-            diagnostics.build(shell, "content_region")
-        offending = [
-            kw for kw in rec.child_windows
-            if kw.get("height") in self._OLD_DEV_FIXED_HEIGHTS
-            and kw.get("width") not in (
-                220,
-                diagnostics._CONNECTION_DETAILS_CARD_WIDTH,
-            )
-        ]
-        self.assertEqual(
-            [kw.get("height") for kw in offending], [],
-            "Developer cards must be content-fit (auto_resize_y), not the old "
-            "fixed heights (210/160/150/220).",
-        )
-        fit_cards = [kw for kw in rec.child_windows if kw.get("auto_resize_y") is True]
-        self.assertGreaterEqual(
-            len(fit_cards), 2,
-            f"Expected >=2 content-fit cards with dev ON; got {len(fit_cards)}.",
-        )
-
-
 class DiagnosticsTrustMatrixTests(unittest.TestCase):
     """Provenance ("What we know right now") matrix: placement, the live
     build-then-arrive refresh through the real refresh_shell hook (both
@@ -892,11 +662,8 @@ class DiagnosticsTrustMatrixTests(unittest.TestCase):
         i18n.set_locale("en")
 
     def _shell(self):
-        settings = AppSettings(developer_panels_visible=False)
+        settings = AppSettings()
         shell = make_shell(settings_service=MagicMock(), settings=settings)
-        # settings_service is a MagicMock; pin the skipped-fields signal to a
-        # real int so the gatherer's isinstance guard reads a clean 0.
-        shell.settings_service.last_read_skipped_fields = 0
         return shell
 
     def _mark_connected_and_read(self, shell) -> None:
@@ -1030,7 +797,7 @@ class DiagnosticsTrustMatrixTests(unittest.TestCase):
 
     def test_disconnect_downgrades_verified_rows_bidirectionally(self) -> None:
         # Built verified, then a disconnect must demote rows back down — the
-        # honesty direction the setup drawer never needed (its flags are one-way).
+        # honest direction.
         shell = self._shell()
         self._mark_connected_and_read(shell)
         dpg.create_context()
@@ -1078,7 +845,9 @@ class DiagnosticsTrustMatrixTests(unittest.TestCase):
         try:
             _build_in_fresh_context(shell)
             self._mark_connected_and_read(shell)
-            shell.settings_service.last_read_skipped_fields = 4
+            shell.last_snapshot_skipped_fields = 4
+            # A later read for something else isn't the one on screen.
+            shell.settings_service.last_read_skipped_fields = 9
             shell.refresh_shell()
 
             qualifier_tag = diagnostics._trust_matrix_qualifier_tag(3)
@@ -1126,8 +895,8 @@ class DiagnosticsFrontDoorScrollTests(unittest.TestCase):
     REVISION 5 lessons enforced by these fakes (mock-validated geometry was
     hardware-falsified TWICE — container identity, then coordinate frames):
 
-    - the parent chain is the REAL probe-verified rail nesting, with the root
-      at zero scroll range and the range on the inner work column;
+    - what scrolls is the page's own root, and the windows around it have no
+      scroll range;
     - ``get_item_rect_min`` RAISES KeyError for every item, because real
       child_window items expose no rect_min (the REVISION-4 math silently
       never ran) — any future rect-based math fails these tests loudly;
@@ -1140,8 +909,8 @@ class DiagnosticsFrontDoorScrollTests(unittest.TestCase):
     The shell is a real AppShell whose unarmed _defer_ui_call seam runs
     attempts inline."""
 
-    _WORK = "diagnostics_work_column"
     _ROOT = "diagnostics_root"
+    _AROUND = frame.BODY_TAG
     _SHARE = diagnostics.SHARE_CARD_TAG
     _CHILD_WINDOW = "mvAppItemType::mvChildWindow"
 
@@ -1151,7 +920,7 @@ class DiagnosticsFrontDoorScrollTests(unittest.TestCase):
         i18n.set_locale("en")
 
     def _shell(self, target: str):
-        settings = AppSettings(developer_panels_visible=False)
+        settings = AppSettings()
         shell = make_shell(settings_service=MagicMock(), settings=settings)
         setattr(shell, trust_front_door.TRUST_FRONT_DOOR_FOCUS_ATTR, target)
         return shell
@@ -1162,17 +931,15 @@ class DiagnosticsFrontDoorScrollTests(unittest.TestCase):
         target_tag: str,
         target_is_button: bool = False,
         target_pos_y: float = 995.0,
-        work_scroll: float = 0.0,
-        work_scroll_max: float = 1600.0,
-        root_scroll_max: float = 0.0,
+        scroll: float = 0.0,
+        scroll_max: float = 1600.0,
         share_card_pos_y: float = 1650.0,
     ) -> MagicMock:
         fake = MagicMock()
         fake.does_item_exist.return_value = True
-        # REAL rail-layout ancestor chain (live-DPG probe 2026-07-06):
-        # card -> guidance tab -> tab bar -> work column (child_window) ->
-        # wide group -> root (child_window) -> content_region (child_window)
-        # -> window. A BUTTON target additionally nests inside the share card
+        # card -> guidance tab -> tab bar -> root (child_window) -> page body
+        # (child_window) -> content_region (child_window) -> window. A BUTTON
+        # target additionally nests inside the share card
         # (child_window) via a horizontal group, exercising the pos re-basing
         # across an intermediate window.
         if target_is_button:
@@ -1186,10 +953,9 @@ class DiagnosticsFrontDoorScrollTests(unittest.TestCase):
         parents.update(
             {
                 "diag_tab_guidance": "diagnostics_tab_bar",
-                "diagnostics_tab_bar": self._WORK,
-                self._WORK: "diagnostics_root_wide_layout",
-                "diagnostics_root_wide_layout": self._ROOT,
-                self._ROOT: "content_region",
+                "diagnostics_tab_bar": self._ROOT,
+                self._ROOT: self._AROUND,
+                self._AROUND: "content_region",
                 "content_region": "primary_window",
                 "primary_window": 0,
             }
@@ -1202,34 +968,33 @@ class DiagnosticsFrontDoorScrollTests(unittest.TestCase):
             self._SHARE: self._CHILD_WINDOW,
             "diag_tab_guidance": "mvAppItemType::mvTab",
             "diagnostics_tab_bar": "mvAppItemType::mvTabBar",
-            self._WORK: self._CHILD_WINDOW,
-            "diagnostics_root_wide_layout": "mvAppItemType::mvGroup",
             self._ROOT: self._CHILD_WINDOW,
+            self._AROUND: self._CHILD_WINDOW,
             "content_region": self._CHILD_WINDOW,
             "primary_window": "mvAppItemType::mvWindowAppItem",
         }
-        scroll_max = {
-            self._WORK: work_scroll_max,
-            self._ROOT: root_scroll_max,
+        ranges = {
+            self._ROOT: scroll_max,
+            self._AROUND: 0.0,
             "content_region": 0.0,
             self._SHARE: 0.0,
         }
         # Window-relative layout positions (get_item_pos): a button's pos is
         # relative to the SHARE CARD (its containing window); a card's pos and
-        # the share card's pos are relative to the WORK COLUMN.
+        # the share card's pos are relative to the ROOT.
         pos = {
             target_tag: target_pos_y,
             self._SHARE: share_card_pos_y,
-            self._WORK: 66.0,
-            self._ROOT: 0.0,
+            self._ROOT: 66.0,
+            self._AROUND: 0.0,
         }
         fake.get_item_parent.side_effect = lambda item: parents.get(item, 0)
         fake.get_item_type.side_effect = lambda item: types.get(
             item, "mvAppItemType::mvGroup"
         )
-        fake.get_y_scroll_max.side_effect = lambda item: scroll_max.get(item, 0.0)
+        fake.get_y_scroll_max.side_effect = lambda item: ranges.get(item, 0.0)
         fake.get_y_scroll.side_effect = (
-            lambda item: work_scroll if item == self._WORK else 0.0
+            lambda item: scroll if item == self._ROOT else 0.0
         )
         fake.get_item_pos.side_effect = lambda item: (0.0, pos.get(item, 0.0))
 
@@ -1242,10 +1007,8 @@ class DiagnosticsFrontDoorScrollTests(unittest.TestCase):
         fake.get_item_rect_min.side_effect = raise_rect_min
         return fake
 
-    def test_walk_scrolls_inner_container_when_root_reports_zero_range(self) -> None:
-        # The hardware-falsifying configuration: root y_scroll_max=0, work
-        # column scrollable. The walk must find and scroll the WORK COLUMN
-        # using the card's window-relative pos, and NOT focus the card
+    def test_the_page_scrolls_and_not_what_is_around_it(self) -> None:
+        # It goes by the card's window-relative pos, and does NOT focus the card
         # (child_window focus issues its own overscrolling ensure-visible).
         shell = self._shell("trust_matrix")
         fake = self._fake_dpg(
@@ -1257,7 +1020,7 @@ class DiagnosticsFrontDoorScrollTests(unittest.TestCase):
 
         expected = 995.0 - diagnostics._TRUST_FRONT_DOOR_SCROLL_MARGIN
         self.assertGreater(expected, 0.0)
-        fake.set_y_scroll.assert_called_once_with(self._WORK, expected)
+        fake.set_y_scroll.assert_called_once_with(self._ROOT, expected)
         fake.focus_item.assert_not_called()
 
     def test_generic_path_offset_is_absolute_regardless_of_current_scroll(self) -> None:
@@ -1268,19 +1031,19 @@ class DiagnosticsFrontDoorScrollTests(unittest.TestCase):
         fake = self._fake_dpg(
             target_tag=diagnostics.COMPAT_REPORT_CARD_TAG,
             target_pos_y=700.0,
-            work_scroll=250.0,
+            scroll=250.0,
         )
         with patch.object(diagnostics, "dpg", fake):
             diagnostics._consume_trust_front_door_focus(shell)
 
         expected = 700.0 - diagnostics._TRUST_FRONT_DOOR_SCROLL_MARGIN
-        fake.set_y_scroll.assert_called_once_with(self._WORK, expected)
+        fake.set_y_scroll.assert_called_once_with(self._ROOT, expected)
         fake.focus_item.assert_not_called()
 
     def test_button_target_rebases_across_share_card_and_keeps_focus(self) -> None:
         # evidence_card points at a BUTTON nested inside the share card: its
         # pos is share-card-relative, so the walk must add the share card's
-        # own work-column-relative pos (window re-basing), and the button —
+        # own root-relative pos (window re-basing), and the button —
         # an actionable control, not a card — KEEPS keyboard focus.
         shell = self._shell("evidence_card")
         fake = self._fake_dpg(
@@ -1288,13 +1051,13 @@ class DiagnosticsFrontDoorScrollTests(unittest.TestCase):
             target_is_button=True,
             target_pos_y=90.0,
             share_card_pos_y=1650.0,
-            work_scroll_max=2000.0,
+            scroll_max=2000.0,
         )
         with patch.object(diagnostics, "dpg", fake):
             diagnostics._consume_trust_front_door_focus(shell)
 
         expected = (90.0 + 1650.0) - diagnostics._TRUST_FRONT_DOOR_SCROLL_MARGIN
-        fake.set_y_scroll.assert_called_once_with(self._WORK, expected)
+        fake.set_y_scroll.assert_called_once_with(self._ROOT, expected)
         fake.focus_item.assert_called_once_with(diagnostics.SHARE_CARD_COPY_TAG)
 
     def test_unmeasured_pos_retries_then_falls_back_on_final_attempt(self) -> None:
@@ -1314,7 +1077,7 @@ class DiagnosticsFrontDoorScrollTests(unittest.TestCase):
             "trust_matrix"
         ]
         self.assertGreater(expected, 0.0)
-        fake.set_y_scroll.assert_called_once_with(self._WORK, expected)
+        fake.set_y_scroll.assert_called_once_with(self._ROOT, expected)
         fake.focus_item.assert_not_called()
 
     def test_nothing_scrollable_requeues_bounded_through_defer_seam(self) -> None:
@@ -1327,7 +1090,7 @@ class DiagnosticsFrontDoorScrollTests(unittest.TestCase):
         shell._defer_ui_call = queued.append
         fake = self._fake_dpg(
             target_tag=diagnostics.TRUST_MATRIX_CARD_TAG,
-            work_scroll_max=0.0,
+            scroll_max=0.0,
         )
         with patch.object(diagnostics, "dpg", fake):
             diagnostics._consume_trust_front_door_focus(shell)
@@ -1352,7 +1115,7 @@ class DiagnosticsFrontDoorScrollTests(unittest.TestCase):
         shell = self._shell("trust_matrix")
         fake = self._fake_dpg(
             target_tag=diagnostics.TRUST_MATRIX_CARD_TAG,
-            work_scroll_max=0.0,
+            scroll_max=0.0,
         )
         with patch.object(diagnostics, "dpg", fake):
             diagnostics._consume_trust_front_door_focus(shell)
@@ -1371,50 +1134,21 @@ class DiagnosticsFrontDoorScrollTests(unittest.TestCase):
         fake.focus_item.assert_not_called()
 
 
-class DiagnosticsRailSafeWrapTests(unittest.TestCase):
-    """Every text block on Diagnostics must wrap inside the rail work column.
+class DiagnosticsTextWidthTests(unittest.TestCase):
+    """Text isn't wider than a card is in the smallest window."""
 
-    The rail/wide layout fixes the work column at right_rail.WORK_COLUMN_WIDTH
-    (1040px, ~1008px inner after WindowPadding), but the Developer tab's
-    debug/evidence paragraphs (wrap 1200/1180), the pinned stale banner (1040)
-    and the event log (1200) were tuned for the WINDOWED content region and
-    clipped at the right edge under the rail (2026-07-06 visual review,
-    57_diagnostics_developer_maximized.png). Pin: build the FULL screen (dev
-    tab + stale banner mounted) and assert no recorded text wrap exceeds the
-    rail inner width — the codebase's 840 full-width measure satisfies this
-    with margin.
-    """
-
-    _RAIL_INNER_WIDTH = right_rail.WORK_COLUMN_WIDTH - 32  # WindowPadding 16x2
-
-    def setUp(self) -> None:
-        i18n._loaded.clear()
-        i18n._reverse_en.clear()
-        i18n.set_locale("en")
-
-    def test_all_text_wraps_fit_the_rail_work_column(self) -> None:
-        settings = AppSettings(developer_panels_visible=True)
-        shell = make_shell(settings_service=MagicMock(), settings=settings)
-        shell.settings_service.last_read_skipped_fields = 0
-        # Mount the conditional stale banner too.
-        shell.device_service.state.data_freshness = "stale"
-
+    def test_all_text_wraps_inside_the_narrowest_card(self) -> None:
+        shell = make_shell(settings_service=MagicMock(), settings=AppSettings())
         with _DiagnosticsChildWindowRecorder() as rec:
             diagnostics.build(shell, "content_region")
 
-        offenders = [
-            item
-            for item in rec.text_items
-            if isinstance(item.get("wrap"), (int, float))
-            and item["wrap"] > self._RAIL_INNER_WIDTH
-        ]
-        self.assertEqual(
-            offenders,
-            [],
-            "text blocks wrap wider than the rail work column's inner width "
-            f"({self._RAIL_INNER_WIDTH}px) and will clip in the maximized "
-            "layout",
+        in_a_card = (
+            frame.column_width(app_shell._WINDOWED_VIEWPORT_MIN_WIDTH - frame.MENU_WIDTH)
+            - 2 * components._CARD_PADDING
         )
+        wraps = [item["wrap"] for item in rec.text_items if item.get("wrap")]
+        self.assertTrue(wraps)
+        self.assertLessEqual(max(wraps), in_a_card)
 
 
 class DiagnosticsFrontDoorScrollIsolatedTests(unittest.TestCase):
@@ -1428,11 +1162,10 @@ class DiagnosticsFrontDoorScrollIsolatedTests(unittest.TestCase):
     hits the known teardown segfault."""
 
     _METHODS = (
-        "test_windowed_anchor_lands_matrix_card_at_container_top",
-        "test_rail_anchor_lands_matrix_card_at_container_top",
-        "test_rail_maximized_anchor_lands_matrix_card_at_container_top",
-        "test_rail_real_timing_anchor_scrolls",
-        "test_rail_maximized_real_timing_anchor_scrolls",
+        "test_anchor_lands_matrix_card_at_container_top",
+        "test_maximized_anchor_lands_matrix_card_at_container_top",
+        "test_real_timing_anchor_scrolls",
+        "test_maximized_real_timing_anchor_scrolls",
     )
 
     def test_isolated_real_render_anchor_geometry(self) -> None:
@@ -1542,22 +1275,6 @@ class DiagnosticsPrecedingTabTests(unittest.TestCase):
     ``DiagnosticsTabPersistenceIsolatedTests``.
     """
 
-    @staticmethod
-    def _shell(developer_panels_visible: bool):
-        return MagicMock(
-            settings=AppSettings(developer_panels_visible=developer_panels_visible)
-        )
-
-    def test_developer_tab_counted_only_when_mounted(self) -> None:
-        self.assertEqual(
-            diagnostics._mounted_tab_ids(self._shell(False)),
-            ("status", "actions", "guidance"),
-        )
-        self.assertEqual(
-            diagnostics._mounted_tab_ids(self._shell(True)),
-            ("status", "actions", "guidance", "developer"),
-        )
-
     def test_preceding_tabs_for_each_position(self) -> None:
         mounted = ("status", "actions", "guidance")
         self.assertEqual(diagnostics._preceding_tab_tags("status", mounted), ())
@@ -1569,12 +1286,11 @@ class DiagnosticsPrecedingTabTests(unittest.TestCase):
             ("diag_tab_status", "diag_tab_actions"),
         )
 
-    def test_unmounted_developer_tab_hides_nothing(self) -> None:
+    def test_a_tab_that_is_gone_hides_nothing(self) -> None:
         """The regression this guard must never cause: a blank tab bar.
 
-        A user can sit on Developer, then switch the Developer toggle off. The
-        persisted id survives but its tab is no longer built, so treating every
-        mounted tab as "preceding" would hide the WHOLE bar for a frame.
+        Treating every mounted tab as "preceding" would hide the WHOLE bar for a
+        frame.
         """
 
         self.assertEqual(
@@ -1651,6 +1367,123 @@ class DiagnosticsTabPersistenceIsolatedTests(unittest.TestCase):
                     f"Command: {sys.executable} -m unittest {test_id}\n\n"
                     f"Child output:\n{output}"
                 )
+
+
+class DiagnosticsWordsTests(unittest.TestCase):
+    def test_health_summary_surfaces_stale_state(self) -> None:
+        connected_stale = DeviceState(connection_state="connected", data_freshness="stale")
+        connected_fresh = DeviceState(
+            connection_state="connected", data_freshness="fresh", last_read_time="2026-04-22T12:00:00Z"
+        )
+        disconnected = DeviceState(connection_state="no_device", data_freshness="never_read")
+
+        self.assertEqual(
+            diagnostics.health_summary_text(connected_stale),
+            "Stale\nController state may be out of date until the next read.",
+        )
+        self.assertEqual(
+            diagnostics.health_summary_text(connected_fresh),
+            "Settings Read\nLegendCTL has read this controller's settings.",
+        )
+        self.assertEqual(
+            diagnostics.health_summary_text(disconnected),
+            "Disconnected\nNo supported controller is currently active.",
+        )
+
+    def test_health_summary_localizes_in_zh_cn(self) -> None:
+        cases = [
+            (
+                DeviceState(connection_state="no_device", data_freshness="never_read"),
+                "diagnostics.health.state.disconnected",
+                "diagnostics.health.body.disconnected",
+            ),
+            (
+                DeviceState(connection_state="connected", data_freshness="stale"),
+                "diagnostics.health.state.stale",
+                "diagnostics.health.body.stale",
+            ),
+            (
+                DeviceState(
+                    connection_state="connected",
+                    data_freshness="fresh",
+                    last_read_time="2026-05-07T06:02:44+00:00",
+                ),
+                "diagnostics.health.state.read",
+                "diagnostics.health.body.read",
+            ),
+            (
+                DeviceState(connection_state="connected", data_freshness="fresh"),
+                "diagnostics.health.state.never_read",
+                "diagnostics.health.body.never_read",
+            ),
+        ]
+        i18n.set_locale("zh-CN")
+        try:
+            for state, state_key, body_key in cases:
+                with self.subTest(state_key=state_key):
+                    text = diagnostics.health_summary_text(state)
+                    self.assertEqual(text, f"{i18n.t(state_key)}\n{i18n.t(body_key)}")
+                    self.assertEqual(
+                        re.findall(r"[A-Za-z]{4,}", text.replace("LegendCTL", "")), []
+                    )
+        finally:
+            i18n.set_locale("en")
+
+    def test_connection_details_say_when_it_was_read_and_written(self) -> None:
+        none = _connection_details(DeviceState())
+        self.assertIn(i18n.t("diagnostics.connection.value.no_read_recorded"), none)
+        self.assertIn(i18n.t("diagnostics.connection.value.no_write_recorded"), none)
+
+        both = _connection_details(
+            DeviceState(
+                last_read_time="2026-06-01T14:30:00", last_apply_time="2026-06-01T14:35:00"
+            )
+        )
+        self.assertIn("Last Read: 2026-06-01 14:30", both)
+        self.assertIn("Last Write: 2026-06-01 14:35", both)
+
+    def test_connection_details_localize_in_zh_cn(self) -> None:
+        state = DeviceState(
+            connection_mode="USB",
+            stable_identifier="USB\\VID_413D&PID_2104\\ABC123",
+            firmware_version="Unknown",
+            sleep_setting="Unknown",
+            active_onboard_profile=1,
+            last_read_time="2026-05-07T06:02:44",
+        )
+        i18n.set_locale("zh-CN")
+        try:
+            text = _connection_details(state, "XInput (Battery)")
+            self.assertIn(f"{i18n.t('diagnostics.connection.field.transport')}: USB", text)
+            self.assertIn(
+                f"{i18n.t('diagnostics.connection.field.device_id')}: USB\\VID_413D&PID_2104",
+                text,
+            )
+            self.assertNotIn("ABC123", text)
+            self.assertIn(f"{i18n.t('diagnostics.connection.field.firmware')}: {i18n.t('common.unknown')}", text)
+            self.assertIn(f"{i18n.t('diagnostics.connection.field.sleep')}: {i18n.t('common.unknown')}", text)
+            self.assertIn(
+                f"{i18n.t('diagnostics.connection.field.active_config')}: {i18n.t('profile.config_state.not_verified')}",
+                text,
+            )
+            self.assertIn(
+                f"{i18n.t('diagnostics.connection.field.summary_source')}: {i18n.t('diagnostics.connection.value.xinput_battery')}",
+                text,
+            )
+            self.assertNotIn("XInput（电池）", text)
+            self.assertIn("2026-05-07 06:02", text)
+            self.assertNotIn("Active Config:", text)
+            self.assertNotIn("Controller Summary Source:", text)
+        finally:
+            i18n.set_locale("en")
+
+    def test_active_config_status_waits_for_real_source(self) -> None:
+        unknown = DeviceState(active_onboard_profile=1)
+        known = DeviceState(active_onboard_profile=2)
+        known.summary_sources["active_profile"] = "protocol"
+
+        self.assertEqual(diagnostics.active_config_status_text(unknown), "Not verified")
+        self.assertEqual(diagnostics.active_config_status_text(known), "Profile 2")
 
 
 if __name__ == "__main__":

@@ -20,7 +20,6 @@ Every write emits a ``wear_ledger`` event when a ledger is wired:
 
 - :data:`zd_app.services.wear_ledger.models.MODULE_ASSIGNED` on
   :meth:`ModulePassportService.assign` — first or replacement.
-- :data:`MODULE_CHARACTERIZED` on :meth:`append_fingerprint`.
 - :data:`MODULE_NOTES_UPDATED` on :meth:`update_notes` (only when the
   sanitised text actually changed).
 """
@@ -30,6 +29,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shutil
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -37,37 +38,45 @@ from typing import Callable, Optional
 from zd_app.services.wear_ledger import WearLedgerService
 from zd_app.services.wear_ledger.models import (
     MODULE_ASSIGNED,
-    MODULE_CHARACTERIZED,
     MODULE_NOTES_UPDATED,
-    MODULE_TREND_FLAGGED,
 )
 from zd_app.storage._import_guards import read_guarded_json
 from zd_app.storage.atomic_write import atomic_write_bytes
 from zd_app.storage.module_passport_models import (
     SCHEMA_VERSION,
     SIDES,
-    ModuleFingerprint,
     ModulePassport,
     module_passport_from_dict,
     sanitize_module_id,
     sanitize_module_notes,
 )
+from zd_app.storage.stick_check_models import StickRecord
 
 
 logger = logging.getLogger(__name__)
 
+
+# What reading a damaged or unreachable record can raise.
+_UNREADABLE = (
+    OSError,
+    ValueError,
+    OverflowError,
+    RecursionError,
+    AttributeError,
+    TypeError,
+    KeyError,
+)
 
 ARCHIVE_DIRNAME = "archive"
 PASSPORT_SUFFIX = ".json"
 
 
 # Read-size ceiling for a passport file. Unlike an untrusted *import*, a passport
-# is an app-owned, append-only store: one fingerprint is appended per ~60s
-# characterization run, so a heavy user's passport grows unboundedly over its
-# lifetime and can legitimately pass the 1 MiB untrusted-import cap (~1,900
-# fingerprints). Capping a trusted passport at the import limit makes get()
+# is an app-owned, append-only store: every saved Stick Check is added to it, as
+# every 60-second test was before, so it grows over its lifetime and can
+# legitimately pass the 1 MiB untrusted-import cap. Capping a trusted passport at the import limit makes get()
 # return None for that user — silently dropping the side from the diagnostic
-# bundle. 16 MiB (~30,000 fingerprints) keeps the guard against a corrupt/runaway
+# bundle. 16 MiB keeps the guard against a corrupt/runaway
 # file while never rejecting a real one. The depth guard still applies.
 MAX_PASSPORT_BYTES = 16 * 1024 * 1024
 
@@ -124,10 +133,13 @@ def _parse_archived_at(stem: str) -> str:
 
 
 def _write_record(path: Path, payload: str) -> None:
+    data = payload.encode("utf-8")
+    if len(data) > MAX_PASSPORT_BYTES:
+        raise ValueError("the record would be too large to read again")
     # Best-effort fsync: it can be unavailable (e.g. Windows network shares).
     atomic_write_bytes(
         path,
-        payload.encode("utf-8"),
+        data,
         on_fsync_error=lambda temp_path: logger.debug(
             "ModulePassportService: fsync unavailable for %s", temp_path, exc_info=True
         ),
@@ -204,8 +216,12 @@ class ModulePassportService:
             # (``[]`` / ``"x"`` / ``3`` / ``null``) degrades to "unreadable
             # passport" rather than crashing. Same in the two archive readers.
             payload = read_guarded_json(path, max_bytes=MAX_PASSPORT_BYTES)
-            return module_passport_from_dict(payload)
-        except (OSError, ValueError, RecursionError, json.JSONDecodeError, AttributeError):
+            passport = module_passport_from_dict(payload)
+            if passport.side != side:
+                # Saving it again would write it to the other side's file.
+                raise ValueError(f"the record in {path.name} is for the {passport.side} side")
+            return passport
+        except _UNREADABLE:
             logger.exception(
                 "ModulePassportService.get: failed to load %r", str(path)
             )
@@ -225,7 +241,7 @@ class ModulePassportService:
             try:
                 payload = read_guarded_json(path, max_bytes=MAX_PASSPORT_BYTES)
                 passport = module_passport_from_dict(payload)
-            except (OSError, ValueError, RecursionError, json.JSONDecodeError, AttributeError):
+            except _UNREADABLE:
                 logger.warning(
                     "ModulePassportService.list_archive: skipping unreadable %s",
                     path.name,
@@ -258,7 +274,7 @@ class ModulePassportService:
             try:
                 payload = read_guarded_json(path, max_bytes=MAX_PASSPORT_BYTES)
                 passport = module_passport_from_dict(payload)
-            except (OSError, ValueError, RecursionError, json.JSONDecodeError, AttributeError):
+            except _UNREADABLE:
                 logger.warning(
                     "ModulePassportService.list_archive_entries: skipping unreadable %s",
                     path.name,
@@ -301,6 +317,8 @@ class ModulePassportService:
             return None
 
         existing = self.get(side)
+        if existing is None and not self._set_aside_unreadable(side):
+            return None
         replaced_module_id: Optional[str] = None
         archive_path: Optional[Path] = None
         if existing is not None:
@@ -349,154 +367,56 @@ class ModulePassportService:
         )
         return passport
 
-    def append_fingerprint(
-        self,
-        side: str,
-        fingerprint: ModuleFingerprint,
-    ) -> Optional[ModulePassport]:
-        """Append a fingerprint to the side's active passport.
+    def append_check(self, side: str, check: StickRecord) -> Optional[ModulePassport]:
+        """Save a Stick Check result with the module that's in ``side`` now.
 
-        Returns the updated passport on success. Returns ``None`` if the
-        side has no active passport yet, the fingerprint's ``side`` field
-        disagrees with ``side``, or the write failed.
-
-        Also emits a ``module_trend_flagged`` event when the new
-        fingerprint flips the passport-level trend status FROM
-        ``stable`` / ``insufficient_data`` TO ``drifting`` or
-        ``investigate``. Improvement transitions (drifting → stable) do
-        not emit — there's nothing the operator needs to be nudged about
-        when things get better.
+        Returns the updated passport, or ``None`` if no module is named there yet
+        or the file couldn't be written.
         """
 
-        # Local import avoids a circular dependency at module import time:
-        # trend_analysis imports characterize, which lives in the same
-        # package; the service in turn needs trend_analysis only at call
-        # time, so the dependency is local.
-        from zd_app.services.module_passport.trend_analysis import (
-            TREND_STATUS_DRIFTING,
-            TREND_STATUS_INVESTIGATE,
-            summarize_passport_trends,
-        )
-
-        _ensure_side(side)
-        if fingerprint.side != side:
-            logger.warning(
-                "ModulePassportService.append_fingerprint: side mismatch "
-                "(arg=%s fingerprint.side=%s)",
-                side,
-                fingerprint.side,
-            )
-            return None
         existing = self.get(side)
-        if existing is None:
-            logger.warning(
-                "ModulePassportService.append_fingerprint: no active passport for side=%s",
-                side,
-            )
+        if existing is None or check.empty:
             return None
-        # Snapshot the pre-append trend status BEFORE we mutate so the
-        # delta-on-flip event can name the actual prior status.
-        previous_summary = summarize_passport_trends(
-            existing, now=self._utc_now()
-        )
-        updated = existing.with_fingerprint(fingerprint)
+        updated = existing.with_check(check)
+        return updated if self._persist(updated) else None
+
+    def update_details(
+        self, side: str, module_id: str, notes: str
+    ) -> Optional[ModulePassport]:
+        """Correct the name and notes of the module in ``side``, both or neither.
+
+        What was measured stays with it. Returns ``None`` without a module there or
+        without a name, or if the file couldn't be written. Nothing is written if
+        both are the same as before.
+        """
+
+        existing = self.get(side)
+        cleaned_id = sanitize_module_id(module_id)
+        cleaned_notes = sanitize_module_notes(notes)
+        if existing is None or not cleaned_id:
+            return None
+        updated = replace(existing, module_id=cleaned_id, notes=cleaned_notes)
+        if updated == existing:
+            return existing
         if not self._persist(updated):
             return None
-        self._emit_event(
-            MODULE_CHARACTERIZED,
-            summary=(
-                f"Module characterized ({side}): {existing.module_id} "
-                f"-> {fingerprint.overall_status}"
-            ),
-            details={
-                "side": side,
-                "module_id": existing.module_id,
-                "overall_status": fingerprint.overall_status,
-                "duration_ms": int(fingerprint.duration_ms),
-                "samples_count": int(fingerprint.samples_count),
-                "noise_floor_percent": float(fingerprint.noise_floor_percent),
-                "circularity_coverage_percent": float(
-                    fingerprint.circularity_coverage_percent
-                ),
-                "asymmetry_score": float(fingerprint.asymmetry_score),
-                "bitness_observed": int(fingerprint.bitness_observed),
-                "tremor_metric": float(fingerprint.tremor_metric),
-                "linearity_score": float(fingerprint.linearity_score),
-            },
-        )
-        new_summary = summarize_passport_trends(updated, now=self._utc_now())
-        if (
-            new_summary.status != previous_summary.status
-            and new_summary.status
-            in (TREND_STATUS_DRIFTING, TREND_STATUS_INVESTIGATE)
-        ):
+        if cleaned_notes != existing.notes:
             self._emit_event(
-                MODULE_TREND_FLAGGED,
-                summary=(
-                    f"Module trend flagged ({side}): {existing.module_id} "
-                    f"-> {new_summary.status}"
-                ),
+                MODULE_NOTES_UPDATED,
+                summary=f"Module notes updated ({side}): {cleaned_id}",
                 details={
                     "side": side,
-                    "module_id": existing.module_id,
-                    "previous_status": previous_summary.status,
-                    "new_status": new_summary.status,
-                    "attention_metrics": list(new_summary.attention_metrics),
+                    "module_id": cleaned_id,
+                    "notes_length": len(cleaned_notes),
                 },
             )
         return updated
 
-    def compute_passport_trend(self, side: str):
-        """Return the per-side trend summary or ``None`` if not assigned.
-
-        Pure read path — wraps :func:`summarize_passport_trends` so the
-        screen layer only needs a service reference. Returns ``None``
-        when no active passport exists for ``side``.
-        """
-
-        from zd_app.services.module_passport.trend_analysis import (
-            summarize_passport_trends,
-        )
-
-        _ensure_side(side)
-        passport = self.get(side)
-        if passport is None:
-            return None
-        return summarize_passport_trends(passport, now=self._utc_now())
-
     def update_notes(self, side: str, notes: str) -> Optional[ModulePassport]:
-        """Replace the notes field on the active passport for ``side``.
+        """Replace the notes of the module in ``side``. See :meth:`update_details`."""
 
-        Returns the updated passport. Returns ``None`` if no active
-        passport exists. If the sanitised text matches the existing notes
-        exactly, the write is skipped (and no wear-ledger event fires) so
-        the ledger doesn't fill with no-op edits.
-        """
-
-        _ensure_side(side)
         existing = self.get(side)
-        if existing is None:
-            logger.warning(
-                "ModulePassportService.update_notes: no active passport for side=%s",
-                side,
-            )
-            return None
-        cleaned_notes = sanitize_module_notes(notes)
-        if cleaned_notes == existing.notes:
-            return existing
-        updated = existing.with_notes(cleaned_notes)
-        if not self._persist(updated):
-            return None
-        self._emit_event(
-            MODULE_NOTES_UPDATED,
-            summary=f"Module notes updated ({side}): {existing.module_id}",
-            details={
-                "side": side,
-                "module_id": existing.module_id,
-                "notes_length": len(cleaned_notes),
-            },
-        )
-        return updated
+        return None if existing is None else self.update_details(side, existing.module_id, notes)
 
     # ------------------------------------------------------------------
     # Internals
@@ -520,6 +440,34 @@ class ModulePassportService:
             logger.exception(
                 "ModulePassportService: failed to persist passport (side=%s)",
                 passport.side,
+            )
+            return False
+
+    def _set_aside_unreadable(self, side: str) -> bool:
+        """Copy a record that exists but couldn't be read before replacing it.
+
+        Returns whether it's safe to write a new one.
+        """
+
+        path = self.path_for(side)
+        target = self.archive_dir / (
+            f"{side}_unreadable_{_archive_stamp(self._utc_now)}{PASSPORT_SUFFIX}.bad"
+        )
+        try:
+            try:
+                source = open(path, "rb")
+            except FileNotFoundError:
+                return True
+            with source:
+                self.archive_dir.mkdir(parents=True, exist_ok=True)
+                # Fails rather than replacing an earlier copy.
+                with open(target, "xb") as handle:
+                    shutil.copyfileobj(source, handle)
+            return True
+        except OSError:
+            logger.exception(
+                "ModulePassportService: could not keep the unreadable record %r",
+                str(path),
             )
             return False
 

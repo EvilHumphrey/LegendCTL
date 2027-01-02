@@ -54,8 +54,7 @@ def _connected_fresh(**overrides) -> TrustMatrixSignals:
         firmware_known=True,
         active_profile_known=True,
         # Sources default to "protocol" so the baseline is the all-verified
-        # shape. Firmware "protocol" is future-proof (no such source exists in
-        # production today); tests that exercise the real official-app source
+        # shape; tests that exercise the real official-app source
         # override these explicitly.
         firmware_source="protocol",
         profile_source="protocol",
@@ -72,22 +71,6 @@ def _connected_fresh(**overrides) -> TrustMatrixSignals:
     )
     base.update(overrides)
     return TrustMatrixSignals(**base)
-
-
-class EditedSettingsRowTests(unittest.TestCase):
-    def test_an_edit_since_the_read_is_not_verified(self) -> None:
-        def row(**overrides):
-            rows = build_trust_matrix(
-                _connected_fresh(settings_read_current=True, **overrides)
-            )
-            return next(row for row in rows if row.key == "settings")
-
-        self.assertEqual(row().provenance, VERIFIED)
-        edited = row(settings_edited_since_read=True, settings_skipped_fields=3)
-        self.assertEqual(edited.qualifier, row(settings_skipped_fields=3).qualifier)
-        self.assertIsNotNone(edited.qualifier)
-        self.assertEqual(edited.provenance, INFERRED)
-        self.assertEqual(edited.why, i18n.t("apply.result.write_unverified"))
 
 
 class TrustMatrixDerivationTests(unittest.TestCase):
@@ -240,15 +223,12 @@ class TrustMatrixDerivationTests(unittest.TestCase):
         # profile-Apply sweep rather than the old step-size-and-lighting subset.
         why = build_trust_matrix(_signals())[APPLIED].why.lower()
         self.assertIn("every readable field", why)
-        self.assertIn("applying a profile does the same", why)
+        self.assertIn("apply does the same", why)
         self.assertIn("per-field result in apply details", why)
-        self.assertIn("write-only settings", why)
-        self.assertIn("reported as sent", why)
         # A WriteFile return is not a device ACK, and the copy must say so.
         self.assertIn("not proof", why)
         self.assertNotIn("step size and lighting zones only", why)
-        # It must not overclaim that every controller write has a readable
-        # channel, which would erase the write-only settings caveat above.
+        # It must not overclaim that every controller write is read back.
         self.assertNotIn("are confirmed by reading", why)
         self.assertNotIn("every write is read back", why)
 
@@ -296,10 +276,7 @@ class TrustMatrixDerivationTests(unittest.TestCase):
         self.assertNotEqual(label, trust_matrix.provenance_label(VERIFIED))
         self.assertIn("official ZD app", row.why)
 
-    def test_profile_protocol_source_is_verified_switch_ack_copy(self) -> None:
-        # A verified protocol switch (0xd0 0x0f readback) IS a genuine device
-        # verification, so it keeps the "Verified from device" chip; the why-copy
-        # names the controller's own switch acknowledgement, not a generic read.
+    def test_profile_protocol_source_says_the_controller_said_so(self) -> None:
         signals = _connected_fresh(profile_source="protocol")
         row = build_trust_matrix(signals)[PROFILE]
         self.assertEqual(row.provenance, VERIFIED)
@@ -307,15 +284,16 @@ class TrustMatrixDerivationTests(unittest.TestCase):
         self.assertEqual(
             trust_matrix.row_label(row), trust_matrix.provenance_label(VERIFIED)
         )
-        self.assertIn("switch acknowledgement", row.why.lower())
+        self.assertIn("controller said so", row.why)
 
-    def test_firmware_protocol_source_is_verified_future_proof(self) -> None:
-        # No protocol firmware read exists today, but if one ever lands, a live
-        # device read is genuinely verified.
-        signals = _connected_fresh(firmware_source="protocol")
-        row = build_trust_matrix(signals)[FIRMWARE]
-        self.assertEqual(row.provenance, VERIFIED)
-        self.assertIsNone(row.label_key)
+    def test_firmware_is_verified_only_if_this_connection_said_it(self) -> None:
+        for current, provenance in ((True, VERIFIED), (False, INFERRED)):
+            signals = _connected_fresh(
+                firmware_source="protocol", firmware_read_this_connection=current
+            )
+            row = build_trust_matrix(signals)[FIRMWARE]
+            self.assertEqual(row.provenance, provenance)
+            self.assertIsNone(row.label_key)
 
     def test_official_app_source_while_disconnected_is_retained_inferred(self) -> None:
         # Official-app value but the controller is gone -> the retained
@@ -335,15 +313,14 @@ class TrustMatrixDerivationTests(unittest.TestCase):
         self.assertIsNone(rows[PROFILE].label_key)
 
     def test_firmware_unknown_copy_names_missing_field_not_generic(self) -> None:
-        # Reworded honest copy: a normal LegendCTL read has no firmware field.
         row = build_trust_matrix(_signals())[FIRMWARE]
         self.assertEqual(row.provenance, UNKNOWN)
-        self.assertIn("do not include a firmware field", row.why)
+        self.assertIn("hasn't said which firmware", row.why)
 
     def test_profile_unknown_copy_names_missing_slot_not_generic(self) -> None:
         row = build_trust_matrix(_signals())[PROFILE]
         self.assertEqual(row.provenance, UNKNOWN)
-        self.assertIn("does not report the active slot", row.why)
+        self.assertIn("hasn't said which profile", row.why)
 
     def test_honesty_guard_official_app_source_never_labels_verified(self) -> None:
         # PINNED HONESTY GUARD (structural, like the never-upgrade guards): across

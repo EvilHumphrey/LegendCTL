@@ -404,7 +404,7 @@ Copyable evidence for this run. Observed for THIS process THIS session - not a s
 | Static scan found no networking imports. | Static scan of zd_app + main_zd.py \(2 Python files\) found 0 imports of socket/http/urllib/requests/ssl. No webbrowser.open handoff was found in zd_app. | Observed for THIS process THIS session - not a system-wide audit. |
 | No drivers / virtual devices: this shipped app footprint contains no driver or virtual-device package artifacts. | Static scan of zd_app found 0 driver/virtual-device artifacts across 1 package file\(s\). | Observed for THIS process THIS session - not a system-wide audit. This is an app-footprint check, not a whole-PC or game-compatibility clearance. |
 | No background service / autostart: this app installs no service and registers nothing to start with Windows; closing the window stops this process. | Design property of this build - the app ships no service or autostart installer \(see the import/packaging gates\). This session: source run \(not frozen\); process id 4242; executable path \(scrubbed\): %USERPROFILE%\\LegendCTL\\python.exe. Windows services, scheduled tasks, and Run keys are not inspected. | Observed for THIS process THIS session - not a system-wide audit. |
-| Local data location + scrub posture: app data stays local and displayed paths are scrubbed to placeholders. | Default data directory \(scrubbed\): %APPDATA%\\ZDUltimateLegend. Copy/export text uses path scrubbing and Markdown escaping before it is shareable. | Observed for THIS process THIS session - not a system-wide audit. |
+| Where your data is: it stays on this PC, and paths shown here have your name taken out. | Default data directory \(scrubbed\): %APPDATA%\\ZDUltimateLegend. Copy/export text uses path scrubbing and Markdown escaping before it is shareable. | Observed for THIS process THIS session - not a system-wide audit. |
 | Build identity: report what this process can observe. | Version 2.3.1; build commit abc123; build date 2026-07-01; run mode source run \(not frozen\). | Observed for THIS process THIS session - not a system-wide audit. |
 """
         self.assertEqual(result.to_markdown(), expected)
@@ -466,7 +466,7 @@ No background service / autostart: this app installs no service and registers no
   Design property of this build - the app ships no service or autostart installer (see the import/packaging gates). This session: source run (not frozen); process id 4242; executable path (scrubbed): %USERPROFILE%\LegendCTL\python.exe. Windows services, scheduled tasks, and Run keys are not inspected.
   Observed for THIS process THIS session - not a system-wide audit.
 
-Local data location + scrub posture: app data stays local and displayed paths are scrubbed to placeholders.
+Where your data is: it stays on this PC, and paths shown here have your name taken out.
   Default data directory (scrubbed): %APPDATA%\ZDUltimateLegend. Copy/export text uses path scrubbing and Markdown escaping before it is shareable.
   Observed for THIS process THIS session - not a system-wide audit.
 

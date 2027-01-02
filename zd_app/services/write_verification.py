@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional
 
 from zd_app.i18n import t
@@ -18,9 +19,11 @@ from zd_app.services.restore_field_formatting import format_field_value
 from zd_app.services.settings_service import (
     SENSITIVITY_STICK_LEFT,
     SENSITIVITY_STICK_RIGHT,
+    BackPaddleBinding,
     ButtonSlot,
     ControllerSnapshot,
     LightingZone,
+    MacroSlot,
     SensitivityAnchorTuple8,
     SettingsService,
     empty_controller_snapshot,
@@ -47,14 +50,10 @@ COLLECTION_FIELD_NAMES: frozenset[str] = frozenset(
     {"button_bindings", "back_paddle_bindings", "lighting_zones"}
 )
 
-# The controller does not provide a trustworthy read-back channel for paddle
-# bindings.  They are therefore could-not-verify by construction, even if a
-# caller happens to have a cached value.
-WRITE_ONLY_FIELDS: frozenset[str] = frozenset({"back_paddle_bindings"})
-
 # Marker for a getter skipped because the batch budget ran out.  Consumers use
 # the ``skipped:`` prefix to distinguish unreadable from legitimately absent.
 BATCH_BUDGET_SKIP_ERROR = "skipped: batch read budget exhausted"
+ROUGH_CURVE_ERROR = "only a 3-point copy of the 8-point curve was read"
 CONTROLLER_IDENTITY_CHANGED_ERROR = "controller identity changed during read batch"
 CONTROLLER_NOT_RESPONDING_ERROR = "controller stopped responding"
 
@@ -85,6 +84,20 @@ class ApplyReadbackVerification:
     verified_matched: int
     could_not_verify: int
     mismatched: int
+    # Neither is in ``write_failed``. ``not_sent`` includes fields sent in part.
+    not_sent: int = 0
+    write_unknown: int = 0
+
+
+def count_write_problems(outcomes: Iterable[RestoreFieldOutcome]) -> dict[str, int]:
+    """``write_failed``, ``not_sent`` and ``write_unknown`` of these fields."""
+
+    problems = [outcome.write_problem for outcome in outcomes if not outcome.write_succeeded]
+    return {
+        "write_failed": problems.count("failed"),
+        "not_sent": problems.count("not_sent") + problems.count("partly_sent"),
+        "write_unknown": problems.count("unknown"),
+    }
 
 
 def summarize_field_outcomes(
@@ -96,7 +109,7 @@ def summarize_field_outcomes(
     ``verified_matched`` counts fields whose ``verify_matched is True``.
     The outcome builder only verifies fields with affirmative writer receipts;
     matching pre-existing values cannot verify a failed or unwritten change.
-    Callers asserting apply-wide success must also require ``write_failed == 0``.
+    Callers asserting apply-wide success must also require that all were written.
     ``could_not_verify`` counts only written-but-unconfirmed fields; write-failed
     fields are disclosed as failures instead.
     """
@@ -106,7 +119,7 @@ def summarize_field_outcomes(
         fields=fields,
         attempted=len(fields),
         wrote_succeeded=sum(1 for field in fields if field.write_succeeded),
-        write_failed=sum(1 for field in fields if not field.write_succeeded),
+        **count_write_problems(fields),
         verified_matched=sum(1 for field in fields if field.verify_matched is True),
         # "written but unconfirmed": a field whose write FAILED was not written,
         # so it must not inflate a count the footer describes as "were written"
@@ -137,6 +150,39 @@ def _safe_call(
         return None, f"{type(exc).__name__}: {exc}"
 
 
+def read_setting(service: SettingsService, field: str, slot: Any = None) -> Any:
+    """One setting as the controller has it now, or None if it can't be read.
+
+    ``field`` is a :class:`ControllerSnapshot` field, and ``slot`` the button,
+    lighting zone or extra button for the fields that hold several.
+    """
+
+    pairs = {
+        "axis_inversion": "get_axis_inversion",
+        "sensitivity": "get_sensitivity_curves",
+        "trigger": "get_trigger_settings",
+    }
+    try:
+        if field == "button_bindings":
+            return service.get_button_binding(slot)
+        if field == "lighting_zones":
+            return service.get_zone_lighting(slot)
+        if field == "back_paddle_bindings":
+            return service.get_back_paddle_binding(slot)
+        if field in ("vibration", "deadzones", "polling_rate", "step_size"):
+            return getattr(service, f"get_{field}")()
+        if field.endswith("_8point"):
+            return service.get_sensitivity_curve_8point(
+                SENSITIVITY_STICK_LEFT if "_left_" in field else SENSITIVITY_STICK_RIGHT
+            )
+        group, side = field.rsplit("_", 1)
+        both = getattr(service, pairs[group])()
+        return None if both is None else both[0 if side == "left" else 1]
+    except Exception as exc:  # noqa: BLE001 - unreadable, whatever the reason
+        logger.warning("reading %s failed: %s", field, exc)
+        return None
+
+
 def fresh_read(
     settings_service: SettingsService,
     *,
@@ -164,10 +210,10 @@ def fresh_read(
     identity_lost = guard_identity and batch_admission is None
 
     def _session_end_reason() -> str:
-        # A write timeout ends the session too, without any sign of a swap.
+        # A timeout can end the session too, without any sign of a swap.
         return (
             CONTROLLER_NOT_RESPONDING_ERROR
-            if getattr(service, "write_timed_out", False) is True
+            if getattr(service, "stopped_answering", False) is True
             else CONTROLLER_IDENTITY_CHANGED_ERROR
         )
 
@@ -258,18 +304,25 @@ def fresh_read(
         "sensitivity_right",
     )
 
-    # Probe capability once, then only read 8-point riders on capable devices.
+    # Probe capability, then only read 8-point riders on capable devices. A "no"
+    # from before can also have been two missed answers.
     # A skipped probe is unknown rather than legacy/not-capable, so mark both
     # riders unreadable instead of silently treating them as absent.
     sens_left_8point: Optional[SensitivityAnchorTuple8] = None
     sens_right_8point: Optional[SensitivityAnchorTuple8] = None
+    has_8point: Optional[bool] = None
     if _within_budget():
+        if callable(ask_again := getattr(service, "doubt_missing_8point", None)):
+            ask_again()
         supports_8point, _ = _safe_call(
             lambda: service.supports_8point_sensitivity(),
             "supports_8point_sensitivity",
             log=active_log,
             log_prefix=log_prefix,
         )
+        # False can also mean that the controller didn't get to answer.
+        if supports_8point or getattr(service, "has_8point_sensitivity", False) is not None:
+            has_8point = supports_8point
         if supports_8point:
             sens_left_8point = _budget_call(
                 lambda: service.get_sensitivity_curve_8point(SENSITIVITY_STICK_LEFT),
@@ -283,6 +336,16 @@ def fresh_read(
             )
     else:
         _mark_skipped("sensitivity_left_8point", "sensitivity_right_8point")
+    # Where there are 8-point curves, the 3-point one is a rough copy of the same
+    # curve. On its own it would be saved, and sent over the real one later.
+    sens_left, sens_right = sens or (None, None)
+    if has_8point is not False:
+        if sens_left is not None and sens_left_8point is None:
+            sens_left = None
+            read_errors.setdefault("sensitivity_left", ROUGH_CURVE_ERROR)
+        if sens_right is not None and sens_right_8point is None:
+            sens_right = None
+            read_errors.setdefault("sensitivity_right", ROUGH_CURVE_ERROR)
 
     trig = _budget_call(
         service.get_trigger_settings,
@@ -327,20 +390,21 @@ def fresh_read(
         elif err and "lighting_zones" not in read_errors:
             read_errors["lighting_zones"] = err
 
-    if _within_budget():
-        back_paddles, err = _safe_call(
-            service.get_all_back_paddle_bindings,
-            "get_all_back_paddle_bindings",
+    back_paddles: dict[MacroSlot, BackPaddleBinding] = {}
+    for paddle in MacroSlot:
+        if not _within_budget():
+            _mark_skipped("back_paddle_bindings")
+            continue
+        binding, err = _safe_call(
+            lambda paddle=paddle: service.get_back_paddle_binding(paddle),
+            f"get_back_paddle_binding({paddle.name})",
             log=active_log,
             log_prefix=log_prefix,
         )
-        if back_paddles is None:
-            back_paddles = {}
-        if err:
+        if binding is not None:
+            back_paddles[paddle] = binding
+        elif err and "back_paddle_bindings" not in read_errors:
             read_errors["back_paddle_bindings"] = err
-    else:
-        back_paddles = {}
-        _mark_skipped("back_paddle_bindings")
 
     if (
         guard_identity
@@ -372,8 +436,8 @@ def fresh_read(
         deadzones=deadzones,
         axis_inversion_left=(axis_inv[0] if axis_inv else None),
         axis_inversion_right=(axis_inv[1] if axis_inv else None),
-        sensitivity_left=(sens[0] if sens else None),
-        sensitivity_right=(sens[1] if sens else None),
+        sensitivity_left=sens_left,
+        sensitivity_right=sens_right,
         trigger_left=(trig[0] if trig else None),
         trigger_right=(trig[1] if trig else None),
         button_bindings=bindings,  # type: ignore[arg-type]
@@ -392,8 +456,8 @@ def fresh_read(
         "deadzones": deadzones is not None,
         "axis_inversion_left": axis_inv is not None,
         "axis_inversion_right": axis_inv is not None,
-        "sensitivity_left": sens is not None,
-        "sensitivity_right": sens is not None,
+        "sensitivity_left": sens_left is not None,
+        "sensitivity_right": sens_right is not None,
         "trigger_left": trig is not None,
         "trigger_right": trig is not None,
         "motion_settings": motion is not None,
@@ -401,6 +465,13 @@ def fresh_read(
         "back_paddle_bindings": set(back_paddles.keys()),
         "lighting_zones": set(lighting.keys()),
     }
+    # Only if there is one: a controller without 8-point curves didn't fail to read it.
+    for name, curve in (
+        ("sensitivity_left_8point", sens_left_8point),
+        ("sensitivity_right_8point", sens_right_8point),
+    ):
+        if curve is not None:
+            read_success[name] = True
     return snapshot, read_success, read_errors
 
 
@@ -447,6 +518,36 @@ def unwritable_slots(snapshot: object) -> tuple[str, ...]:
     if not isinstance(bindings, dict):
         return ()
     return tuple(slot.name for slot, mapping in bindings.items() if not mapping.is_writable)
+
+
+def missing_fields(snapshot: ControllerSnapshot, *, include_device: bool) -> tuple[str, ...]:
+    """Names of the settings ``snapshot`` should have, but that weren't read."""
+
+    missing = [
+        name
+        for name in (
+            *(("polling_rate", "step_size") if include_device else ()),
+            "vibration",
+            "deadzones",
+            "axis_inversion_left",
+            "axis_inversion_right",
+            "sensitivity_left",
+            "sensitivity_right",
+            "trigger_left",
+            "trigger_right",
+        )
+        if getattr(snapshot, name) is None
+        and getattr(snapshot, f"{name}_8point", None) is None
+    ]
+    for name, slots in (
+        ("button_bindings", ButtonSlot),
+        ("back_paddle_bindings", MacroSlot),
+        ("lighting_zones", LightingZone),
+    ):
+        held = getattr(snapshot, name) or {}
+        unread = [f"{name}[{slot.name}]" for slot in slots if slot not in held]
+        missing += unread if held else [name]
+    return tuple(missing)
 
 
 def attempted_fields_as_sent(
@@ -525,27 +626,13 @@ def verify_collection_outcome(
 ) -> tuple[Optional[bool], Optional[str], Optional[str], Optional[str]]:
     """Return the three-valued verification result for one collection field.
 
-    Honesty ordering: a ``WRITE_ONLY_FIELDS`` member is could-not-verify by
-    construction, checked before anything else in ``read_entries`` is even
-    looked at. Otherwise, an entry that actually read back AND genuinely
+    Honesty ordering: an entry that actually read back AND genuinely
     differs is a KNOWN mismatch, and is surfaced even when a sibling entry's
     getter raised mid-sweep. A known-bad must never be masked behind a
     sibling's "could not verify". Only when NO readable entry mismatched does
     a read error or a missing entry degrade the field to could-not-verify —
     never to a mismatch, because without a value we cannot make that call.
     """
-
-    # Write-only fields have no trustworthy read-back channel at all -- checked
-    # first, before any read_entries are even inspected, so this is
-    # could-not-verify BY CONSTRUCTION. It must not depend on today's getter
-    # happening to return an empty dict; a future getter that starts returning
-    # (unverifiable) cached data must not be able to smuggle a KNOWN mismatch
-    # past this guard via the readable_mismatches check below.
-    if name in WRITE_ONLY_FIELDS:
-        read_err = read_errors.get(name)
-        if read_err:
-            return None, f"verify-read failed: {read_err}", None, None
-        return None, "read-back did not return a value", None, None
 
     # KNOWN mismatches: entries present in the read-back that genuinely differ.
     # Unambiguous, so they win over any sibling that couldn't be read.
@@ -567,6 +654,30 @@ def verify_collection_outcome(
     return True, None, None, None
 
 
+def shows_another_curve(name: str, readback: ControllerSnapshot) -> bool:
+    """Whether the 8-point curve doesn't go through the 3-point one that was read.
+
+    Then nobody can tell which of them the stick uses.
+    """
+
+    rider = {host: rider for rider, host in SENSITIVITY_8POINT_RIDERS}.get(name)
+    finer = getattr(readback, rider, None) if rider else None
+    rough = getattr(readback, name, None)
+    if not finer or not rough:
+        return False
+    line = [(point.x, point.y) for point in finer]
+    for point in rough:
+        heights = [
+            y1 + (y2 - y1) * (point.x - x1) / (x2 - x1) if x2 > x1 else y2
+            for (x1, y1), (x2, y2) in pairwise(line)
+            if x1 <= point.x <= x2
+        ]
+        # Both are in whole numbers.
+        if not any(abs(height - point.y) <= 1 for height in heights):
+            return True
+    return False
+
+
 def build_field_outcomes(
     attempted_fields: list[str],
     expected_snapshot: ControllerSnapshot,
@@ -583,38 +694,45 @@ def build_field_outcomes(
     outcomes: list[RestoreFieldOutcome] = []
     for name in attempted_fields:
         labels = apply_labels_for(name, expected_snapshot)
-        write_succeeded = bool(labels)
-        write_error: Optional[str] = None
+        # What went wrong with each label that didn't succeed: (problem, error).
+        problems: list[tuple[str, str]] = []
+        arrived: set[str] = set()
         if not labels:
             logger.error(
                 "write verification: attempted field %r has no supported writer label",
                 name,
             )
-            write_error = t("apply.error.write_failed")
+            problems.append(("failed", t("apply.error.write_failed")))
         for label in labels:
             failure = failures_by_label.get(label)
             if failure is not None:
-                write_succeeded = False
-                write_error = failure.error
-                break
-            if label not in attempted_labels:
+                problems.append((failure.problem, failure.error))
+            elif label not in attempted_labels:
                 logger.error(
                     "write verification: field %r has no attempt receipt for label %r",
                     name,
                     label,
                 )
-                write_succeeded = False
-                write_error = t("apply.error.write_failed")
-                break
-            if label not in succeeded_labels:
+                problems.append(("failed", t("apply.error.write_failed")))
+            elif label not in succeeded_labels:
                 logger.error(
                     "write verification: field %r has no success receipt for label %r",
                     name,
                     label,
                 )
-                write_succeeded = False
-                write_error = t("apply.error.write_failed")
-                break
+                problems.append(("failed", t("apply.error.write_failed")))
+            else:
+                arrived.add(label)
+        write_succeeded = not problems
+        write_error: Optional[str] = None
+        write_problem: Optional[str] = None
+        if problems:
+            # The worst one speaks for a field with more than one entry.
+            write_problem, write_error = min(
+                problems, key=lambda found: ("failed", "unknown", "not_sent").index(found[0])
+            )
+            if write_problem == "not_sent" and len(problems) < len(labels):
+                write_problem = "partly_sent"
 
         expected_value = getattr(expected_snapshot, name)
         read_value = getattr(readback, name)
@@ -622,18 +740,29 @@ def build_field_outcomes(
         observed_str: Optional[str] = None
         verify_matched: Optional[bool]
         verify_note: Optional[str]
-        if not write_succeeded:
-            verify_matched = None
-            verify_note = "write success was not established"
-        elif name in COLLECTION_FIELD_NAMES:
+        if name in COLLECTION_FIELD_NAMES and arrived:
+            # One entry that went wrong doesn't hide another that came back different.
             (
                 verify_matched,
                 verify_note,
                 expected_str,
                 observed_str,
             ) = verify_collection_outcome(
-                name, expected_value or {}, read_value or {}, read_errors
+                name,
+                {
+                    key: value
+                    for key, value in expected_value.items()
+                    if apply_label_for_entry(name, key) in arrived
+                },
+                read_value or {},
+                read_errors,
             )
+            if not write_succeeded and verify_matched is not False:
+                verify_matched = None
+                verify_note = "write success was not established"
+        elif not write_succeeded:
+            verify_matched = None
+            verify_note = "write success was not established"
         elif read_value is None:
             verify_matched = None
             read_err = read_errors.get(name)
@@ -648,7 +777,10 @@ def build_field_outcomes(
                 verify_matched = None
                 verify_note = "read-back value could not be compared"
             else:
-                if verify_matched:
+                if verify_matched and shows_another_curve(name, readback):
+                    verify_matched = None
+                    verify_note = "the 8-point curve that was read is a different one"
+                elif verify_matched:
                     verify_note = None
                 else:
                     verify_note = "read-back value differs from expected"
@@ -664,6 +796,7 @@ def build_field_outcomes(
                 verify_note=verify_note,
                 expected_value=expected_str,
                 observed_value=observed_str,
+                write_problem=write_problem,
             )
         )
     return outcomes
@@ -722,6 +855,19 @@ def all_unverified_outcomes(
     )
 
 
+_ENTRY_LABEL_PREFIXES = {
+    "button_bindings": "binding_",
+    "lighting_zones": "lighting_",
+    "back_paddle_bindings": "back_paddle_",
+}
+
+
+def apply_label_for_entry(name: str, key: Any) -> str:
+    """The coordinator's write label for one button or lighting zone."""
+
+    return f"{_ENTRY_LABEL_PREFIXES[name]}{key.name}"
+
+
 def apply_labels_for(name: str, snapshot: ControllerSnapshot) -> list[str]:
     """Map a snapshot field to the coordinator's existing write labels."""
 
@@ -745,14 +891,8 @@ def apply_labels_for(name: str, snapshot: ControllerSnapshot) -> list[str]:
         return ["trigger_left"]
     if name == "trigger_right":
         return ["trigger_right"]
-    if name == "button_bindings":
-        return [f"binding_{slot.name}" for slot in (snapshot.button_bindings or {})]
-    if name == "lighting_zones":
-        return [f"lighting_{zone.name}" for zone in (snapshot.lighting_zones or {})]
-    if name == "back_paddle_bindings":
-        return [
-            f"back_paddle_{slot.name}" for slot in (snapshot.back_paddle_bindings or {})
-        ]
+    if name in _ENTRY_LABEL_PREFIXES:
+        return [apply_label_for_entry(name, key) for key in (getattr(snapshot, name) or {})]
     return []
 
 

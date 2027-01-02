@@ -42,51 +42,20 @@ def open_trust_surface(shell, target: str) -> None:
         shell.current_screen = "diagnostics"
 
 
-def add_trust_link_buttons(
-    shell,
-    *,
-    tag_prefix: str,
-    button_width: int = 170,
-    max_per_row: int | None = None,
-) -> None:
-    """Render the front-door link buttons for a call site.
+def add_trust_link_buttons(shell, *, tag_prefix: str) -> None:
+    """The links in one row, for the Diagnostics status strip."""
 
-    ``max_per_row`` opts a call site into wrapping: links render in successive
-    horizontal rows of at most that many buttons. Home passes 2 in its
-    rail/wide state, where the two-column card is too narrow for four
-    ``button_width`` buttons and the 4th clipped mid-label (visual review
-    2026-07-06). The default ``None`` keeps the original single-row structure
-    unchanged: windowed Home fits one row, and the Diagnostics status strip
-    is height-budgeted at 66px so it must NEVER grow a second row.
-    """
-
-    if max_per_row is None or max_per_row >= len(TRUST_FRONT_DOOR_LINKS):
-        with dpg.group(horizontal=True, tag=f"{tag_prefix}_links"):
-            _add_link_buttons(shell, TRUST_FRONT_DOOR_LINKS, tag_prefix, button_width)
-        return
-    per_row = max(1, max_per_row)
-    with dpg.group(tag=f"{tag_prefix}_links"):
-        for start in range(0, len(TRUST_FRONT_DOOR_LINKS), per_row):
-            with dpg.group(
-                horizontal=True,
-                tag=f"{tag_prefix}_links_row_{start // per_row}",
-            ):
-                _add_link_buttons(
-                    shell,
-                    TRUST_FRONT_DOOR_LINKS[start : start + per_row],
-                    tag_prefix,
-                    button_width,
-                )
+    with dpg.group(horizontal=True, tag=f"{tag_prefix}_links"):
+        for link in TRUST_FRONT_DOOR_LINKS:
+            _add_link_button(shell, link, tag_prefix)
 
 
-def _add_link_buttons(shell, links, tag_prefix: str, button_width: int) -> None:
-    for link in links:
-        dpg.add_button(
-            label=t(link.label_key),
-            tag=button_tag(tag_prefix, link.target),
-            width=button_width,
-            callback=_callback_for(shell, link.target),
-        )
+def _add_link_button(shell, link: TrustFrontDoorLink, tag_prefix: str) -> None:
+    dpg.add_button(
+        label=t(link.label_key),
+        tag=button_tag(tag_prefix, link.target),
+        callback=_callback_for(shell, link.target),
+    )
 
 
 def _callback_for(shell, target: str):

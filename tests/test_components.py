@@ -1,4 +1,4 @@
-"""Tests for the reusable layout components (card / section / metric).
+"""Tests for the reusable layout components (card / section).
 
 Components are exercised against a real Dear PyGui context (the package shim in
 ``tests/__init__.py`` shares one native context across the run), mirroring the
@@ -16,16 +16,6 @@ import dearpygui.dearpygui as dpg
 from zd_app.i18n import set_locale
 from zd_app.ui import components
 from zd_app.ui.themes import COLORS
-
-
-def _text_values() -> list[str]:
-    out: list[str] = []
-    for item in dpg.get_all_items():
-        if dpg.get_item_type(item) == "mvAppItemType::mvText":
-            value = dpg.get_value(item)
-            if value is not None:
-                out.append(value)
-    return out
 
 
 def _child_windows() -> list[int]:
@@ -83,41 +73,6 @@ class ComponentTestBase(unittest.TestCase):
         set_locale("en")
         dpg.create_context()
         self.addCleanup(dpg.destroy_context)
-
-
-class MetricTests(ComponentTestBase):
-    def test_metric_renders_label_and_value(self) -> None:
-        with dpg.window():
-            value_item = components.metric("Firmware", "1.24")
-
-        values = _text_values()
-        self.assertIn("Firmware", values)
-        self.assertIn("1.24", values)
-        self.assertEqual(dpg.get_value(value_item), "1.24")
-
-    def test_metric_coerces_non_string_value(self) -> None:
-        with dpg.window():
-            value_item = components.metric("Pending", 0)
-        self.assertEqual(dpg.get_value(value_item), "0")
-
-    def test_metric_applies_value_tag(self) -> None:
-        with dpg.window():
-            components.metric("Active", "Config 1", value_tag="my_metric_value")
-        self.assertTrue(dpg.does_item_exist("my_metric_value"))
-        self.assertEqual(dpg.get_value("my_metric_value"), "Config 1")
-
-    def test_metric_value_and_label_colors(self) -> None:
-        accent = COLORS["accent.primary"]
-        with dpg.window():
-            value_item = components.metric(
-                "Battery", "87%", value_color=accent, label_color=COLORS["text.muted"]
-            )
-        self.assertEqual(_color_ints(value_item), accent)
-
-    def test_metric_default_value_color_is_primary(self) -> None:
-        with dpg.window():
-            value_item = components.metric("Label", "Value")
-        self.assertEqual(_color_ints(value_item), COLORS["text.primary"])
 
 
 class CardTests(ComponentTestBase):

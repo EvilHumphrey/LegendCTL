@@ -35,16 +35,15 @@ LegendCTL configures the **settings** the controller stores onboard, over standa
 
 - Stick **deadzones**, **sensitivity curves**, **axis inversion**, and **step size**
 - **Polling rate** (including 8000 Hz on supported firmware)
-- **Button mapping** and **back-paddle** bindings
+- **Button mapping**, and what the **extra buttons** press
 - **Trigger** range and modes, **vibration**, and **lighting**
-- **Profiles** you can save and re-apply, with **Restore Points** before risky changes
-- A read-only **live stick / circularity tester** (this viewing tool works on any XInput controller; the *settings*
+- **All four profiles on the controller** — the same four the ZD app shows — plus profiles you save on your PC, with
+  **Restore Points** before every change
+- A read-only **Stick Check** and live view (these work with any XInput controller; the *settings*
   above are ZD-Ultimate-Legend-specific)
 
-It writes those settings as HID feature reports and **reports each field's write outcome**, then refreshes the
-on-screen state by re-reading the device. Profile Apply and the Restore Points, Safe Import, and inline-deadzone
-writes additionally **read back and compare** the readable values they wrote;
-back-paddle bindings are reported as *sent, not verified*. It is **not** a firmware flasher and cannot change
+It writes those settings as HID feature reports and **reports each field's write outcome**. Apply, Restore and Safe
+Import then **read back and compare** the readable values they wrote. It is **not** a firmware flasher and cannot change
 firmware.
 
 ## Which should I use?
@@ -55,8 +54,8 @@ firmware.
 | An officially-supported / warranty-relevant operation | Official ZD app |
 | Configure **deadzones, sensitivity, polling, buttons, triggers, vibration, lighting, profiles** on Windows | **LegendCTL** |
 | A **fully-local, open-source, no-telemetry** way to manage settings | **LegendCTL** |
-| **View** live stick output / circularity (any XInput pad) | **LegendCTL** (read-only) |
-| Macros / turbo / rapid-fire / virtual-device remapping | **Not in LegendCTL** — deliberately omitted by design (a design choice, not a tournament/legal guarantee). For the official apps' current capabilities, check ZD's own documentation |
+| **Measure** sticks and triggers, or watch them live (any XInput pad) | **LegendCTL** (read-only) |
+| Make macros / turbo / rapid-fire / virtual-device remapping | **Not in LegendCTL** — deliberately omitted by design (a design choice, not a tournament/legal guarantee). Macros made in the ZD app are shown and kept. For the official apps' current capabilities, check ZD's own documentation |
 
 LegendCTL doesn't require the official app. Keep ZD's official tools for firmware/reset workflows; use LegendCTL
 separately for the supported settings above.
@@ -71,12 +70,10 @@ LegendCTL is built so you don't have to take its privacy claims on faith — you
 - **Zero network calls — verifiable.** The LegendCTL process makes no network connections: no telemetry, no analytics,
   no auto-update. You can confirm it in a couple of minutes with the built-in check in
   [verifying-no-network.md](verifying-no-network.md).
-- **No drivers, no virtual devices, no background service, no input injection, no macros.** It only runs while its
+- **No drivers, no virtual devices, no background service, no input injection, no macro editor.** It only runs while its
   window is open, and it only configures your controller — it never plays it for you.
-- **Honest write reporting.** A normal Apply reports each field's write outcome and refreshes from the device;
-  profile Apply and the Restore Points, Safe Import, and inline-deadzone writes additionally read back and compare
-  the readable values they wrote, and back-paddle
-  bindings are reported as sent, not verified.
+- **Honest write reporting.** Every write reports its outcome. Apply, Restore and Safe Import then read back and compare
+  the readable values they wrote.
 
 This is a statement about what LegendCTL *is*, not a claim about any other software — closed-source tools simply can't
 be independently audited the same way, which is exactly why LegendCTL keeps everything open and test-enforced.
@@ -84,7 +81,7 @@ be independently audited the same way, which is exactly why LegendCTL keeps ever
 ## What LegendCTL deliberately does *not* do
 
 - **No firmware flashing/updating** — use ZD's official firmware-update utility for that.
-- **No macros, turbo, rapid-fire, or automation**, and **no input injection** — intentionally absent and test-enforced.
+- **No macro editor, turbo, rapid-fire, or automation**, and **no input injection** — intentionally absent and test-enforced.
 - **No drivers / virtual gamepads / background service.**
 - **No network calls or telemetry.**
 
@@ -98,7 +95,7 @@ See the [FAQ](FAQ.md) and, if something's off on your unit, please file a
 
 ## See also
 
-- [Deadzone & circularity tuning guide](zd-ultimate-legend-deadzone-circularity.md) — reduce unwanted input; read the live circularity view
+- [Deadzone & circularity tuning guide](zd-ultimate-legend-deadzone-circularity.md) — reduce unwanted input; measure the circle
 - [Calibration after a stick-module swap](zd-ultimate-legend-stick-swap-calibration.md) — what to test and adjust after hardware changes
 - [SmartScreen, unsigned builds & verifying the SHA-256](install-windows-and-smartscreen.md) — install-trust checks
 - [README](https://github.com/EvilHumphrey/LegendCTL/blob/main/README.md) — overview, download, Quick Start · [FAQ](FAQ.md) · [Verifying no network access](verifying-no-network.md)

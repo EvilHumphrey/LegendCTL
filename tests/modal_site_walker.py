@@ -73,7 +73,7 @@ class Modality(str, Enum):
     """How a discovered construction relates to the modal slot."""
 
     MODAL = "MODAL"  # modal=True, statically proven
-    POPUP = "POPUP"  # dpg.popup family: always an ImGui popup
+    POPUP = "POPUP"  # dpg.popup family, or popup=True: always an ImGui popup
     NON_MODAL = "NON_MODAL"  # modal absent or modal=False, statically proven
     UNDECIDABLE = "UNDECIDABLE"  # modality cannot be decided from source
 
@@ -401,7 +401,10 @@ class _SiteVisitor(ast.NodeVisitor):
         merged: dict[str, ast.expr],
         splat_unresolved: bool,
     ) -> Modality:
-        if constructor in POPUP_CONSTRUCTORS:
+        popup = merged.get("popup")
+        if constructor in POPUP_CONSTRUCTORS or (
+            isinstance(popup, ast.Constant) and popup.value is True
+        ):
             return Modality.POPUP
         modal = merged.get("modal")
         if modal is None:

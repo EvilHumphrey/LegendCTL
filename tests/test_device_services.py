@@ -9,10 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from zd_app import i18n
-from zd_app.models import DeviceState
 from zd_app.services import device_service as device_service_module
 from zd_app.services.device_service import DeviceService
-from zd_app.services.diagnostics_service import DiagnosticsService
 from zd_app.services.model_fingerprint import InterfaceInventory, ModelFingerprint
 from zd_app.services.official_app_summary_service import OfficialAppSummary, OfficialAppSummaryService
 from zd_app.services.trust_matrix import (
@@ -21,6 +19,7 @@ from zd_app.services.trust_matrix import (
     TrustMatrixSignals,
     build_trust_matrix,
 )
+from zd_app.ui.screens import diagnostics
 
 
 PUBLIC_DEVICE_ENTRY = {
@@ -293,6 +292,76 @@ class DeviceServicePresenceCacheTests(unittest.TestCase):
         self.assertEqual(enumerate_mock.call_count, 2)
 
 
+class RecordedWriteTests(unittest.TestCase):
+    def test_only_what_is_known_to_have_failed_is_called_failed(self) -> None:
+        for success, confirmed, wrote, status in (
+            (True, True, "worked", "Ready"),
+            (True, False, "unconfirmed", "Apply Unclear"),
+            (False, True, "failed", "Apply Failed"),
+            (False, False, "unconfirmed", "Apply Unclear"),
+            (False, None, "unknown", "Apply Unclear"),
+        ):
+            with self.subTest(success=success, confirmed=confirmed):
+                service = DeviceService(clock=lambda: 0.0)
+                service.record_apply_result(success, "how it went", confirmed=confirmed)
+                state = service.state
+                self.assertEqual(
+                    (state.last_write_result, state.sync_status), (wrote, status)
+                )
+
+    def test_a_write_says_nothing_about_what_was_read(self) -> None:
+        for success in (True, False):
+            for freshness in ("never_read", "fresh", "stale"):
+                with self.subTest(success=success, freshness=freshness):
+                    service = DeviceService(clock=lambda: 0.0)
+                    service.state.data_freshness = freshness
+                    service.record_apply_result(success, "how it went")
+                    self.assertEqual(service.state.data_freshness, freshness)
+                    service.forget_last_write()
+                    self.assertEqual(service.state.data_freshness, freshness)
+
+    def test_a_write_that_worked_does_not_hide_a_read_that_failed(self) -> None:
+        for success, confirmed, status in (
+            (True, True, "Read Failed"),
+            (True, False, "Apply Unclear"),
+            (False, True, "Apply Failed"),
+        ):
+            with self.subTest(status):
+                service = DeviceService(clock=lambda: 0.0)
+                service.state.connection_state = "connected"
+                service.record_settings_read(False)
+                service.record_apply_result(success, "how it went", confirmed=confirmed)
+                self.assertEqual(service.state.sync_status, status)
+                self.assertTrue(service.state.settings_read_failed)
+                service.record_settings_read(True)
+                self.assertEqual(service.state.sync_status, "Ready")
+
+    def test_looking_for_the_controller_again_keeps_how_it_went(self) -> None:
+        # Also without a read, which is how the last result used to get lost.
+        for slots, entries in (([], PUBLIC_DEVICE_ENTRIES), ([0], [])):
+            with self.subTest(slots=slots):
+                service = DeviceService(clock=lambda: 0.0)
+                with patch(
+                    "zd_app.services.device_service.get_connected_controllers", return_value=slots
+                ), patch.object(service, "_find_zd_entries", return_value=entries):
+                    service.refresh_state()
+                    self.assertEqual(service.state.sync_status, "Connected")
+                    service.record_apply_result(False, "how it went", confirmed=False)
+                    service.refresh_state()
+                self.assertIsNone(service.state.last_read_time)
+                self.assertEqual(service.state.sync_status, "Apply Unclear")
+
+
+class ForgetLastWriteTests(unittest.TestCase):
+    def test_it_goes(self) -> None:
+        service = DeviceService(clock=lambda: 0.0)
+        service.record_apply_result(True, "fine")
+        self.assertEqual(service.state.last_write_result, "worked")
+        service.forget_last_write()
+        self.assertIsNone(service.state.last_apply_time)
+        self.assertIsNone(service.state.last_write_result)
+
+
 class DeviceServiceLocalizedRecognitionTests(unittest.TestCase):
     def test_legacy_english_label_parser_misses_localized_pnputil_output(self) -> None:
         for locale, output in LOCALIZED_PNPUTIL_OUTPUTS.items():
@@ -525,7 +594,7 @@ class DeviceServiceRefreshStateTests(unittest.TestCase):
         self.assertEqual(state.connection_state, "connected")
         self.assertEqual(state.sync_status, "Reading")
 
-    def test_disconnect_keeps_retained_read_values_but_marks_stale(self) -> None:
+    def test_disconnect_keeps_summary_values_but_forgets_the_read(self) -> None:
         service = DeviceService(clock=lambda: 0.0)
         service.state.connection_state = "connected"
         service.state.stable_identifier = "USB\\VID_413D&PID_2104\\ABC123"
@@ -542,10 +611,65 @@ class DeviceServiceRefreshStateTests(unittest.TestCase):
         self.assertEqual(state.connection_state, "no_device")
         self.assertEqual(state.firmware_version, "1.24")
         self.assertEqual(state.active_onboard_profile, 3)
-        self.assertEqual(state.last_read_time, "2026-05-04T16:25:26+00:00")
+        self.assertIsNone(state.last_read_time)
         self.assertEqual(state.data_freshness, "stale")
         self.assertEqual(state.summary_sources["firmware"], "official_app_ui")
         self.assertEqual(state.summary_sources["active_profile"], "protocol")
+
+    def test_a_battery_level_ends_with_its_connection(self) -> None:
+        for source in ("official_app_ui", "xinput"):
+            with self.subTest(source):
+                service = DeviceService(clock=lambda: 0.0)
+                state = self._refresh_with_zd_entry(service)
+                state.battery_level = "Full"
+                state.summary_sources["battery"] = source
+                self._refresh_with_no_device(service)
+                self.assertEqual(state.battery_level, "Unknown")
+                self._refresh_with_zd_entry_and_slots(service, slots=[0])
+                self.assertEqual(state.battery_level, "Wired")
+                self.assertEqual(state.summary_sources["battery"], "xinput")
+
+    def test_what_an_earlier_connection_left_says_so(self) -> None:
+        service = DeviceService(clock=lambda: 0.0)
+        summary = OfficialAppSummary(
+            firmware_version="1.24", active_onboard_profile=3, sleep_setting="10 min",
+            battery_level="Full",
+        )
+        self._refresh_with_zd_entry(service)
+        service._apply_official_app_summary(summary)
+        self.assertNotIn("(last read)", diagnostics.connection_details_text(service))
+
+        self._refresh_with_no_device(service)
+        for connected in (False, True):
+            with self.subTest(connected=connected):
+                if connected:
+                    self._refresh_with_zd_entry(service)
+                text = diagnostics.connection_details_text(service)
+                self.assertRegex(text, r"Firmware: .*1\.24 \(last read\)")
+                self.assertRegex(text, r"10 min \(last read\)")
+                self.assertRegex(text, r"On-device profile: .*3 \(last read\)")
+                self.assertNotIn("Full", text)
+                self.assertEqual(text.count("(last read)"), 3)
+
+        service._apply_official_app_summary(summary)
+        self.assertNotIn("(last read)", diagnostics.connection_details_text(service))
+
+    def test_a_read_or_a_failed_one_ends_with_its_connection(self) -> None:
+        for worked, while_connected in ((True, "Ready"), (False, "Read Failed")):
+            with self.subTest(worked=worked):
+                service = DeviceService(clock=lambda: 0.0)
+                state = self._refresh_with_zd_entry(service)
+                service.record_settings_read(worked)
+                self._refresh_with_zd_entry(service)
+                self.assertEqual(state.sync_status, while_connected)
+
+                self._refresh_with_no_device(service)
+                self._refresh_with_zd_entry(service)
+
+                self.assertEqual(state.sync_status, "Connected")
+                self.assertEqual(state.data_freshness, "stale")
+                self.assertIsNone(state.last_read_time)
+                self.assertFalse(state.settings_read_failed)
 
     def test_summary_freshness_clears_on_disconnect_until_a_new_live_source_arrives(self) -> None:
         # Audit26 HO-F3: retained summary values survive reconnect, but their
@@ -1053,63 +1177,62 @@ class DeviceServiceEventLogTests(unittest.TestCase):
         service = DeviceService(clock=lambda: 0.0)
         service.log_i18n_event(
             "log.setting.updated",
-            label_key="setting.label.developer_panels_visible",
+            label_key="setting.label.logging_verbosity",
         )
 
         en_event = service.recent_events(1)[0]
         i18n.set_locale("zh-CN")
         zh_event = service.recent_events(1)[0]
 
-        self.assertIn("developer panels visibility", en_event)
-        self.assertIn("开发者面板可见性", zh_event)
+        self.assertIn("logging verbosity", en_event)
+        self.assertIn(i18n.t("setting.label.logging_verbosity"), zh_event)
         self.assertNotEqual(en_event, zh_event)
 
 
-class DiagnosticsServiceEventLogTests(unittest.TestCase):
-    def setUp(self) -> None:
-        i18n._loaded.clear()
-        i18n._reverse_en.clear()
-        i18n.set_locale("en")
+class SettingsReadRecordTests(unittest.TestCase):
+    def test_only_a_read_that_worked_counts(self) -> None:
+        service = DeviceService(clock=lambda: 0.0)
+        state = service.state
+        state.connection_state = "connected"
+        state.data_freshness, state.sync_status = "stale", "Apply Failed"
 
-    def tearDown(self) -> None:
-        i18n.set_locale("en")
+        service.record_settings_read(False)
+        self.assertTrue(state.settings_read_failed)
+        self.assertIsNone(state.last_read_time)
+        self.assertEqual((state.data_freshness, state.sync_status), ("stale", "Read Failed"))
 
-    def test_diagnostics_divider_retranslates(self) -> None:
-        service = DiagnosticsService()
-        service.log_i18n_event("log.diagnostics.divider")
+        service.record_settings_read(True)
+        self.assertFalse(state.settings_read_failed)
+        self.assertIsNotNone(state.last_read_time)
+        self.assertEqual((state.data_freshness, state.sync_status), ("fresh", "Ready"))
 
-        en_event = service.build_snapshot(DeviceState(), None, None).event_log[0]
-        i18n.set_locale("zh-CN")
-        zh_event = service.build_snapshot(DeviceState(), None, None).event_log[0]
+        read_at = state.last_read_time
+        service.record_settings_read(False)
+        self.assertEqual((state.data_freshness, state.sync_status), ("stale", "Read Failed"))
+        self.assertEqual(state.last_read_time, read_at)
 
-        self.assertIn("-- Live Diagnostics --", en_event)
-        self.assertIn("-- 实时诊断 --", zh_event)
-
-    def test_diagnostics_legacy_raw_string_entries_unchanged(self) -> None:
-        service = DiagnosticsService()
-        service.log_event("Legacy diagnostics event.")
-
-        i18n.set_locale("zh-CN")
-
-        self.assertTrue(
-            service.build_snapshot(DeviceState(), None, None).event_log[0].endswith(
-                "Legacy diagnostics event."
-            )
+    def test_a_first_read_that_failed_leaves_it_never_read(self) -> None:
+        service = DeviceService(clock=lambda: 0.0)
+        service.state.connection_state = "connected"
+        service.record_settings_read(False)
+        self.assertEqual(
+            (service.state.data_freshness, service.state.sync_status),
+            ("never_read", "Read Failed"),
         )
+
+    def test_a_read_that_ends_after_unplugging_does_not_say_ready(self) -> None:
+        service = DeviceService(clock=lambda: 0.0)
+        service.record_settings_read(True)
+        self.assertEqual(service.state.sync_status, "Disconnected")
+        self.assertIsNone(service.state.last_read_time)
+        self.assertEqual(service.state.data_freshness, "never_read")
+        service.record_settings_read(False)
+        self.assertFalse(service.state.settings_read_failed)
 
 
 class DeviceServiceSummaryPrecedenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.service = DeviceService(clock=lambda: 0.0)
-
-    def test_unknown_summary_source_label_falls_back_to_unknown_and_logs_warning(self) -> None:
-        self.service.state.summary_sources["active_profile"] = "bluetooth_bridge"
-
-        with self.assertLogs("zd_app.services.device_service", level="WARNING") as captured:
-            label = self.service.summary_source_label_for("active_profile")
-
-        self.assertEqual(label, "Unknown")
-        self.assertIn("Unmapped summary source label requested: bluetooth_bridge", captured.output[0])
 
     def test_summary_source_summary_uses_unknown_fallback_for_unmapped_source(self) -> None:
         self.service.state.summary_sources["active_profile"] = "bluetooth_bridge"
@@ -1117,7 +1240,7 @@ class DeviceServiceSummaryPrecedenceTests(unittest.TestCase):
         with self.assertLogs("zd_app.services.device_service", level="WARNING") as captured:
             summary = self.service.summary_source_summary()
 
-        self.assertEqual(summary, "Unknown (source for: Config)")
+        self.assertEqual(summary, "Unknown (source for: On-device profile)")
         self.assertIn("Unmapped summary source label requested: bluetooth_bridge", captured.output[0])
 
     def test_summary_source_summary_disambiguates_single_source_partial_fields(self) -> None:
@@ -1128,41 +1251,19 @@ class DeviceServiceSummaryPrecedenceTests(unittest.TestCase):
         self.assertEqual(summary, "XInput (source for: Battery)")
         self.assertNotEqual(summary, "XInput (Battery)")
 
-    def test_summary_source_label_localizes_in_zh_cn(self) -> None:
-        try:
-            i18n.set_locale("zh-CN")
-            expected = {
-                "unknown": "未验证",
-                "xinput": "XInput",
-                "official_app_ui": "官方应用界面",
-                "protocol": "控制器协议",
-            }
+    def test_summary_source_summary_localizes_in_zh_cn(self) -> None:
+        self.addCleanup(i18n.set_locale, "en")
+        i18n.set_locale("zh-CN")
+        self.assertEqual(self.service.summary_source_summary(), "未验证")
 
-            for source, label in expected.items():
-                with self.subTest(source=source):
-                    self.service.state.summary_sources["active_profile"] = source
-                    self.assertEqual(self.service.summary_source_label_for("active_profile"), label)
-        finally:
-            i18n.set_locale("en")
-
-    def test_summary_field_label_localizes_in_zh_cn(self) -> None:
-        try:
-            i18n.set_locale("zh-CN")
-            self.service.state.summary_sources.update(
-                {
-                    "battery": "official_app_ui",
-                    "firmware": "official_app_ui",
-                    "active_profile": "official_app_ui",
-                    "sleep": "official_app_ui",
-                }
-            )
-
-            self.assertEqual(
-                self.service.summary_fields_from_source("official_app_ui"),
-                ["电池", "固件", "配置", "休眠"],
-            )
-        finally:
-            i18n.set_locale("en")
+        self.service.state.summary_sources.update(
+            battery="xinput", firmware="official_app_ui",
+            active_profile="protocol", sleep="official_app_ui",
+        )
+        self.assertEqual(
+            self.service.summary_source_summary(),
+            "电池: XInput; 固件, 休眠: 官方应用界面; 设备端配置文件: 手柄",
+        )
 
     def test_official_summary_sets_active_profile_when_no_protocol_owner_exists(self) -> None:
         retained = self.service._apply_official_app_summary(
@@ -1200,41 +1301,6 @@ class DeviceServiceSummaryPrecedenceTests(unittest.TestCase):
         self.assertEqual(self.service.state.sleep_setting, "Never Sleep")
         self.assertEqual(self.service.state.summary_sources["sleep"], "official_app_ui")
 
-    def test_read_device_state_keeps_protocol_owned_active_profile_during_summary_bridge_refresh(self) -> None:
-        self.service.record_protocol_active_profile(3)
-        self.service.official_app_summary_service = FakeSummaryProbeService(
-            [
-                {
-                    "window_title": "Controller Settings",
-                    "names": [
-                        "Battery: 100%",
-                        "Version: 1.13",
-                        "Config: 1",
-                        "Sleep: Never Sleep",
-                    ],
-                }
-            ],
-            clock=lambda: 0.0,
-        )
-
-        with patch(
-            "zd_app.services.device_service._enumerate_present_device_entries",
-            return_value=PUBLIC_DEVICE_ENTRIES,
-        ), patch(
-            "zd_app.services.device_service.get_connected_controllers",
-            return_value=[0],
-        ), patch(
-            "zd_app.services.device_service.describe_battery_level",
-            return_value="Wired",
-        ):
-            state = self.service.read_device_state()
-
-        self.assertEqual(state.active_onboard_profile, 3)
-        self.assertEqual(state.summary_sources["active_profile"], "protocol")
-        self.assertEqual(state.battery_level, "100%")
-        self.assertEqual(state.summary_sources["battery"], "official_app_ui")
-        self.assertIn("Protocol-owned active config was retained.", self.service.recent_events(1)[0])
-
     def test_find_zd_entries_uses_setupdi_enumeration(self) -> None:
         with patch(
             "zd_app.services.device_service._enumerate_present_device_entries",
@@ -1246,26 +1312,18 @@ class DeviceServiceSummaryPrecedenceTests(unittest.TestCase):
         enumerate_mock.assert_called_once()
 
 
-class _RaisingSummaryService(OfficialAppSummaryService):
-    """A summary service whose scrape blows up — models a subprocess/UIA
-    failure. ``read_official_summary_into_state`` must swallow it whole."""
-
-    def __init__(self) -> None:
-        super().__init__(timeout_seconds=0.1)
-        self.calls = 0
-
-    def read_summary(self, force_refresh: bool = False):
-        self.calls += 1
-        raise RuntimeError("probe boom")
-
-
 class DeviceServiceOfficialSummaryReadTests(unittest.TestCase):
-    """The best-effort official-app enrichment folded into the main Read
-    (``read_official_summary_into_state``). Fakes ENFORCE the read_summary
-    contract (parse the payload / return None / raise) — never echo."""
+    """What ZD's app shows, put into the device state after a settings read."""
 
     def setUp(self) -> None:
         self.service = DeviceService(clock=lambda: 0.0)
+
+    def _fold(self) -> bool:
+        """True if the active profile the controller itself reported was kept."""
+
+        return self.service._apply_official_app_summary(
+            self.service.official_app_summary_service.read_summary()
+        )
 
     @staticmethod
     def _summary_payload() -> dict:
@@ -1284,10 +1342,7 @@ class DeviceServiceOfficialSummaryReadTests(unittest.TestCase):
             [self._summary_payload()], clock=lambda: 0.0
         )
 
-        result = self.service.read_official_summary_into_state()
-
-        self.assertTrue(result.applied)
-        self.assertFalse(result.retained_protocol_active_profile)
+        self.assertFalse(self._fold())
         self.assertEqual(self.service.state.firmware_version, "1.18")
         self.assertEqual(
             self.service.state.summary_sources["firmware"], "official_app_ui"
@@ -1295,46 +1350,6 @@ class DeviceServiceOfficialSummaryReadTests(unittest.TestCase):
         self.assertEqual(self.service.state.active_onboard_profile, 2)
         self.assertEqual(
             self.service.state.summary_sources["active_profile"], "official_app_ui"
-        )
-        # A populating read logs the official-summary event (mirrors
-        # read_device_state's connected branch).
-        self.assertIn(
-            "Official App UI summary", self.service.recent_events(1)[0]
-        )
-
-    def test_no_window_leaves_firmware_and_profile_unknown_without_error(self) -> None:
-        # ``None`` payload == "Controller Settings" window not found: the scrape
-        # returns None and the read must succeed with firmware/profile Unknown.
-        self.service.official_app_summary_service = FakeSummaryProbeService(
-            [None], clock=lambda: 0.0
-        )
-
-        result = self.service.read_official_summary_into_state()
-
-        self.assertFalse(result.applied)
-        self.assertFalse(result.retained_protocol_active_profile)
-        self.assertEqual(self.service.state.firmware_version, "Unknown")
-        self.assertEqual(self.service.state.summary_sources["firmware"], "unknown")
-        self.assertEqual(
-            self.service.state.summary_sources["active_profile"], "unknown"
-        )
-        # No official-summary log line was emitted (nothing was applied).
-        self.assertEqual(len(self.service.recent_events(5)), 0)
-
-    def test_scrape_exception_degrades_silently_and_state_untouched(self) -> None:
-        raising = _RaisingSummaryService()
-        self.service.official_app_summary_service = raising
-
-        # Must NOT raise, and state stays at defaults.
-        result = self.service.read_official_summary_into_state()
-
-        self.assertEqual(raising.calls, 1)
-        self.assertFalse(result.applied)
-        self.assertFalse(result.retained_protocol_active_profile)
-        self.assertEqual(self.service.state.firmware_version, "Unknown")
-        self.assertEqual(self.service.state.summary_sources["firmware"], "unknown")
-        self.assertEqual(
-            self.service.state.summary_sources["active_profile"], "unknown"
         )
 
     def test_protocol_owned_active_profile_is_retained(self) -> None:
@@ -1352,10 +1367,7 @@ class DeviceServiceOfficialSummaryReadTests(unittest.TestCase):
             clock=lambda: 0.0,
         )
 
-        result = self.service.read_official_summary_into_state()
-
-        self.assertTrue(result.applied)
-        self.assertTrue(result.retained_protocol_active_profile)
+        self.assertTrue(self._fold())
         self.assertEqual(self.service.state.active_onboard_profile, 3)
         self.assertEqual(
             self.service.state.summary_sources["active_profile"], "protocol"
@@ -1364,101 +1376,10 @@ class DeviceServiceOfficialSummaryReadTests(unittest.TestCase):
         self.assertEqual(
             self.service.state.summary_sources["firmware"], "official_app_ui"
         )
-        self.assertIn(
-            "Protocol-owned active config was retained",
-            self.service.recent_events(1)[0],
-        )
-
-
-class DeviceValueLocalizationTests(unittest.TestCase):
-    """Coverage for the firmware/battery value-string formatters.
-    Canonical values stay Latin in DeviceState; the
-    formatter methods route them through locale-aware keys for display."""
-
-    def setUp(self) -> None:
-        i18n._loaded.clear()
-        i18n._reverse_en.clear()
-        i18n.set_locale("en")
-
-    def tearDown(self) -> None:
-        i18n.set_locale("en")
-
-    def test_format_firmware_unknown_localizes_in_zh_cn(self) -> None:
-        service = DeviceService()
-        service.state.firmware_version = "Unknown"
-        i18n.set_locale("zh-CN")
-        self.assertEqual(service.format_firmware_version(), "未知")
-
-    def test_format_firmware_known_passes_through(self) -> None:
-        service = DeviceService()
-        service.state.firmware_version = "1.18"
-        i18n.set_locale("zh-CN")
-        # Numeric/identifier versions are not localized — only the sentinel
-        # "Unknown" routes through the locale.
-        self.assertEqual(service.format_firmware_version(), "1.18")
-
-    def test_format_firmware_empty_falls_back_to_unknown(self) -> None:
-        service = DeviceService()
-        service.state.firmware_version = ""
-        i18n.set_locale("en")
-        self.assertEqual(service.format_firmware_version(), "Unknown")
-
-    def test_format_battery_wired_localizes_in_zh_cn(self) -> None:
-        service = DeviceService()
-        service.state.battery_level = "Wired"
-        i18n.set_locale("zh-CN")
-        self.assertEqual(service.format_battery_level(), "有线")
-
-    def test_format_battery_unknown_localizes_in_zh_cn(self) -> None:
-        service = DeviceService()
-        service.state.battery_level = "Unknown"
-        i18n.set_locale("zh-CN")
-        self.assertEqual(service.format_battery_level(), "未知")
-
-    def test_format_battery_levels_localize_in_zh_cn(self) -> None:
-        service = DeviceService()
-        i18n.set_locale("zh-CN")
-        for canonical, expected_zh in (
-            ("Empty", "无电量"),
-            ("Low", "低"),
-            ("Medium", "中"),
-            ("Full", "满"),
-        ):
-            with self.subTest(canonical=canonical):
-                service.state.battery_level = canonical
-                self.assertEqual(service.format_battery_level(), expected_zh)
-
-    def test_format_battery_levels_in_en(self) -> None:
-        service = DeviceService()
-        for canonical in ("Unknown", "Wired", "Empty", "Low", "Medium", "Full"):
-            with self.subTest(canonical=canonical):
-                service.state.battery_level = canonical
-                self.assertEqual(service.format_battery_level(), canonical)
-
-    def test_format_battery_unmapped_passes_through(self) -> None:
-        # Forward-compat: a future XInput SDK could add a state we haven't
-        # mapped yet. Pass through the canonical value verbatim instead of
-        # rendering as a missing-key tombstone.
-        service = DeviceService()
-        service.state.battery_level = "Charging"  # not in BATTERY_LEVEL_KEY_FOR
-        self.assertEqual(service.format_battery_level(), "Charging")
-
-    def test_state_battery_level_stays_canonical_after_format(self) -> None:
-        # The formatter must not mutate state.battery_level — discriminator
-        # paths (summary_sources branching, etc.) read the canonical value.
-        service = DeviceService()
-        service.state.battery_level = "Wired"
-        i18n.set_locale("zh-CN")
-        _ = service.format_battery_level()
-        self.assertEqual(service.state.battery_level, "Wired")
 
 
 class LogI18nEventRetranslationTests(unittest.TestCase):
-    """The ~15 high-frequency emit sites use the
-    LogEntry pattern. Tests assert the migrated entries retranslate when
-    the locale switches; covering 2-3 representative sites is enough to
-    trust the LogEntry machinery for the rest (it's the same ``t()`` call
-    underneath)."""
+    """Entries made with ``log_i18n_event`` follow the language that's set now."""
 
     def setUp(self) -> None:
         i18n._loaded.clear()
@@ -1468,39 +1389,15 @@ class LogI18nEventRetranslationTests(unittest.TestCase):
     def tearDown(self) -> None:
         i18n.set_locale("en")
 
-    def test_draft_saved_locally_retranslates_on_locale_switch(self) -> None:
+    def test_an_entry_with_details_retranslates_on_locale_switch(self) -> None:
         service = DeviceService()
-        service.log_i18n_event("log.draft.saved_locally", name="Apex Tuned")
-
-        i18n.set_locale("en")
-        en_msgs = service.recent_events(1)
-        self.assertIn("Apex Tuned", en_msgs[0])
-        self.assertIn("Saved config draft locally", en_msgs[0])
-
-        i18n.set_locale("zh-CN")
-        zh_msgs = service.recent_events(1)
-        self.assertIn("Apex Tuned", zh_msgs[0])
-        self.assertIn("已将配置草稿保存到本地", zh_msgs[0])
-
-    def test_config_imported_retranslates_on_locale_switch(self) -> None:
-        service = DeviceService()
-        service.log_i18n_event("log.config.imported", name="From Disk Config")
-
-        i18n.set_locale("en")
-        self.assertIn("Imported saved PC config", service.recent_events(1)[0])
-
-        i18n.set_locale("zh-CN")
-        self.assertIn("已导入保存的 PC 配置", service.recent_events(1)[0])
-
-    def test_no_selection_blocked_retranslates_on_locale_switch(self) -> None:
-        service = DeviceService()
-        service.log_i18n_event("log.config.no_selection_blocked")
-
-        i18n.set_locale("en")
-        self.assertIn("Select a saved PC config first", service.recent_events(1)[0])
-
-        i18n.set_locale("zh-CN")
-        self.assertIn("请先选择一个已保存的 PC 配置", service.recent_events(1)[0])
+        service.log_i18n_event("log.diagnostics.exported_bundle", path="bundle.zip")
+        found = []
+        for locale in ("en", "zh-CN"):
+            i18n.set_locale(locale)
+            found.append(i18n.t("log.diagnostics.exported_bundle", path="bundle.zip"))
+            self.assertIn(found[-1], service.recent_events(1)[0])
+        self.assertNotEqual(*found)
 
     def test_settings_restored_defaults_retranslates_on_locale_switch(self) -> None:
         service = DeviceService()

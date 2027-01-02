@@ -24,7 +24,8 @@ Consolidated here from per-service duplicates; previously the same dataclass
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import time
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from zd_app.i18n import t
@@ -53,6 +54,17 @@ class ComposedLogEntry:
     # apply their format arguments instead of freezing translated text early.
     # This stays after ``timestamp`` to preserve the original positional shape.
     note_entries: tuple[LogEntry, ...] = ()
+    # Which of the controller's profiles it's about, from 1.
+    controller_profile: int | None = None
+
+
+def in_profile(message: str | LogEntry | ComposedLogEntry, number: int) -> ComposedLogEntry:
+    """``message``, saying which of the controller's profiles it's about."""
+
+    if not isinstance(message, ComposedLogEntry):
+        timestamp = getattr(message, "timestamp", "") or time.strftime("%H:%M:%S")
+        message = ComposedLogEntry(message, timestamp=timestamp)
+    return replace(message, controller_profile=number)
 
 
 def render_log_entry(entry: str | LogEntry | ComposedLogEntry) -> str:
@@ -76,7 +88,13 @@ def render_log_message(entry: str | LogEntry | ComposedLogEntry) -> str:
         parts = [render_log_message(entry.base)]
         parts.extend(t(key) for key in entry.note_keys)
         parts.extend(render_log_message(note) for note in entry.note_entries)
-        return "\n".join(part for part in parts if part)
+        message = "\n".join(part for part in parts if part)
+        if entry.controller_profile is None:
+            return message
+        # On the first line, because a narrow spot only shows that one.
+        first, *rest = message.split("\n")
+        first = t("apply.in_profile", number=entry.controller_profile, message=first)
+        return "\n".join((first, *rest))
     return t(entry.key, **_render_log_fmt_args(entry.fmt_args))
 
 

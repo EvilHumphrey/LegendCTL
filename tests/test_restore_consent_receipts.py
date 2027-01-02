@@ -71,26 +71,6 @@ class ConsentRaceTests(unittest.TestCase):
             self.assertEqual(loaded.title, "Replacement")
             self.assertIsNone(loaded.last_restore_attempt)
 
-    def test_nonliteral_ack_refused_before_capture_or_write(self):
-        for ack in (False, None, "true", "false", 1, 0, [], object()):
-            with self.subTest(ack=repr(ack)), tempfile.TemporaryDirectory() as tmp:
-                stub = _full_populated_stub()
-                stub.back_paddles = {MacroSlot.M1: BackPaddleBinding(ControllerButtonTarget.A)}
-                service, stub, store = _make_service(tmpdir=tmp, settings_stub=stub)
-                a = service.capture(_basic_trigger(), device_identity=_identity())
-                prepared = _prepare(service, a.id)
-                stub.write_calls.clear()
-                kwargs = {"acknowledge_write_only_paddles": ack} if hasattr(service, "prepare_restore") else {}
-                with patch.object(service, "capture", wraps=service.capture) as capture:
-                    refused = False
-                    try:
-                        service.restore(prepared, acknowledge_identity_unknown=True, **kwargs)
-                    except PermissionError:
-                        refused = True
-                    self.assertTrue(refused, "restore accepted an undisclosed write-only operation")
-                    capture.assert_not_called()
-                self.assertEqual(stub.write_calls, [])
-
     def test_persisted_coverage_is_not_a_write_policy(self):
         with tempfile.TemporaryDirectory() as tmp:
             service, stub, store = _make_service(tmpdir=tmp, settings_stub=_full_populated_stub())
@@ -173,21 +153,6 @@ class ConfirmationUiTests(unittest.TestCase):
         screen._on_confirm_restore(shell)
         self.assertNotEqual(state.view, screen.VIEW_IN_PROGRESS)
 
-    def test_paddle_only_preview_never_claims_no_op(self):
-        rp = _rp()
-        rp = replace(rp, snapshot=_empty_snapshot(back_paddle_bindings={MacroSlot.M2: BackPaddleBinding(ControllerButtonTarget.B)}),
-                     coverage=replace(rp.coverage, fields={"back_paddle_bindings": FieldCoverage(CoverageState.CAPTURED, False, True, CoverageCategory.LAYOUT)}))
-        service = _FakeService(valid=[rp])
-        state = screen.RestorePointsScreenState(view=screen.VIEW_CONFIRM, selected_rp_id=rp.id)
-        shell = _shell_with(service, screen_state=state)
-        with _PatchedScreen(shell) as ui:
-            ui.build()
-        text = " ".join(ui.text_strings())
-        self.assertNotIn("No changes detected", text)
-        self.assertIn("M2: →B", text)
-        self.assertIn("cannot read these bindings back", text)
-
-
 class AttemptSidecarTests(unittest.TestCase):
     def test_corrupt_oversized_and_refused_sidecars_leave_source_readable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -237,24 +202,13 @@ class PreparedPayloadTests(unittest.TestCase):
             prepared = service.prepare_restore(rp.id, excluded_fields=exclusions)
             exclusions.clear()
             prepared.materialize().snapshot.back_paddle_bindings.clear()
-            self.assertEqual(prepared.write_only_paddle_slots, ())
-            self.assertNotIn("polling_rate", {f.field_name for f in prepared.preview.fields})
+            shown = {f.field_name.split("[")[0] for f in prepared.preview.fields}
+            self.assertFalse(shown & {"back_paddle_bindings", "polling_rate"})
+            self.assertIn("vibration", shown)
             stub.write_calls.clear()
             service.restore(prepared, acknowledge_identity_unknown=True)
             self.assertNotIn("polling", stub.write_calls)
             self.assertNotIn("back_paddle_M1", stub.write_calls)
-
-    def test_disclosure_mismatch_is_rejected_before_capture(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            stub = _full_populated_stub()
-            stub.back_paddles = {MacroSlot.M1: BackPaddleBinding(ControllerButtonTarget.A)}
-            service, stub, store = _make_service(tmpdir=tmp, settings_stub=stub)
-            rp = service.capture(_basic_trigger(), device_identity=_identity())
-            prepared = replace(service.prepare_restore(rp.id), write_only_paddle_slots=())
-            with patch.object(service, "capture") as capture:
-                with self.assertRaisesRegex(ValueError, "disclosure"):
-                    service.restore(prepared, acknowledge_identity_unknown=True, acknowledge_write_only_paddles=True)
-                capture.assert_not_called()
 
     def test_admission_runner_refusal_has_no_writer_receipts(self):
         class RefusingService:

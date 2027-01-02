@@ -1,8 +1,7 @@
 """Honest display formatting for cached controller button bindings.
 
-The Buttons tab and Live Verify inspector both surface the same cached
-``button_bindings`` snapshot. Keep the mapping-to-text decision here so the
-H1 honest-abstention guard (unmodeled kinds render as raw bytes, never a
+Several screens show the same cached ``button_bindings``. Keep the
+mapping-to-text decision here so the H1 honest-abstention guard (unmodeled kinds render as raw bytes, never a
 fabricated button name) cannot drift between screens.
 """
 
@@ -16,6 +15,7 @@ from zd_app.services.settings_service import (
     ButtonMapping,
     ButtonSlot,
     ControllerButtonTarget,
+    MacroSlot,
 )
 
 
@@ -38,6 +38,20 @@ def format_slot_names(names: Iterable[str]) -> str:
     return ", ".join(
         name.capitalize() if name in _WORD_SLOTS else name for name in names
     )
+
+
+def kept_notes(names: Iterable[str]) -> list[tuple[str, str]]:
+    """What to say about buttons that were left alone: text keys and the buttons."""
+
+    names = list(names)
+    return [
+        (key, format_slot_names(some))
+        for key, some in (
+            ("apply.result.bindings_kept", [n for n in names if n not in MacroSlot.__members__]),
+            ("apply.result.macros_kept", [n for n in names if n in MacroSlot.__members__]),
+        )
+        if some
+    ]
 
 
 def slot_identity_target(slot: ButtonSlot) -> ControllerButtonTarget | None:

@@ -58,7 +58,7 @@ body:
       options:
         - Everything I tried worked
         - Mostly worked — some settings didn't
-        - Live Verify (stick view) worked, but settings didn't
+        - Live Input worked, but settings didn't
         - The app didn't detect my controller at all
         - Other (explain below)
     validations:
@@ -81,7 +81,7 @@ body:
   - type: dropdown
     id: live-verify
     attributes:
-      label: Did Live Verify (the live stick / circularity view) work?
+      label: Did Live Input (the live view of sticks and buttons) work?
       description: It reads from XInput, so it often works even when ZD-specific settings don't.
       options:
         - "Yes"

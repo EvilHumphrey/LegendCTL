@@ -9,7 +9,6 @@ names, ``since``/``until`` filters) are deterministic.
 from __future__ import annotations
 
 import json
-import os
 import tempfile
 import threading
 import unittest
@@ -23,7 +22,6 @@ from zd_app.services.wear_ledger import (
     SCHEMA_VERSION,
     WearLedgerEvent,
     WearLedgerService,
-    sanitize_service_note,
 )
 from zd_app.services.wear_ledger.models import (
     HEALTH_REPORT,
@@ -36,7 +34,6 @@ from zd_app.services.wear_ledger.models import (
     SESSION_END,
     SESSION_START,
     SLIDER_WRITE,
-    MAX_SERVICE_NOTE_LEN,
 )
 from zd_app.services.wear_ledger.service import (
     ACTIVE_FILENAME,
@@ -190,6 +187,7 @@ class WearLedgerSchemaTests(unittest.TestCase):
             "not-json-at-all\n"
             + json.dumps({"ts": "2026-05-26T00:00:00Z", "event_type": SESSION_START, "summary": "ok"})
             + "\n"
+            + '{"ts": "2026-05-26T00:00:01Z", "event_type": "session_start", "schema_version": 1e999}\n'
             + "{broken\n",
             encoding="utf-8",
         )
@@ -390,47 +388,9 @@ class WearLedgerResilienceTests(unittest.TestCase):
             self.fail(f"append must not raise after dir removal: {exc!r}")
 
 
-class SanitizeServiceNoteTests(unittest.TestCase):
-    def test_strips_control_chars_keeps_newlines_and_tabs(self) -> None:
-        result = sanitize_service_note("hello\x00world\nsecond\tline\x07")
-        self.assertEqual(result, "helloworld\nsecond\tline")
-
-    def test_collapses_crlf_and_runs_of_newlines(self) -> None:
-        result = sanitize_service_note("line1\r\n\r\n\r\nline2")
-        self.assertEqual(result, "line1\n\nline2")
-
-    def test_caps_at_max_length(self) -> None:
-        too_long = "a" * (MAX_SERVICE_NOTE_LEN + 500)
-        result = sanitize_service_note(too_long)
-        self.assertLessEqual(len(result), MAX_SERVICE_NOTE_LEN)
-
-    def test_empty_input_returns_empty_string(self) -> None:
-        self.assertEqual(sanitize_service_note(""), "")
-        self.assertEqual(sanitize_service_note("   \n\n  "), "")
-
-    def test_redacts_home_path_with_spaced_username(self) -> None:
-        # The note is persisted raw to events.jsonl; an operator who pastes a
-        # home path must not leave their username (incl. a spaced display name)
-        # in the local artifact.
-        result = sanitize_service_note(
-            r"Reset after loading C:\Users\Jane Doe\Documents\backup.json"
-        )
-        self.assertNotIn("Jane", result)
-        self.assertNotIn("Doe", result)
-        self.assertNotIn(r"C:\Users", result)
-        # Non-path words and the file basename are preserved.
-        self.assertIn("Reset after loading", result)
-        self.assertIn("backup.json", result)
-
-    def test_non_path_note_unchanged(self) -> None:
-        note = "Replaced left stick module; feels good now."
-        self.assertEqual(sanitize_service_note(note), note)
-
-
 class ModuleEventTypeTests(unittest.TestCase):
     """Module passport feeds three new event types into the wear ledger;
-    the ledger must accept them, return them, and surface them via the
-    Modules filter category.
+    the ledger must accept them and return them.
     """
 
     def setUp(self) -> None:
@@ -483,33 +443,8 @@ class ModuleEventTypeTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].details["notes_length"], 42)
 
-    def test_filter_category_modules_membership(self) -> None:
-        from zd_app.services.wear_ledger.models import (
-            FILTER_CATEGORY_MEMBERS,
-            FILTER_CATEGORY_MODULES,
-            MODULE_ASSIGNED,
-            MODULE_CHARACTERIZED,
-            MODULE_NOTES_UPDATED,
-            MODULE_TREND_FLAGGED,
-        )
-
-        members = FILTER_CATEGORY_MEMBERS[FILTER_CATEGORY_MODULES]
-        self.assertEqual(
-            members,
-            frozenset(
-                {
-                    MODULE_ASSIGNED,
-                    MODULE_CHARACTERIZED,
-                    MODULE_NOTES_UPDATED,
-                    MODULE_TREND_FLAGGED,
-                }
-            ),
-        )
-
     def test_all_module_events_appear_in_filtered_read(self) -> None:
         from zd_app.services.wear_ledger.models import (
-            FILTER_CATEGORY_MEMBERS,
-            FILTER_CATEGORY_MODULES,
             MODULE_ASSIGNED,
             MODULE_CHARACTERIZED,
             MODULE_NOTES_UPDATED,
@@ -524,7 +459,7 @@ class ModuleEventTypeTests(unittest.TestCase):
         self.service.append(SLIDER_WRITE, summary="slider")
 
         modules_only = self.service.read_events(
-            event_types=list(FILTER_CATEGORY_MEMBERS[FILTER_CATEGORY_MODULES])
+            event_types=[MODULE_ASSIGNED, MODULE_CHARACTERIZED, MODULE_NOTES_UPDATED]
         )
         self.assertEqual(len(modules_only), 3)
         types = sorted(e.event_type for e in modules_only)
@@ -552,7 +487,6 @@ class ModuleEventTypeTests(unittest.TestCase):
                 "format": "zip",
                 "output_filename": "diagnostic_bundle_2026-05-26_180000.zip",
                 "include_archived": True,
-                "health_report_limit": 5,
                 "wear_ledger_days": 90,
             },
         )
@@ -565,27 +499,6 @@ class ModuleEventTypeTests(unittest.TestCase):
         self.assertEqual(
             events[0].details["output_filename"],
             "diagnostic_bundle_2026-05-26_180000.zip",
-        )
-
-    def test_filter_category_bundles_membership(self) -> None:
-        from zd_app.services.wear_ledger.models import (
-            DIAGNOSTIC_BUNDLE_GENERATED,
-            FILTER_CATEGORY_BUNDLES,
-            FILTER_CATEGORY_MEMBERS,
-        )
-
-        members = FILTER_CATEGORY_MEMBERS[FILTER_CATEGORY_BUNDLES]
-        self.assertEqual(members, frozenset({DIAGNOSTIC_BUNDLE_GENERATED}))
-
-    def test_diagnostic_bundle_event_has_label_key(self) -> None:
-        from zd_app.services.wear_ledger.models import (
-            DIAGNOSTIC_BUNDLE_GENERATED,
-            event_type_label_key,
-        )
-
-        self.assertEqual(
-            event_type_label_key(DIAGNOSTIC_BUNDLE_GENERATED),
-            "wear_ledger.event.diagnostic_bundle_generated",
         )
 
 

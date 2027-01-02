@@ -18,10 +18,12 @@ from __future__ import annotations
 import unittest
 
 from zd_app import i18n
+from zd_app.i18n import t
 from zd_app.services.restore_field_formatting import format_field_value
 from zd_app.services.settings_service import (
     AxisInversion,
     BackPaddleBinding,
+    PaddleStep,
     ButtonMapping,
     ControllerButtonTarget,
     LightingMode,
@@ -258,6 +260,57 @@ class BackPaddleBindingTests(unittest.TestCase):
             format_field_value("back_paddle_bindings[M1]", value),
             "Unbound",
         )
+
+    def test_times_are_told_only_with_a_gap(self) -> None:
+        # Without one they do nothing, and the ZD app's are others than LegendCTL's.
+        value = BackPaddleBinding(ControllerButtonTarget.X, press_ms=50)
+        self.assertEqual(
+            format_field_value("back_paddle_bindings[M1]", value),
+            format_field_value(
+                "back_paddle_bindings[M1]", BackPaddleBinding(ControllerButtonTarget.X)
+            ),
+        )
+
+        value = BackPaddleBinding(ControllerButtonTarget.X, press_ms=25, gap_ms=300)
+        rendered = format_field_value("back_paddle_bindings[M1]", value)
+        for part in ("X", "25", "300"):
+            self.assertIn(part, rendered)
+
+    def test_it_says_how_a_macro_plays(self) -> None:
+        steps = (PaddleStep(0x0F, 100, 300), PaddleStep(0x10, 100, 300))
+        for how, key in (
+            ({}, "once"),
+            ({"click": True}, "held"),
+            ({"loop": True}, "repeat"),
+            ({"click": True, "loop": True}, "repeat_held"),
+        ):
+            rendered = format_field_value(
+                "back_paddle_bindings[M1]", BackPaddleBinding.from_steps(steps, **how)
+            )
+            self.assertTrue(rendered.endswith(t(f"restore_field.paddle.{key}")), rendered)
+
+    def test_two_macros_that_differ_never_read_the_same(self) -> None:
+        step = PaddleStep(0x0F, 300, 600)
+        macros = [
+            BackPaddleBinding.from_steps(steps, **how)
+            for steps, how in (
+                ((step,), {"loop": True}),
+                ((step, step), {}),
+                ((step, step), {"loop": True}),
+                ((step, step), {"click": True}),
+                ((step, PaddleStep(0x0F, 300, 601)), {}),
+                ((step, PaddleStep(0x0F, 301, 600)), {}),
+                ((step, PaddleStep(0x04, 300, 600)), {}),
+                ((step, PaddleStep(0x04, 300, 600, keyboard=True)), {}),
+                ((step, PaddleStep(0xEE, 300, 600)), {}),
+                ((step, PaddleStep(0xEE, 300, 600, keyboard=True)), {}),
+            )
+        ]
+        said = [format_field_value("back_paddle_bindings[M1]", macro) for macro in macros]
+        self.assertEqual(len(set(said)), len(macros), said)
+        for text in said:
+            self.assertTrue(text.startswith("Macro"), text)
+            _assert_no_class_leak(self, text)
 
 
 class LightingSettingsTests(unittest.TestCase):

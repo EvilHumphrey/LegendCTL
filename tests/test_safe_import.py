@@ -13,9 +13,11 @@ from unittest.mock import MagicMock, patch
 
 import dearpygui.dearpygui as dpg
 
-from tests.r2_shell_test_helpers import make_shell
+from tests.r2_shell_test_helpers import covering_snapshot, make_shell
+from tests.test_wrapper_profile_import_export import _full_snapshot
 from zd_app import i18n
 from zd_app.models import WrapperProfile
+from zd_app.services._log_entry import render_log_message
 from zd_app.services.device_service import DeviceService
 from zd_app.services.settings_apply_coordinator import ApplyFailure, ApplyResult
 from zd_app.ui import app_shell as app_shell_module
@@ -32,6 +34,7 @@ from zd_app.services.settings_service import (
     MotionMappingMode,
     MotionMappingTarget,
     MotionSettings,
+    PaddleStep,
     PollingRate,
     RgbColor,
     SensitivityAnchor,
@@ -51,7 +54,7 @@ from zd_app.ui import safe_import_badges
 from zd_app.ui.safe_import_badges import BadgeKind
 from zd_app.ui import safe_import_model as model
 from zd_app.ui.safe_import_model import RiskCategory
-from zd_app.ui.screens import controller, safe_import
+from zd_app.ui.screens import safe_import
 
 
 def _snapshot(**overrides) -> ControllerSnapshot:
@@ -514,39 +517,24 @@ class BadgeLogicTests(unittest.TestCase):
         i18n._loaded.clear()
         i18n.set_locale("en")
 
-    def test_profile_badge_plain_is_no_automation(self) -> None:
-        # Plain profile (no Device overrides) shows only the No Automation badge.
-        profile = WrapperProfile(name="x", snapshot=_snapshot(polling_rate=None))
-        self.assertEqual(
-            safe_import_badges.badges_for_profile(profile),
-            [BadgeKind.NO_AUTOMATION],
-        )
-
-    def test_profile_badge_includes_device_settings_when_overrides_present(self) -> None:
-        # Device settings: a profile carrying Device overrides also gets the Device badge.
-        profile = WrapperProfile(name="x", snapshot=_snapshot())  # polling set
-        self.assertEqual(
-            safe_import_badges.badges_for_profile(profile),
-            [BadgeKind.NO_AUTOMATION, BadgeKind.DEVICE_SETTINGS],
-        )
-
-    def test_profile_badge_step_size_alone_triggers_device_badge(self) -> None:
-        profile = WrapperProfile(
-            name="x", snapshot=_snapshot(polling_rate=None, step_size=80)
-        )
-        self.assertIn(
-            BadgeKind.DEVICE_SETTINGS,
-            safe_import_badges.badges_for_profile(profile),
-        )
-
-    def test_profile_badge_tolerates_profile_without_snapshot(self) -> None:
-        # SimpleNamespace test stand-ins lack a ``snapshot`` attribute — the
-        # render path must not raise.
-        profile = SimpleNamespace(name="x")
-        self.assertEqual(
-            safe_import_badges.badges_for_profile(profile),
-            [BadgeKind.NO_AUTOMATION],
-        )
+    def test_a_profile_that_presses_by_itself_has_no_such_badge(self) -> None:
+        for binding, badges in (
+            (BackPaddleBinding(ControllerButtonTarget.A, press_ms=50), [BadgeKind.NO_AUTOMATION]),
+            (BackPaddleBinding(ControllerButtonTarget.A, gap_ms=5), []),
+            (BackPaddleBinding.from_steps((PaddleStep(0x04, 9, 9, keyboard=True),)), []),
+        ):
+            with self.subTest(binding=binding):
+                paddles = {MacroSlot.M1: BackPaddleBinding(None), MacroSlot.M2: binding}
+                snapshot = _snapshot(polling_rate=None, back_paddle_bindings=paddles)
+                profile = WrapperProfile(name="x", snapshot=snapshot)
+                result = SimpleNamespace(
+                    ok=True, profile=profile, has_automation=False, has_device_changes=False,
+                    needs_review=False, unknown_fields=[],
+                )
+                self.assertEqual(
+                    BadgeKind.NO_AUTOMATION in safe_import_badges.badges_for_import_result(result),
+                    bool(badges),
+                )
 
     def test_import_result_badges_full_set(self) -> None:
         raw = _export_dict()
@@ -728,6 +716,35 @@ class PreviewRenderTests(_DpgTestCase):
         joined = "\n".join(self._labels(safe_import.PREVIEW_MODAL))
         self.assertNotIn(i18n.t("safe_import.diff.motion_never_applied"), joined)
 
+    def test_it_says_what_each_extra_button_would_do(self) -> None:
+        paddles = {
+            MacroSlot.M1: BackPaddleBinding(ControllerButtonTarget.A),
+            MacroSlot.M2: BackPaddleBinding(ControllerButtonTarget.B, press_ms=25, gap_ms=300),
+            MacroSlot.LM: BackPaddleBinding(None),
+        }
+        shell = make_shell(settings_service=MagicMock())
+        self._full_ui(shell)
+        self._scan(shell, _export_dict(back_paddle_bindings=paddles))
+        said = " ".join(self._labels(safe_import.PREVIEW_MODAL))
+        self.assertIn("M1: A; M2: B (press 25 ms, gap 300 ms); LM: Unbound", said)
+
+    def test_it_names_the_macros_it_would_replace(self) -> None:
+        macro = BackPaddleBinding.from_steps((PaddleStep(0x04, 9, 9, keyboard=True),))
+        a = BackPaddleBinding(ControllerButtonTarget.A)
+        shell = make_shell(settings_service=MagicMock())
+        self._full_ui(shell)
+        self._scan(shell, _export_dict(back_paddle_bindings={MacroSlot.M1: a, MacroSlot.M2: a}))
+        shell.last_controller_snapshot = _snapshot(
+            back_paddle_bindings={MacroSlot.M1: macro, MacroSlot.M2: a, MacroSlot.M3: macro}
+        )
+        for selected, named in (({RiskCategory.LAYOUT}, True), ({RiskCategory.FEEL}, False)):
+            with self.subTest(selected=selected):
+                shell._safe_import_selected = selected
+                safe_import.open_apply_confirm(shell)
+                said = " ".join(self._labels(safe_import.CONFIRM_MODAL))
+                self.assertEqual("This replaces the macro on M1." in said, named)
+                self.assertEqual(i18n.t("apply.macros.undo") in said, named)
+
     def test_device_category_unchecked_by_default(self) -> None:
         shell = make_shell(settings_service=MagicMock())
         self._scan(shell, _export_dict())
@@ -901,23 +918,12 @@ class PreviewRenderTests(_DpgTestCase):
             self.assertEqual(result.generated_name, "Occupied (2)")
             self.assertEqual(result.audit.generated_profile_id, "occupied-2")
 
-    @staticmethod
-    def _queue_deadzone_edit(shell) -> None:
-        for now in (100.0, 100.001):
-            shell._slider_throttle.should_write_now(
-                "deadzones",
-                object(),
-                now=now,
-                no_restore_point=False,
-                stable_identifier="any",
-            )
-
     def test_save_and_apply_requires_confirm_then_writes(self) -> None:
         shell = make_shell(settings_service=MagicMock())
         shell.last_controller_snapshot = _snapshot()
         applied: dict = {}
 
-        def fake_apply(snapshot):
+        def fake_apply(snapshot, _replacing=()):
             applied["snapshot"] = snapshot
             return SimpleNamespace(failed=[])
 
@@ -933,22 +939,41 @@ class PreviewRenderTests(_DpgTestCase):
         shell.safe_import_request_apply_to_controller()
         self.assertTrue(dpg.does_item_exist(safe_import.CONFIRM_MODAL))
 
-        self._queue_deadzone_edit(shell)
         with patch("zd_app.ui.app_shell.time.sleep"):
             shell.safe_import_apply(apply_to_controller=True)
         shell._apply_snapshot_to_controller.assert_called_once()
-        # The import replaced those values; the older edit must not follow it.
-        self.assertEqual(shell._slider_throttle.peek_pending(), [])
         self.assertEqual(shell._safe_import_result.audit.controller_write, "verified")
         # A restore point was saved before applying (current snapshot present).
         self.assertIsNotNone(shell._safe_import_result.audit.restore_point_name)
+
+    def test_only_the_macros_it_named_are_replaced(self) -> None:
+        macro = BackPaddleBinding.from_steps((PaddleStep(0x04, 9, 9, keyboard=True),))
+        a = BackPaddleBinding(ControllerButtonTarget.A)
+        shell = make_shell(settings_service=MagicMock())
+        before = _snapshot(back_paddle_bindings={MacroSlot.M1: macro, MacroSlot.M2: a})
+        shell.last_controller_snapshot = before
+        shell._apply_snapshot_to_controller = MagicMock(
+            return_value=ApplyResult(kept_bindings=("M2",))
+        )
+        self._full_ui(shell)
+        self._scan(shell, _export_dict(back_paddle_bindings={MacroSlot.M1: a, MacroSlot.M2: a}))
+        shell.safe_import_request_apply_to_controller()
+        # It's seen only after the question.
+        shell.last_controller_snapshot = dataclasses.replace(
+            before, back_paddle_bindings={MacroSlot.M1: macro, MacroSlot.M2: macro}
+        )
+        with patch("zd_app.ui.app_shell.time.sleep"):
+            shell.safe_import_apply(apply_to_controller=True)
+        self.assertEqual(shell._apply_snapshot_to_controller.call_args.args[1], ("M1",))
+        said = "\n".join(self._labels(safe_import.RESULT_MODAL))
+        self.assertIn(i18n.t("apply.result.macros_kept", slots="M2"), said)
 
     def test_save_and_apply_never_sends_trigger_when_layout_is_excluded(self) -> None:
         shell = make_shell(settings_service=MagicMock())
         shell.last_controller_snapshot = _snapshot()
         applied: dict = {}
 
-        def fake_apply(snapshot):
+        def fake_apply(snapshot, _replacing=()):
             applied["snapshot"] = snapshot
             return SimpleNamespace(failed=[])
 
@@ -989,7 +1014,7 @@ class PreviewRenderTests(_DpgTestCase):
             shell.last_controller_snapshot = _snapshot()
             applied: dict = {}
 
-            def fake_apply(snapshot):
+            def fake_apply(snapshot, _replacing=()):
                 applied["snapshot"] = snapshot
                 return SimpleNamespace(failed=[])
 
@@ -1024,7 +1049,7 @@ class PreviewRenderTests(_DpgTestCase):
             expected_name = i18n.t("safe_import.default_name")
             applied: dict = {}
 
-            def fake_apply(snapshot):
+            def fake_apply(snapshot, _replacing=()):
                 applied["snapshot"] = snapshot
                 return SimpleNamespace(failed=[])
 
@@ -1052,18 +1077,24 @@ class PreviewRenderTests(_DpgTestCase):
         self._assert_save_and_apply_persists_localized_default_identity("ko")
 
     def test_save_and_apply_aborts_before_profile_or_controller_write_without_restore_point(self) -> None:
+        incomplete = covering_snapshot()
+        incomplete.vibration = None
+        for saved in (None, SimpleNamespace(id="rp", title="Partial", snapshot=incomplete)):
+            with self.subTest(saved=saved is not None):
+                self._assert_aborts_without_restore_point(saved)
+                self.tearDown()  # The next one builds the whole window again.
+                self.setUp()
+
+    def _assert_aborts_without_restore_point(self, saved) -> None:
         shell = make_shell(settings_service=MagicMock())
         shell.last_controller_snapshot = _snapshot()
-        shell.restore_point_service.capture.return_value = None
+        shell.restore_point_service.capture.return_value = saved
         shell._apply_snapshot_to_controller = MagicMock()
         self._full_ui(shell)
         self._scan(shell, _export_dict())
 
-        self._queue_deadzone_edit(shell)
         shell.safe_import_apply(apply_to_controller=True)
 
-        # Nothing was written, so the queued edit still stands.
-        self.assertEqual(shell._slider_throttle.peek_pending(), ["deadzones"])
         audit = shell._safe_import_result.audit
         shell.wrapper_profile_store.save_new.assert_not_called()
         shell._apply_snapshot_to_controller.assert_not_called()
@@ -1111,12 +1142,11 @@ class ModalThreadDeferralTests(_DpgTestCase):
         no-op on that path; it stays so a helper caller that left a stale
         front door behind (a reopen, which rides the seam) still lands it.
 
-        The shell is parked on ``controller``, the screen that owns the Safe
-        Import button: a reopen's deferred create is abandoned if the screen
-        has changed since the request. A test shell defaults to ``home``.
+        The shell starts on ``profiles``, the page with the Safe Import button:
+        a reopen's deferred create is abandoned if the page has changed since
+        the request.
         """
 
-        shell.current_screen = "controller"
         shell.open_safe_import()
         self._drain_swap(shell)
 
@@ -1223,9 +1253,8 @@ class ModalThreadDeferralTests(_DpgTestCase):
 
     def test_plain_save_commits_its_tail_before_entering_the_seam(self) -> None:
         # The profile is written to disk synchronously, so everything that
-        # RECORDS that write -- status result, footer profile combo, screen
-        # rebuild -- must happen before the seam, not inside the transition's
-        # open_fn. Inside it, a request from any other site arriving before the
+        # RECORDS that write -- status result, page rebuild -- must happen before
+        # the seam, not inside the transition's open_fn. Inside it, a request from any other site arriving before the
         # create pass superseded this transition and the user was left with a
         # committed save, no status, a stale profile list and no confirmation.
         # Fail-on-base: on the pre-fix code ``recorded`` is still empty when
@@ -1243,10 +1272,6 @@ class ModalThreadDeferralTests(_DpgTestCase):
             side_effect=lambda *a, **k: recorded.append("status"),
         ), patch.object(
             shell,
-            "_refresh_footer_profile_combo",
-            side_effect=lambda **kw: recorded.append("footer"),
-        ), patch.object(
-            shell,
             "rebuild_current_screen",
             side_effect=lambda: recorded.append("rebuild"),
         ):
@@ -1257,22 +1282,22 @@ class ModalThreadDeferralTests(_DpgTestCase):
             shell.wrapper_profile_store.save_new.assert_called()
             self.assertEqual(
                 recorded,
-                ["status", "footer", "rebuild"],
+                ["status", "rebuild"],
                 "the committed-save tail must run before the seam, so no "
                 "later modal request can discard it",
             )
 
             # Now supersede the result modal from another site, in the window
             # the review reproduced (before the teardown pass).
-            shell._open_save_as_modal()
+            shell.confirm_delete_named_wrapper_profile("Apex")
             self._drain_swap(shell)
             self._drain_swap(shell)
 
             # The modal is the only thing lost, and the tail did not re-run.
-            self.assertEqual(recorded, ["status", "footer", "rebuild"])
+            self.assertEqual(recorded, ["status", "rebuild"])
 
         self.assertFalse(dpg.does_item_exist(safe_import.RESULT_MODAL))
-        self.assertTrue(dpg.does_item_exist("wrapper_profile_save_as_modal"))
+        self.assertTrue(dpg.does_item_exist(app_shell_module.DELETE_PROFILE_MODAL))
 
     def test_a_late_request_cannot_strand_the_preview_hidden(self) -> None:
         # Save + Apply's teardown HIDES the preview and only its own create
@@ -1291,7 +1316,7 @@ class ModalThreadDeferralTests(_DpgTestCase):
         self.assertFalse(self._preview_shown())
         self.assertFalse(dpg.does_item_exist(safe_import.CONFIRM_MODAL))
 
-        shell._open_save_as_modal()  # dropped, not honoured
+        shell.confirm_delete_named_wrapper_profile("Apex")  # dropped, not honoured
         self._drain_swap(shell)
         self._drain_swap(shell)
 
@@ -1302,7 +1327,7 @@ class ModalThreadDeferralTests(_DpgTestCase):
         )
         self.assertTrue(dpg.does_item_exist(safe_import.PREVIEW_MODAL))
         # The documented cost of the rule: the dropped request is dropped.
-        self.assertFalse(dpg.does_item_exist("wrapper_profile_save_as_modal"))
+        self.assertFalse(dpg.does_item_exist(app_shell_module.DELETE_PROFILE_MODAL))
 
     def test_a_late_request_cannot_suppress_the_cancel_reshow(self) -> None:
         # The mirror transition: Cancel deletes the confirm in pass 1 and
@@ -1322,7 +1347,7 @@ class ModalThreadDeferralTests(_DpgTestCase):
         self.assertFalse(dpg.does_item_exist(safe_import.CONFIRM_MODAL))
         self.assertFalse(self._preview_shown())
 
-        shell._open_save_as_modal()  # dropped, not honoured
+        shell.confirm_delete_named_wrapper_profile("Apex")  # dropped, not honoured
         self._drain_swap(shell)
         self._drain_swap(shell)
 
@@ -1330,7 +1355,7 @@ class ModalThreadDeferralTests(_DpgTestCase):
             self._preview_shown(),
             "cancelling the confirm must always put the preview back",
         )
-        self.assertFalse(dpg.does_item_exist("wrapper_profile_save_as_modal"))
+        self.assertFalse(dpg.does_item_exist(app_shell_module.DELETE_PROFILE_MODAL))
 
     def test_a_request_before_the_teardown_leaves_the_preview_shown(self) -> None:
         # Anti-vacuity for the two above. Supersession is still allowed before
@@ -1342,13 +1367,13 @@ class ModalThreadDeferralTests(_DpgTestCase):
         self._drain_swap(shell)
 
         shell.safe_import_request_apply_to_controller()
-        shell._open_save_as_modal()  # supersedes; no teardown has run
+        shell.confirm_delete_named_wrapper_profile("Apex")  # supersedes; no teardown has run
         self._drain_swap(shell)
         self._drain_swap(shell)
 
         self.assertFalse(dpg.does_item_exist(safe_import.CONFIRM_MODAL))
         self.assertTrue(self._preview_shown())
-        self.assertTrue(dpg.does_item_exist("wrapper_profile_save_as_modal"))
+        self.assertTrue(dpg.does_item_exist(app_shell_module.DELETE_PROFILE_MODAL))
 
     def _dismiss_landed_front_door(self, shell) -> None:
         """Open the front door fresh, then dismiss it with the titlebar X.
@@ -1359,17 +1384,16 @@ class ModalThreadDeferralTests(_DpgTestCase):
         no pending create to abandon.
         """
 
-        shell.current_screen = "controller"
         shell.open_safe_import()
         self.assertTrue(dpg.does_item_exist(safe_import.PATH_INPUT))
         dpg.configure_item(safe_import.FILE_MODAL, show=False)
 
     def test_navigating_away_abandons_a_pending_file_select(self) -> None:
         # The front door is screen-scoped: its only entry point is the
-        # Controller screen's Safe Import button, so a reopen requested a frame
-        # before the user clicks a nav item must not open over the destination.
-        # Fail-on-base: without the deferred create's screen check the front
-        # door lands over Home.
+        # Profiles page's Safe Import button, so a reopen requested a frame
+        # before the user clicks a menu entry must not open over the destination.
+        # Without the deferred create's screen check the front door lands over
+        # About.
         shell = make_shell(settings_service=MagicMock())
         self._full_ui(shell)
         shell._defer_ui_armed = True
@@ -1382,13 +1406,13 @@ class ModalThreadDeferralTests(_DpgTestCase):
         )
         shell._drain_deferred_ui_calls()  # teardown pass
         self.assertFalse(dpg.does_item_exist(safe_import.FILE_MODAL))
-        shell.switch_screen("home")
+        shell.switch_screen("about")
         self._drain_swap(shell)
 
         self.assertFalse(dpg.does_item_exist(safe_import.FILE_MODAL))
 
-        # Anti-wedge: back on Controller, the front door opens again.
-        shell.switch_screen("controller")
+        # Anti-wedge: back on Profiles, the front door opens again.
+        shell.switch_screen("profiles")
         shell.open_safe_import()
         self.assertTrue(dpg.does_item_exist(safe_import.PATH_INPUT))
 
@@ -1401,12 +1425,12 @@ class ModalThreadDeferralTests(_DpgTestCase):
         self._dismiss_landed_front_door(shell)
 
         shell.open_safe_import()  # a reopen: rides the seam
-        shell.switch_screen("home")
+        shell.switch_screen("about")
         self._drain_swap(shell)
 
         self.assertFalse(dpg.does_item_exist(safe_import.FILE_MODAL))
 
-    def test_reopen_lands_when_the_user_stays_on_controller(self) -> None:
+    def test_reopen_lands_when_the_user_stays_on_the_page(self) -> None:
         # Anti-vacuity for the two navigation tests: the same reopen, with no
         # navigation, lands a fresh front door after the frame gap.
         shell = make_shell(settings_service=MagicMock())
@@ -1471,7 +1495,7 @@ class ModalThreadDeferralTests(_DpgTestCase):
         shell.last_controller_snapshot = _snapshot()
         applied: dict = {}
 
-        def fake_apply(snapshot):
+        def fake_apply(snapshot, _replacing=()):
             applied["snapshot"] = snapshot
             return SimpleNamespace(failed=[])
 
@@ -1508,7 +1532,6 @@ class ModalThreadDeferralTests(_DpgTestCase):
             shell._controller_presence_generation,
         )
         shell._record_settings_apply_result = MagicMock()
-        shell._refresh_footer_profile_combo = MagicMock()
         shell.rebuild_current_screen = MagicMock()
 
         with dpg.window(tag="apply_failure_modal", modal=True):
@@ -1540,7 +1563,7 @@ class ModalThreadDeferralTests(_DpgTestCase):
         shell.last_controller_snapshot = _snapshot()
         applied: dict = {}
 
-        def fake_apply(snapshot):
+        def fake_apply(snapshot, _replacing=()):
             applied["snapshot"] = snapshot
             return SimpleNamespace(failed=[])
 
@@ -1580,10 +1603,12 @@ class ModalThreadDeferralTests(_DpgTestCase):
         shell.last_controller_snapshot = _snapshot()
         applied: dict = {}
 
-        def fake_apply(snapshot):
+        def fake_apply(snapshot, _replacing=()):
             applied["snapshot"] = snapshot
-            return SimpleNamespace(
-                failed=[ApplyFailure("polling", "boom", False)], succeeded=0
+            return ApplyResult(
+                failed=[ApplyFailure("polling", "boom", False)],
+                total_attempted=1,
+                attempted_labels=("polling",),
             )
 
         shell._apply_snapshot_to_controller = MagicMock(side_effect=fake_apply)
@@ -1641,7 +1666,7 @@ class ApplyVerifyTests(_DpgTestCase):
         shell.last_controller_snapshot = _snapshot()
         applied: dict = {}
 
-        def fake_apply(snapshot):
+        def fake_apply(snapshot, _replacing=()):
             applied["snapshot"] = snapshot
             return SimpleNamespace(failed=[])
 
@@ -1675,11 +1700,12 @@ class ApplyVerifyTests(_DpgTestCase):
         shell.last_controller_snapshot = _snapshot()
         applied: dict = {}
 
-        def fake_apply(snapshot):
+        def fake_apply(snapshot, _replacing=()):
             applied["snapshot"] = snapshot
             return SimpleNamespace(
                 failed=[],
                 sensitivity_downgrades=("sens_left",),
+                left_out_curves=("sens_right",),
                 kept_bindings=("START",),
             )
 
@@ -1713,12 +1739,13 @@ class ApplyVerifyTests(_DpgTestCase):
         self.assertEqual(audit.verify_unverifiable, [])
         joined = "\n".join(self._labels(safe_import.RESULT_MODAL))
         self.assertIn(i18n.t("apply.result.sens_8point_downgraded"), joined)
+        self.assertIn(i18n.t("apply.result.sens_curve_left_out"), joined)
         self.assertIn("Left as they are: Start.", joined)
 
     def test_matching_final_read_supersedes_inconclusive_verified_write(self) -> None:
         shell, applied = self._apply_shell()
 
-        def fake_apply(snapshot):
+        def fake_apply(snapshot, _replacing=()):
             applied["snapshot"] = snapshot
             return ApplyResult(
                 total_attempted=1, succeeded=1, unverified_writes=("step_size",),
@@ -1740,6 +1767,10 @@ class ApplyVerifyTests(_DpgTestCase):
         self.assertEqual(audit.verify_unverifiable, [])
         joined = "\n".join(self._labels(safe_import.RESULT_MODAL))
         self.assertNotIn(i18n.t("apply.result.write_unverified"), joined)
+        # The footer doesn't say otherwise.
+        said = str(shell.device_service.record_apply_result.call_args.args[1])
+        self.assertIn("Saved profile:", said)
+        self.assertNotIn(i18n.t("apply.result.write_unverified"), said)
 
     def test_final_read_keeps_only_unmatched_lighting_disclosure(self) -> None:
         lighting = LightingSettings(
@@ -1752,7 +1783,7 @@ class ApplyVerifyTests(_DpgTestCase):
             lighting_zones={LightingZone.HOME: lighting},
         )
 
-        def fake_apply(snapshot):
+        def fake_apply(snapshot, _replacing=()):
             applied["snapshot"] = snapshot
             return ApplyResult(
                 total_attempted=2,
@@ -1839,6 +1870,7 @@ class ApplyVerifyTests(_DpgTestCase):
         # An edit after the import sends whole groups of values, so it must not
         # start from what the controller had before.
         shell, applied = self._apply_shell()
+        shell._take_read(_snapshot(), "unknown")
         kept = StickDeadzones(9, 9, 90, 90)  # What was read, not what was asked for.
         shell.restore_point_service.read_current_state_with_provenance = MagicMock(
             side_effect=lambda: (
@@ -1852,16 +1884,19 @@ class ApplyVerifyTests(_DpgTestCase):
             shell.last_controller_snapshot,
             dataclasses.replace(applied["snapshot"], deadzones=kept),
         )
+        self.assertEqual(shell.draft.was("deadzones"), kept)
 
     def test_values_from_before_the_import_are_dropped_without_a_readback(self) -> None:
         shell, _applied = self._apply_shell()
+        shell._take_read(_snapshot(), "unknown")
+        self.assertIsNotNone(shell.draft)
         shell.restore_point_service.read_current_state_with_provenance = MagicMock(
             side_effect=TimeoutError("no answer")
         )
         with patch("zd_app.ui.app_shell.time.sleep"):
             shell.safe_import_apply(apply_to_controller=True)
         self.assertIsNone(shell.last_controller_snapshot)
-        self.assertFalse(shell._step_size_hydrated)
+        self.assertIsNone(shell.draft)
 
     def test_import_that_sends_nothing_does_not_claim_a_write(self) -> None:
         shell, _applied = self._apply_shell()
@@ -1878,10 +1913,51 @@ class ApplyVerifyTests(_DpgTestCase):
         # The save is logged, but not as a write to the controller.
         shell.device_service.record_apply_result.assert_not_called()
 
+    def _said_after_an_import(self, **left_out) -> str:
+        shell, applied = self._apply_shell()
+        shell.device_service = DeviceService()
+
+        def read():
+            # The controller has settings the import doesn't.
+            held = dataclasses.replace(
+                _full_snapshot(),
+                step_size=50,
+                button_bindings={slot: ButtonMapping(0x01, 0x00, 0x10) for slot in ButtonSlot},
+                lighting_zones={
+                    zone: LightingSettings(True, LightingMode.ALWAYS_ON, 50, RgbColor(1, 2, 3))
+                    for zone in LightingZone
+                },
+                back_paddle_bindings={slot: BackPaddleBinding(None) for slot in MacroSlot},
+            )
+            written = {
+                name: {**getattr(held, name), **value} if isinstance(value, dict) else value
+                for name, value in vars(applied["snapshot"]).items()
+                if value
+            }
+            return dataclasses.replace(held, **written, **left_out), {}, {}
+
+        shell.restore_point_service.read_current_state_with_provenance = read
+        with patch("zd_app.ui.app_shell.time.sleep"):
+            shell.safe_import_apply(apply_to_controller=True)
+        said = shell._last_result_text()
+        wrote = render_log_message(shell.device_service.last_apply_result)
+        self.assertTrue(said.startswith(wrote), said)
+        return said
+
+    def test_import_says_what_could_not_be_read_after_it(self) -> None:
+        extra = {slot: BackPaddleBinding(None) for slot in MacroSlot if slot != MacroSlot.LK}
+        said = self._said_after_an_import(trigger_right=None, back_paddle_bindings=extra)
+        self.assertTrue(
+            said.endswith("Read failed for: Right trigger, Extra button LK"), said
+        )
+
+    def test_import_says_nothing_more_if_everything_was_read_after_it(self) -> None:
+        self.assertNotIn("Read failed for:", self._said_after_an_import())
+
     def _swap_after(self, result: ApplyResult):
         shell, _applied = self._apply_shell()
 
-        def swap(_snapshot):
+        def swap(_snapshot, _replacing=()):
             shell._controller_presence_generation += 1
             return result
 
@@ -1935,7 +2011,7 @@ class ApplyVerifyTests(_DpgTestCase):
         self.assertEqual(applied, {})
         self.assertEqual(service.last_apply_result, "the last write")
         self.assertEqual(service.state.last_apply_time, written_at)
-        self.assertEqual(service.state.data_freshness, "write_success")
+        self.assertEqual(service.state.last_write_result, "worked")
         # It's still logged.
         self.assertGreater(len(service.event_log), logged)
 
@@ -1958,15 +2034,17 @@ class ApplyVerifyTests(_DpgTestCase):
     def test_plain_save_that_fails_keeps_the_last_write(self) -> None:
         self._assert_import_keeps_the_last_write(self._save_fails, to_controller=False)
 
-    def test_failed_apply_keeps_legacy_sent_and_skips_readback(self) -> None:
+    def test_failed_apply_is_sent_and_reads_back_only_for_its_details(self) -> None:
         shell = make_shell(settings_service=MagicMock())
+        for getter in ("get_axis_inversion", "get_sensitivity_curves", "get_trigger_settings"):
+            getattr(shell.settings_service, getter).return_value = (None, None)
         shell.last_controller_snapshot = _snapshot()
         failure = ApplyFailure(
             setting_label="deadzones", error="write failed", is_transient=False
         )
         shell._apply_snapshot_to_controller = MagicMock(
-            return_value=SimpleNamespace(
-                failed=[failure], succeeded=0, total_attempted=1, retry_recoveries=0
+            return_value=ApplyResult(
+                failed=[failure], total_attempted=1, attempted_labels=("deadzones",)
             )
         )
         readback = MagicMock()
@@ -1984,7 +2062,9 @@ class ApplyVerifyTests(_DpgTestCase):
         self.assertEqual(audit.verify_mismatched, [])
         self.assertEqual(audit.verify_unverifiable, [])
         readback.assert_not_called()
-        sleep_mock.assert_not_called()
+        sleep_mock.assert_called_once()
+        found = shell._last_apply_result.readback_verification
+        self.assertEqual([field.field_name for field in found.fields if field.write_problem == "failed"][:1], ["vibration"])
 
     def test_failed_apply_shows_only_failure_modal_not_result_modal(self) -> None:
         # A5: on a partial/failed Save + Apply, the per-field failure modal
@@ -2000,8 +2080,8 @@ class ApplyVerifyTests(_DpgTestCase):
             setting_label="deadzones", error="write failed", is_transient=False
         )
         shell._apply_snapshot_to_controller = MagicMock(
-            return_value=SimpleNamespace(
-                failed=[failure], succeeded=0, total_attempted=1, retry_recoveries=0
+            return_value=ApplyResult(
+                failed=[failure], total_attempted=1, attempted_labels=("deadzones",)
             )
         )
         shell.restore_point_service.read_current_state_with_provenance = MagicMock()
@@ -2057,26 +2137,19 @@ class ApplyVerifyTests(_DpgTestCase):
         shell.settings_service.get_all_settings.assert_not_called()
 
 
-class ProfilesTabTests(_DpgTestCase):
+class ProfilesPageTests(_DpgTestCase):
     def test_import_button_opens_safe_import(self) -> None:
         shell = make_shell(settings_service=MagicMock())
         shell.open_safe_import = MagicMock()
-        with dpg.window():
-            with dpg.child_window(tag="content_region"):
-                pass
-            controller.build(shell, "content_region")
-        self.assertTrue(dpg.does_item_exist("controller_profiles_import_button"))
-        dpg.get_item_callback("controller_profiles_import_button")()
+        self._full_ui(shell)
+        found = [
+            item
+            for item in dpg.get_all_items()
+            if dpg.get_item_label(item) == i18n.t("page.profiles.choose")
+        ]
+        self.assertEqual(len(found), 1)
+        dpg.get_item_callback(found[0])()
         shell.open_safe_import.assert_called_once()
-
-    def test_profile_rows_render_no_automation_badge(self) -> None:
-        profile = SimpleNamespace(name="Apex", last_modified_at="2026-05-05T00:00:00Z")
-        shell = make_shell(settings_service=MagicMock(), profiles=[profile])
-        with dpg.window():
-            with dpg.child_window(tag="content_region"):
-                pass
-            controller.build(shell, "content_region")
-        self.assertTrue(dpg.does_item_exist("profile_row_0_badge_no_automation"))
 
 
 class CopyDisciplineTests(unittest.TestCase):
@@ -2152,35 +2225,6 @@ class DeviceSettingsHelpersTests(unittest.TestCase):
             if category is RiskCategory.DEVICE
         }
         self.assertEqual(device_in_map, set(model.DEVICE_SETTING_KEYS))
-
-    def test_has_device_settings_true_when_polling_set(self) -> None:
-        self.assertTrue(model.has_device_settings(_snapshot()))
-
-    def test_has_device_settings_true_when_only_step_size_set(self) -> None:
-        self.assertTrue(model.has_device_settings(_snapshot(polling_rate=None, step_size=80)))
-
-    def test_has_device_settings_false_when_all_device_fields_none(self) -> None:
-        self.assertFalse(
-            model.has_device_settings(_snapshot(polling_rate=None, step_size=None))
-        )
-
-    def test_has_device_settings_false_for_none_snapshot(self) -> None:
-        self.assertFalse(model.has_device_settings(None))
-
-    def test_without_device_settings_clears_polling_and_step_size(self) -> None:
-        original = _snapshot(step_size=120)
-        cleared = model.without_device_settings(original)
-        self.assertIsNone(cleared.polling_rate)
-        self.assertIsNone(cleared.step_size)
-        # Non-Device fields are preserved.
-        self.assertEqual(cleared.deadzones, original.deadzones)
-        self.assertEqual(cleared.button_bindings, original.button_bindings)
-
-    def test_without_device_settings_returns_a_copy(self) -> None:
-        original = _snapshot()
-        _ = model.without_device_settings(original)
-        # Original snapshot is not mutated.
-        self.assertIsNotNone(original.polling_rate)
 
     def test_filtered_snapshot_clears_step_size_with_device(self) -> None:
         # Adding step_size → DEVICE means filtered_snapshot also nulls it when

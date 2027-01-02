@@ -78,10 +78,10 @@ def build(shell, parent: str) -> None:
         # Bound the identity + security content in one max-width card so it
         # reads as an intentional panel rather than left-stranded text in a
         # wide empty field.
-        with card(width=_CONTENT_MAX_WIDTH):
+        with card(width=_CONTENT_MAX_WIDTH, fit=True):
             with dpg.drawlist(width=96, height=96):
-                # Live-deadzone radar mark — the app's signature Live Verify
-                # visual distilled: faint rings + crosshair, one accent ring with
+                # Live-deadzone radar mark — the app's stick picture
+                # distilled: faint rings + crosshair, one accent ring with
                 # the stick vector and blip sitting on it, a light center dot.
                 ring = shell.COLORS["panel_alt"]
                 dpg.draw_line((10, 48), (86, 48), color=ring, thickness=1)
@@ -203,8 +203,7 @@ def _open_license_view(shell) -> None:
     delete+create in one pass, and the resulting modal has a dead Close button
     whose only remaining exit is the X that hides it again.
 
-    The ``getattr`` guard mirrors
-    :func:`zd_app.ui.screens.modules._open_zip_preview`: the mocked suite hands
+    The ``getattr`` guard is there because the mocked suite hands
     screens lightweight fake shells that carry no seam, and the inline branch
     preserves the synchronous contract those paths rely on.
 

@@ -28,7 +28,6 @@ from zd_app.services.trust_self_check import (
 )
 
 
-DEFAULT_HEALTH_REPORT_LIMIT = 3
 DEFAULT_WEAR_LEDGER_DAYS = 90
 FORBIDDEN_OVERCLAIM_PHRASES = (
     "certified",
@@ -189,8 +188,6 @@ def build_share_card(
     device_state: DeviceState | None = None,
     variant: str = "",
     firmware: str = "",
-    last_read_duration_ms: float | None = None,
-    last_write_duration_ms: float | None = None,
     last_apply_result: object | None = None,
     recent_events: Iterable[str] = (),
     diagnostic_bundle_path: str | Path | None = None,
@@ -198,7 +195,6 @@ def build_share_card(
     trust_self_check: TrustSelfCheckResult | None = None,
     compatibility_report: CompatibilityReport | None = None,
     now: datetime | None = None,
-    health_report_limit: int = DEFAULT_HEALTH_REPORT_LIMIT,
     wear_ledger_days: int = DEFAULT_WEAR_LEDGER_DAYS,
 ) -> ShareCard:
     """Assemble the evidence card without networking or device I/O."""
@@ -210,8 +206,6 @@ def build_share_card(
         device_state=device_state,
         variant=variant,
         firmware=firmware,
-        last_read_duration_ms=last_read_duration_ms,
-        last_write_duration_ms=last_write_duration_ms,
         last_apply_result=last_apply_result,
         recent_events=recent_events,
         diagnostic_bundle_path=diagnostic_bundle_path,
@@ -219,13 +213,11 @@ def build_share_card(
     )
     manifest = _preview_manifest(
         diagnostic_bundle_service,
-        health_report_limit=health_report_limit,
         wear_ledger_days=wear_ledger_days,
     )
     signals = _signals(
         diagnostic_bundle_service,
         manifest,
-        health_report_limit=health_report_limit,
         wear_ledger_days=wear_ledger_days,
     )
     return ShareCard(
@@ -240,7 +232,6 @@ def build_share_card(
 def _preview_manifest(
     bundle: DiagnosticBundleService | None,
     *,
-    health_report_limit: int,
     wear_ledger_days: int,
 ) -> DiagnosticBundlePreviewManifest | None:
     if not isinstance(bundle, DiagnosticBundleService):
@@ -248,7 +239,6 @@ def _preview_manifest(
     try:
         return bundle.preview_bundle_manifest(
             include_archived=True,
-            health_report_limit=health_report_limit,
             wear_ledger_days=wear_ledger_days,
         )
     except Exception:  # noqa: BLE001 - share card should degrade, not crash
@@ -259,99 +249,24 @@ def _signals(
     bundle: DiagnosticBundleService | None,
     manifest: DiagnosticBundlePreviewManifest | None,
     *,
-    health_report_limit: int,
     wear_ledger_days: int,
 ) -> tuple[ShareCardSignal, ...]:
     return (
-        *_health_signals(bundle, limit=health_report_limit),
-        _readiness_signal(bundle, wear_ledger_days=wear_ledger_days),
-        _module_signal(manifest, bundle, wear_ledger_days=wear_ledger_days),
+        _module_signal(manifest),
         _wear_signal(bundle, wear_ledger_days=wear_ledger_days),
     )
 
 
-def _health_signals(
-    bundle: DiagnosticBundleService | None,
-    *,
-    limit: int,
-) -> tuple[ShareCardSignal, ...]:
-    if not isinstance(bundle, DiagnosticBundleService):
-        return (
-            ShareCardSignal(
-                label=t("share_card.signal.health"),
-                summary=t("share_card.signal.health.unavailable"),
-            ),
-        )
-    try:
-        files = bundle._list_recent_health_reports(limit=limit)
-    except Exception:  # noqa: BLE001 - defensive, same best-effort posture as bundle
-        files = []
-    if not files:
-        return (
-            ShareCardSignal(
-                label=t("share_card.signal.health"),
-                summary=t("share_card.signal.health.none"),
-            ),
-        )
-
-    signals: list[ShareCardSignal] = []
-    for path in files:
-        try:
-            summary = bundle._summarize_health_report(path)
-        except Exception:  # noqa: BLE001
-            summary = {"filename": path.name, "lines": [t("share_card.signal.health.unreadable")]}
-        filename = _clean(summary.get("filename") or path.name)
-        lines = tuple(_clean(line) for line in summary.get("lines", ()) if _clean(line))
-        signals.append(
-            ShareCardSignal(
-                label=t("share_card.signal.health"),
-                summary=t("share_card.signal.health.report", filename=filename),
-                details=lines,
-            )
-        )
-    return tuple(signals)
-
-
-def _readiness_signal(
-    bundle: DiagnosticBundleService | None,
-    *,
-    wear_ledger_days: int,
-) -> ShareCardSignal:
-    summary = _wear_summary(bundle, wear_ledger_days=wear_ledger_days)
-    verdicts = _string_int_mapping(summary.get("readiness_check_verdicts", {}))
-    if not verdicts:
-        return ShareCardSignal(
-            label=t("share_card.signal.readiness"),
-            summary=t("share_card.signal.readiness.none", days=wear_ledger_days),
-        )
-    return ShareCardSignal(
-        label=t("share_card.signal.readiness"),
-        summary=t("share_card.signal.readiness.summary", days=wear_ledger_days),
-        details=_count_lines(verdicts),
-    )
-
-
-def _module_signal(
-    manifest: DiagnosticBundlePreviewManifest | None,
-    bundle: DiagnosticBundleService | None,
-    *,
-    wear_ledger_days: int,
-) -> ShareCardSignal:
+def _module_signal(manifest: DiagnosticBundlePreviewManifest | None) -> ShareCardSignal:
     module_item = _manifest_item(manifest, "module_passports")
     metadata = module_item.metadata if module_item is not None else {}
-    active_count = _int(metadata.get("active_count"), 0)
-    archived_count = _int(metadata.get("archived_count"), 0)
-    summary = _wear_summary(bundle, wear_ledger_days=wear_ledger_days)
-    verdicts = _string_int_mapping(summary.get("module_characterized_verdicts", {}))
-    details = [
-        t("share_card.signal.modules.active", count=active_count),
-        t("share_card.signal.modules.archived", count=archived_count),
-    ]
-    details.extend(_count_lines(verdicts))
     return ShareCardSignal(
         label=t("share_card.signal.modules"),
-        summary=t("share_card.signal.modules.summary", days=wear_ledger_days),
-        details=tuple(details),
+        summary=t("share_card.signal.modules.summary"),
+        details=tuple(
+            t(f"share_card.signal.modules.{key}", count=metadata.get(f"{name}_count", "?"))
+            for key, name in (("active", "active"), ("archived", "archived"), ("checks", "check"))
+        ),
     )
 
 
@@ -372,9 +287,6 @@ def _wear_signal(
         "profile_apply",
         "rp_capture",
         "rp_restore",
-        "health_report",
-        "readiness_check",
-        "module_characterized",
         "service_note",
         "diagnostic_bundle_generated",
     )
@@ -460,14 +372,6 @@ def _bundle_scope(item: DiagnosticBundlePreviewItem) -> str:
             member_count=item.member_count,
             active_count=_int(metadata.get("active_count"), 0),
             archived_count=_int(metadata.get("archived_count"), 0),
-        )
-    if item.key == "health_reports":
-        return t(
-            "diagnostics.bundle_preview.health_reports.scope",
-            report_count=item.count,
-            member_count=item.member_count,
-            markdown_count=_int(metadata.get("markdown_count"), 0),
-            json_count=_int(metadata.get("json_count"), 0),
         )
     if item.key == "wear_ledger":
         return t(
@@ -620,10 +524,6 @@ def _bundle_posture_markdown(item: ShareCardBundlePosture) -> tuple[str, ...]:
         f"  - {_md(item.scope)}",
         f"  - {_md(t('diagnostics.bundle_preview.privacy_line', posture=item.privacy))}",
     )
-
-
-def _count_lines(counts: Mapping[str, int]) -> tuple[str, ...]:
-    return tuple(f"{_clean(key)}: {count}" for key, count in sorted(counts.items()))
 
 
 def _manifest_item(
@@ -819,7 +719,6 @@ li {
 
 
 __all__ = [
-    "DEFAULT_HEALTH_REPORT_LIMIT",
     "DEFAULT_WEAR_LEDGER_DAYS",
     "FORBIDDEN_OVERCLAIM_PHRASES",
     "ShareCard",

@@ -28,16 +28,16 @@ class LogEntryRenderingTests(unittest.TestCase):
         self.assertEqual(render_log_message("legacy raw entry"), "legacy raw entry")
 
     def test_render_log_entry_includes_timestamp(self) -> None:
-        entry = LogEntry(timestamp="14:00:00", key="apply.profile.success", fmt_args={"name": "Apex Final", "n": 28})
+        entry = LogEntry(timestamp="14:00:00", key="apply.changes.sending", fmt_args={"number": 3})
         rendered = render_log_entry(entry)
         self.assertIn("14:00:00", rendered)
-        self.assertIn("Apex Final", rendered)
+        self.assertIn("Profile 3", rendered)
 
     def test_render_log_message_omits_timestamp(self) -> None:
-        entry = LogEntry(timestamp="14:00:00", key="apply.profile.success", fmt_args={"name": "Apex Final", "n": 28})
+        entry = LogEntry(timestamp="14:00:00", key="apply.changes.sending", fmt_args={"number": 3})
         rendered = render_log_message(entry)
         self.assertNotIn("14:00:00", rendered)
-        self.assertIn("Apex Final", rendered)
+        self.assertIn("Profile 3", rendered)
 
 
 class KeySuffixConventionTests(unittest.TestCase):

@@ -68,13 +68,12 @@ attach.
 Review `zd_wrapper.log` before attaching it to a public Issue (error paths can
 still include profile-derived filenames or exception text). You can also
 generate a path-sanitized **Diagnostic Bundle** from the in-app **Diagnostics**
-screen and attach it alongside — it packages the diagnostic report (module
-passports, recent Health Reports, and a privacy-conservative wear-ledger
-summary) with local paths stripped. The bundle does **not** contain the app
+screen and attach it alongside — it packages the diagnostic report (your stick
+modules with their checks, and a short summary of what the app did) with local paths stripped. The bundle does **not** contain the app
 log, so attach `zd_wrapper.log` separately if you're comfortable sharing it.
 
-> **Local safety records:** The local **Wear Ledger** (`wear_ledger/`, keeps up
-> to 10 rotated archives) and local **Crash Reports** (`crashes/`, keeps up to
+> **Local safety records:** The local record of what the app did (`wear_ledger/`, keeps up
+> to 10 older files) and local **Crash Reports** (`crashes/`, keeps up to
 > 50 reviewed report pairs) are safety and recovery records stored only on your
 > machine — never transmitted anywhere — and remain active even when operational
 > file logging is set to **Off**.

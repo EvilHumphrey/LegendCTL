@@ -11,31 +11,47 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import tempfile
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import dearpygui.dearpygui as dpg
 
-from tests.r2_shell_test_helpers import make_shell
-from tools.diag_dpg_card_clip import (
-    CLIP_THRESHOLD,
-    _clip_kind,
-    _format_card,
-    _seed_services,
-    _walk_cards,
+from tests.r2_shell_test_helpers import empty_snapshot, make_shell
+from tests.test_apply_changes import _MACRO, _PRESSES_A, ZD, start
+from zd_app.i18n import SUPPORTED_LOCALES, set_locale
+from zd_app.models import WrapperProfile
+from zd_app.services.restore_point_service import CaptureSource, RestorePointService
+from zd_app.services.settings_service import (
+    ButtonMapping,
+    ButtonSlot,
+    ControllerButtonTarget,
+    MacroSlot,
 )
-from zd_app.i18n import set_locale
-from zd_app.services.settings_service import ControllerButtonTarget
 from zd_app.services.xinput_poll_service import XInputSnapshot
+from zd_app.storage.restore_point_models import (
+    KIND,
+    SCHEMA_VERSION,
+    DeviceIdentity,
+    IdentityConfidence,
+    RestorePoint,
+    RestorePointCoverage,
+    RestorePointTrigger,
+)
+from zd_app.storage.restore_point_store import RestorePointStore
 from zd_app.ui.fonts import bind_default_font, register_fonts
+from zd_app.ui.pages import frame
+from zd_app.ui.pages.kit import SLIDER_WIDTH
+from zd_app.ui.pages.page import SECTIONS, WITH_SIDES
 
 
 _SETTLE_FRAMES = 45
+_PAGE_SETTLE_FRAMES = 6
 _ANCHOR_SETTLE_FRAMES = 10
 _ANCHOR_DRAIN_FRAMES = 40
 _RECT_SLACK = 3.0
 _ANCESTOR_WALK_LIMIT = 64
 _CHILD_WINDOW_TYPE = "mvAppItemType::mvChildWindow"
+CLIP_THRESHOLD = 0.5  # Less than a pixel more than fits isn't cut off.
+_CONTROLS = ("mvButton", "mvSliderInt", "mvCombo", "mvInputInt", "mvInputText", "mvColorEdit", "mvPlot")
 _TIER_1_SCALES = (1.25, 2.00)
 _TIER_1_SCREEN_VIEWPORTS = ((1180, 760), (1480, 1040))
 
@@ -72,6 +88,8 @@ class MatrixCell:
     def tier(self) -> int:
         """Return the deliberately trimmed PR-gate tier for this cell."""
 
+        if self.font_scale == REAL_SCALE:
+            return 1
         if self.font_scale not in _TIER_1_SCALES:
             return 2
         if self.group == "screens" and (self.width, self.height) not in _TIER_1_SCREEN_VIEWPORTS:
@@ -88,33 +106,35 @@ class MatrixCell:
         print(f"RENDER_MATRIX_CHILD {self.describe(surface)}", flush=True)
 
 
+# The size the app really has, in every language, and then text that needs more room.
+REAL_SCALE = 1.00
+_REAL_SCREEN_VIEWPORTS = ((1180, 760), (1366, 768))
 _SCALES = (1.25, 1.50, 1.75, 2.00)
 _LOCALES = ("en", "zh-CN")
 _SCREEN_VIEWPORTS = ((1180, 760), (1366, 768), (1480, 1040))
 _WIDE_VIEWPORT = (1920, 1040)
 _MODAL_VIEWPORT = (1180, 760)
 
+_SCALES_AND_LOCALES = [(REAL_SCALE, locale) for locale in SUPPORTED_LOCALES] + [
+    (scale, locale) for scale in _SCALES for locale in _LOCALES
+]
+
 SCREEN_CELLS = tuple(
     MatrixCell("screens", scale, locale, width, height)
-    for scale in _SCALES
-    for locale in _LOCALES
-    for width, height in _SCREEN_VIEWPORTS
+    for scale, locale in _SCALES_AND_LOCALES
+    for width, height in (_REAL_SCREEN_VIEWPORTS if scale == REAL_SCALE else _SCREEN_VIEWPORTS)
 )
 WIDE_CELLS = tuple(
-    MatrixCell("wide", scale, locale, *_WIDE_VIEWPORT)
-    for scale in _SCALES
-    for locale in _LOCALES
+    MatrixCell("wide", scale, locale, *_WIDE_VIEWPORT) for scale, locale in _SCALES_AND_LOCALES
 )
 MODAL_CELLS = tuple(
-    MatrixCell("modals", scale, locale, *_MODAL_VIEWPORT)
-    for scale in _SCALES
-    for locale in _LOCALES
+    MatrixCell("modals", scale, locale, *_MODAL_VIEWPORT) for scale, locale in _SCALES_AND_LOCALES
 )
 ALL_CELLS = SCREEN_CELLS + WIDE_CELLS + MODAL_CELLS
 
 
 class _StaticXInputService:
-    """A no-thread, realistic live-input source for the rendered Live Verify UI."""
+    """A no-thread, live-input source for the rendered Live Input page."""
 
     def __init__(self) -> None:
         self._snapshot = XInputSnapshot(
@@ -165,7 +185,6 @@ def boot_cell(cell: MatrixCell, *, title: str):
     shell = make_shell(settings_service=MagicMock())
     shell._xinput_poll_service = _StaticXInputService()
     shell.settings.language = cell.locale
-    shell.settings.setup_drawer_dismissed = True
     shell.settings_service.last_read_skipped_fields = 0
     set_locale(cell.locale)
     dpg.create_context()
@@ -189,6 +208,7 @@ def boot_cell(cell: MatrixCell, *, title: str):
         render_frames(_SETTLE_FRAMES)
         shell._resize_shell_layout()
         render_frames(_SETTLE_FRAMES)
+        shell._dpg_context_ready = True
         _seed_services(shell, Path(tempdir.name))
         yield shell, Path(tempdir.name)
     finally:
@@ -200,7 +220,188 @@ def boot_cell(cell: MatrixCell, *, title: str):
 
 def switch_and_settle(shell, screen: str) -> None:
     shell.switch_screen(screen)
-    render_frames(_SETTLE_FRAMES)
+    for _ in range(2):  # Like the running app, which only then knows how high the bar is.
+        shell.refresh_shell()
+        render_frames(_PAGE_SETTLE_FRAMES)
+
+
+# -- what's there to show -----------------------------------------------------
+
+
+def _seed_services(shell, temp_root: Path) -> None:
+    """A controller that was read, with one change to apply, and ten restore points."""
+
+    device = shell.device_service
+    device.format_firmware_version.return_value = "1.18"
+    device.format_battery_level.return_value = "85%"
+    device.says_a_write_went_wrong = True  # Then the Apply bar has a second line.
+    state = device.state
+    state.product_name = "ZD Ultimate Legend"
+    state.device_class = ZD
+    state.connection_state = "connected"
+    state.sync_status = "Ready"
+    state.connection_mode = "USB"
+    state.last_read_time = "2026-05-26T18:42:00"
+    device.recent_events.side_effect = lambda limit=8: [
+        "2026-05-26 18:42  Read controller state (USB, 8 fields)",
+        "2026-05-26 18:40  Applied racing profile (12 fields written)",
+        "2026-05-26 18:35  Captured restore point before firmware update",
+        "2026-05-26 18:30  Profile apply: 1 setting could not be confirmed",
+    ][:limit]
+    shell.wrapper_profile_store.list_profiles.return_value = [
+        _saved_profile("Apex"), _saved_profile("Racing with long trigger pulls")
+    ]
+    shell._take_read(
+        start(
+            back_paddle_bindings={
+                **dict.fromkeys(MacroSlot, _PRESSES_A), MacroSlot.M1: _MACRO,
+            }
+        ),
+        state.stable_identifier,
+    )
+    shell.draft.put(
+        "button_bindings", ButtonMapping.controller_button(ControllerButtonTarget.B), ButtonSlot.A
+    )
+    shell.restore_point_service = _restore_points(temp_root)
+
+
+def _saved_profile(name: str) -> WrapperProfile:
+    when = "2026-05-26T18:42:00+00:00"
+    return WrapperProfile(name, start(), created_at=when, last_modified_at=when)
+
+
+def _restore_points(temp_root: Path) -> RestorePointService:
+    store = RestorePointStore(str(temp_root / "restore_points"))
+    for number, title in enumerate((
+        "Before Safe Import — 2026-05-24 19:03",
+        "Manual backup — tuned deadzones",
+        "Post-firmware update 1.18",
+        "Before macro remapping session",
+        "Stock configuration baseline",
+        "Pre-sensitivity adjustment",
+        "Racing pad profile locked in",
+        "After module swap (left K-Silver)",
+        "Backup before trigger calibration",
+        "Clean slate",
+    )):
+        day = 20 + number
+        store.save(
+            RestorePoint(
+                schema_version=SCHEMA_VERSION,
+                kind=KIND,
+                id=f"rp_202605{day}_120000_{number:06x}",
+                created_at=f"2026-05-{day}T12:00:00Z",
+                app_version="2.0.0",
+                app_build_commit=None,
+                title=title,
+                trigger=RestorePointTrigger(type="manual", source_label="User", reason="test"),
+                device_identity=DeviceIdentity(
+                    vid="413D",
+                    pid="2104",
+                    product_string="ZD Ultimate Legend",
+                    firmware_version="1.18",
+                    identity_confidence=IdentityConfidence.READABLE,
+                ),
+                snapshot=empty_snapshot(),
+                coverage=RestorePointCoverage(
+                    captured_supported_count=8,
+                    total_supported_count=13,
+                    capture_source=CaptureSource.FRESH_READ,
+                    fields={},
+                ),
+                last_restore_attempt=None,
+            )
+        )
+    return RestorePointService(
+        store=store,
+        settings_service=MagicMock(),
+        apply_coordinator=MagicMock(),
+        app_version="2.0.0",
+        app_build_commit="test",
+    )
+
+
+# -- what's cut off -----------------------------------------------------------
+
+
+def _items(root) -> list[int]:
+    found = []
+    for item in dpg.get_item_children(root, 1) or []:
+        found += [item, *_items(item)]
+    return found
+
+
+def _is(item, *kinds: str) -> bool:
+    return dpg.get_item_type(item).removeprefix("mvAppItemType::") in kinds
+
+
+def _can_be_used(item) -> bool:
+    """It's a control, and neither it nor anything it's in is hidden."""
+
+    if not _is(item, *_CONTROLS):
+        return False
+    while item:
+        if not dpg.get_item_configuration(item)["show"]:
+            return False
+        item = dpg.get_item_parent(item)
+    return True
+
+
+def _overflow(window) -> tuple[float, float]:
+    return float(dpg.get_x_scroll_max(window)), float(dpg.get_y_scroll_max(window))
+
+
+def _meant_to_scroll(window) -> bool:
+    """It fills what's left of the page, and then its content scrolls."""
+
+    config = dpg.get_item_configuration(window)
+    return bool(config["autosize_y"]) or config["height"] < 0
+
+
+def _scrolling_windows(root) -> list[int]:
+    return [
+        item
+        for item in _items(root)
+        if _is(item, "mvChildWindow")
+        and max(_overflow(item)) > CLIP_THRESHOLD
+        and not _is_a_drawn_slider(item)
+        and not _is_rounding(item)
+    ]
+
+
+def _is_a_drawn_slider(window) -> bool:
+    """What's seen of it is drawn and has its own size. The invisible slider over it is higher."""
+
+    return dpg.get_item_configuration(window)["width"] == SLIDER_WIDTH and any(
+        _is(item, "mvSliderInt") for item in _items(window)
+    )
+
+
+def _is_rounding(window) -> bool:
+    """Wrapped text can be measured a pixel wider than where it was wrapped."""
+
+    wide, high = _overflow(window)
+    if high > CLIP_THRESHOLD or wide > 1:
+        return False
+    edge = _rendered_size(window)[0]
+    rects = [(item, _content_rect_in_surface(item, window)) for item in _items(window)]
+    too_wide = [item for item, rect in rects if rect and rect[2] > edge]
+    return bool(too_wide) and all(
+        _is(item, "mvText") and dpg.get_item_configuration(item)["wrap"] >= 0 for item in too_wide
+    )
+
+
+def _describe(window) -> str:
+    texts = [dpg.get_value(item) for item in _items(window) if _is(item, "mvText")]
+    config = dpg.get_item_configuration(window)
+    return (
+        f"tag={dpg.get_item_alias(window) or window} overflow={_overflow(window)} "
+        f"size={config['width']}x{config['height']} rect={_rendered_size(window)} "
+        f"text={' | '.join(text[:48] for text in texts[:2] if text)}"
+    )
+
+
+# -- where things are ---------------------------------------------------------
 
 
 def _item_pos(item) -> tuple[float, float] | None:
@@ -320,7 +521,8 @@ def _nearest_scroll_surface(item, fallback):
         if not parent:
             break
         try:
-            if float(dpg.get_y_scroll_max(parent)) > CLIP_THRESHOLD:
+            # A table has a scroll figure too, but no size when it doesn't scroll itself.
+            if _rendered_size(parent) and float(dpg.get_y_scroll_max(parent)) > CLIP_THRESHOLD:
                 return parent
         except Exception:
             pass
@@ -328,7 +530,7 @@ def _nearest_scroll_surface(item, fallback):
     return fallback
 
 
-def assert_item_reachable(testcase, tag: str, fallback_surface, *, case: MatrixCell, surface: str) -> None:
+def assert_item_reachable(testcase, tag: int | str, fallback_surface, *, case: MatrixCell, surface: str) -> None:
     prefix = case.describe(surface)
     testcase.assertTrue(dpg.does_item_exist(tag), f"{prefix}: required item missing: {tag}")
     testcase.assertTrue(_has_rendered_rect(tag), f"{prefix}: required item never rendered: {tag}")
@@ -378,11 +580,59 @@ def assert_item_reachable(testcase, tag: str, fallback_surface, *, case: MatrixC
 def assert_no_hidden_card_overflow(testcase, root: str, *, case: MatrixCell, surface: str) -> None:
     prefix = case.describe(surface)
     testcase.assertTrue(dpg.does_item_exist(root), f"{prefix}: screen root missing: {root}")
-    cards = _walk_cards(dpg, root)
-    clipped = [card for card in cards if _clip_kind(card) == "real"]
+    clipped = [window for window in _scrolling_windows(root) if not _meant_to_scroll(window)]
     if clipped:
-        details = "\n".join(_format_card(card) for card in clipped)
+        details = "\n".join(_describe(window) for window in clipped)
         testcase.fail(f"{prefix}: hidden child-card overflow detected:\n{details}")
+
+
+def assert_page_fits(testcase, root: str, *, case: MatrixCell, surface: str) -> None:
+    """Nothing on it is cut off, and scrolling down brings every control into view."""
+
+    prefix = case.describe(surface)
+    assert_no_hidden_card_overflow(testcase, root, case=case, surface=surface)
+    unseen = [item for item in _items(root) if _can_be_used(item)]
+    testcase.assertTrue(unseen, f"{prefix}: there is nothing to use on it")
+    bottom, y = float(dpg.get_y_scroll_max(root)), 0.0
+    while True:
+        dpg.set_y_scroll(root, y)
+        render_frames(3)
+        seen = [item for item in unseen if dpg.get_item_state(item).get("visible")]
+        for item in seen:
+            testcase.assertTrue(
+                _fits_horizontally(item, root), f"{prefix}: cut off at the side: {_name(item)}"
+            )
+        unseen = [item for item in unseen if item not in seen]
+        if y >= bottom:
+            break
+        y = min(bottom, y + _rendered_size(root)[1] / 2)
+    testcase.assertEqual(
+        [_name(item) for item in unseen], [], f"{prefix}: scrolling doesn't bring these into view"
+    )
+
+
+def _name(item) -> str:
+    return f"{dpg.get_item_type(item)} {dpg.get_item_alias(item) or dpg.get_item_label(item)}"
+
+
+def assert_every_controller_page_fits(testcase, shell, *, case: MatrixCell) -> None:
+    # The cards on Profiles have a fixed size, so they only fit text of the real size.
+    for section in SECTIONS if case.font_scale == REAL_SCALE else SECTIONS[1:]:
+        for side in ("left", "right") if section in WITH_SIDES else ("left",):
+            surface = f"{section} {side}" if section in WITH_SIDES else section
+            case.announce(surface)
+            shell.side = side
+            switch_and_settle(shell, section)
+            assert_page_fits(testcase, "page_scroll", case=case, surface=surface)
+            for tag in ("hero_title", *([frame.PROFILE_TAG] if section != "profiles" else [])):
+                assert_item_reachable(testcase, tag, frame.HERO_TAG, case=case, surface=surface)
+            for tag in (frame.NOTE_TAG, frame.DISCARD_TAG, frame.APPLY_TAG):
+                assert_item_reachable(testcase, tag, frame.BAR_TAG, case=case, surface=surface)
+            bar_top, bar_height = _item_pos(frame.BAR_TAG)[1], _rendered_size(frame.BAR_TAG)[1]
+            testcase.assertLessEqual(
+                bar_top + bar_height, dpg.get_viewport_client_height(),
+                f"{case.describe(surface)}: the Apply bar is cut off at the bottom",
+            )
 
 
 def assert_diagnostics_anchor(testcase, shell, *, case: MatrixCell) -> None:
@@ -433,43 +683,6 @@ def assert_diagnostics_anchor(testcase, shell, *, case: MatrixCell) -> None:
     assert_no_hidden_card_overflow(testcase, "diagnostics_root", case=case, surface=surface)
 
 
-def prepare_live_verify(shell) -> None:
-    from zd_app.ui import screens
-    from zd_app.ui.screens import live_verify
-
-    switch_and_settle(shell, "live_verify")
-    live_verify._select_control(shell, ControllerButtonTarget.A)
-    render_frames(8)
-
-
-def assert_live_verify_surface(testcase, *, case: MatrixCell, require_wide: bool) -> None:
-    from zd_app.ui.screens import live_verify
-
-    surface = "Live Verify Inspector"
-    case.announce(surface)
-    root = live_verify.LIVE_VERIFY_ROOT_TAG
-    assert_no_hidden_card_overflow(testcase, root, case=case, surface=surface)
-    assert_item_reachable(
-        testcase,
-        live_verify.LIVE_VERIFY_INSPECTOR_EXPLANATION_TAG,
-        root,
-        case=case,
-        surface=surface,
-    )
-    assert_item_reachable(
-        testcase,
-        live_verify.LIVE_VERIFY_INSPECTOR_EDIT_TAG,
-        root,
-        case=case,
-        surface=surface,
-    )
-    if require_wide:
-        testcase.assertTrue(
-            dpg.does_item_exist("live_verify_wide_layout"),
-            f"{case.describe(surface)}: 1920-wide sentinel did not enter its wide layout",
-        )
-
-
 def assert_restore_points_scroll_discipline(testcase, *, case: MatrixCell) -> None:
     from zd_app.ui.screens import restore_points
 
@@ -482,15 +695,10 @@ def assert_restore_points_scroll_discipline(testcase, *, case: MatrixCell) -> No
         f"{case.describe(surface)}: seeded list table did not render",
     )
     testcase.assertTrue(
-        dpg.does_item_exist(restore_points.TAG_LIST_FOOTER_CAVEAT),
-        f"{case.describe(surface)}: footer caveat did not render",
+        dpg.does_item_exist(restore_points.TAG_LIST_CAVEAT),
+        f"{case.describe(surface)}: caveat did not render",
     )
-    cards = _walk_cards(dpg, root)
-    intentional_scrolls = [
-        card
-        for card in cards
-        if _clip_kind(card) == "intentional" and card.get("y_scroll_max", 0.0) > CLIP_THRESHOLD
-    ]
+    intentional_scrolls = [window for window in _scrolling_windows(root) if _meant_to_scroll(window)]
     root_scrolls = float(dpg.get_y_scroll_max(root)) > CLIP_THRESHOLD
     testcase.assertLessEqual(
         len(intentional_scrolls) + int(root_scrolls),
@@ -499,7 +707,7 @@ def assert_restore_points_scroll_discipline(testcase, *, case: MatrixCell) -> No
     )
     assert_item_reachable(
         testcase,
-        restore_points.TAG_LIST_FOOTER_CAVEAT,
+        restore_points.TAG_LIST_CAVEAT,
         root,
         case=case,
         surface=surface,
@@ -552,14 +760,3 @@ def install_crash_review_fixture(shell, temp_root: Path) -> None:
     shell.settings_store.path = temp_root / "settings.json"
     shell.settings_store.save = MagicMock()
     shell._dpg_context_ready = True
-
-
-def make_profile_delete_store() -> object:
-    class _Store:
-        def __init__(self) -> None:
-            self._profiles = [SimpleNamespace(name="Font Pressure Matrix Profile")]
-
-        def list_profiles(self):
-            return list(self._profiles)
-
-    return _Store()

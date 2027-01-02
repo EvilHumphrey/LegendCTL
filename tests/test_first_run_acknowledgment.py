@@ -15,6 +15,7 @@ while the render loop is up.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import unittest
 from pathlib import Path
@@ -23,11 +24,13 @@ from unittest import mock
 import dearpygui.dearpygui as dpg
 
 from tests.r2_shell_test_helpers import make_shell
+from tests.test_apply_changes import _STRONG, Controller, WindowCase, start
 from zd_app import i18n
 from zd_app.i18n import t
 from zd_app.models import AppSettings
-from zd_app.services.device_service import DeviceService
+from zd_app.services.device_service import render_log_message
 from zd_app.ui import trust_front_door
+from zd_app.ui.pages import frame
 from zd_app.ui.screens.restore_points import RestorePointsScreenState
 
 
@@ -67,7 +70,7 @@ _REVISED_COPY = {
     "en": {
         "first_run.intro": "LegendCTL is an unofficial, community-made tool for the ZD Ultimate Legend controller.",
         "first_run.fact.reads": "Reads controller state locally on this PC.",
-        "first_run.fact.writes": "Writes controller settings only when you act — using Apply, or live controls it labels as writing immediately.",
+        "first_run.fact.writes": "Writes controller settings only when you act, for example with Apply or Restore.",
         "first_run.pending_write_blocked": "Accept the first-run notice before changing controller settings. Reading and verifying stay open.",
         "first_run.fact.telemetry": "No telemetry. Source code and diagnostics are available.",
         "first_run.verify_link": "How to verify this",
@@ -75,7 +78,7 @@ _REVISED_COPY = {
     "zh-CN": {
         "first_run.intro": "LegendCTL 是一款非官方的、由社区制作的 ZD Ultimate Legend 手柄工具。",
         "first_run.fact.reads": "仅在本机读取手柄状态。",
-        "first_run.fact.writes": "仅在你操作时才写入手柄设置——通过“应用”，或标注为即时写入的实时控件。",
+        "first_run.fact.writes": "仅在你操作时才写入手柄设置，例如点击“应用”或“还原”。",
         "first_run.pending_write_blocked": "更改手柄设置前请先接受首次运行须知。读取与验证功能不受影响。",
         "first_run.fact.telemetry": "不收集任何遥测数据；源代码与诊断功能均可查验。",
         "first_run.verify_link": "如何验证这些说法",
@@ -128,7 +131,7 @@ class FirstRunGateLogicTests(unittest.TestCase):
             shell._dpg_context_ready = True
             shell._show_first_run_acknowledgment_modal_if_needed()
 
-            with mock.patch("dearpygui.dearpygui.stop_dearpygui") as stop:
+            with mock.patch("zd_app.ui.app_shell.dpg.stop_dearpygui") as stop:
                 dpg.get_item_configuration(_ACCEPT)["callback"]()
 
             self.assertTrue(shell.settings.first_run_acknowledged)
@@ -147,7 +150,7 @@ class FirstRunGateLogicTests(unittest.TestCase):
             shell._dpg_context_ready = True
             shell._show_first_run_acknowledgment_modal_if_needed()
 
-            with mock.patch("dearpygui.dearpygui.stop_dearpygui") as stop:
+            with mock.patch("zd_app.ui.app_shell.dpg.stop_dearpygui") as stop:
                 dpg.get_item_configuration(_DECLINE)["callback"]()
 
             self.assertFalse(shell.settings.first_run_acknowledged)
@@ -167,7 +170,7 @@ class FirstRunGateLogicTests(unittest.TestCase):
 
             on_close = dpg.get_item_configuration(_MODAL)["on_close"]
             self.assertTrue(callable(on_close), "on_close handler must be set on the gate modal")
-            with mock.patch("dearpygui.dearpygui.stop_dearpygui") as stop:
+            with mock.patch("zd_app.ui.app_shell.dpg.stop_dearpygui") as stop:
                 on_close()
 
             self.assertFalse(shell.settings.first_run_acknowledged)
@@ -187,7 +190,7 @@ class FirstRunGateLogicTests(unittest.TestCase):
             shell = make_shell(settings=settings)
             shell._dpg_context_ready = True
             shell._show_first_run_acknowledgment_modal_if_needed()
-            with mock.patch("dearpygui.dearpygui.stop_dearpygui"):
+            with mock.patch("zd_app.ui.app_shell.dpg.stop_dearpygui"):
                 dpg.get_item_configuration(_ACCEPT)["callback"]()
             self.assertTrue(settings.first_run_acknowledged)
 
@@ -239,172 +242,102 @@ class FirstRunGateLogicTests(unittest.TestCase):
         finally:
             dpg.destroy_context()
 
-    def test_verify_blocks_live_write_until_acceptance(self) -> None:
-        dpg.create_context()
-        try:
-            shell = make_shell(
-                settings_service=mock.MagicMock(),
-                settings=AppSettings(first_run_acknowledged=False),
-            )
-            shell._dpg_context_ready = True
-            shell.switch_screen = mock.MagicMock()
-            shell._hid_available_or_refuse = mock.MagicMock(return_value=True)
-            shell._step_size_hydrated = True
-            shell._manual_device_write_gate = mock.MagicMock(return_value=(True, False))
-            shell._do_write_step_size = mock.MagicMock()
-            shell._show_first_run_acknowledgment_modal_if_needed()
 
-            dpg.get_item_configuration(_VERIFY)["callback"]()
-            self.assertTrue(shell._consent_pending_verify)
-            self.assertFalse(dpg.does_item_exist(_MODAL))
+class ConsentPendingTests(WindowCase):
+    """After "How to verify this" the app is open, but nothing is written before Accept.
 
-            self.assertIsNone(shell.apply_step_size(150))
-            shell._do_write_step_size.assert_not_called()
-            shell.device_service.record_apply_result.assert_called_once_with(
-                False,
-                t("first_run.pending_write_blocked"),
-            )
-            self.assertTrue(dpg.does_item_exist(_MODAL))
-
-            dpg.get_item_configuration(_ACCEPT)["callback"]()
-            self.assertFalse(shell._consent_pending_verify)
-            shell.apply_step_size(150)
-            shell._do_write_step_size.assert_called_once_with(
-                150,
-                no_restore_point=False,
-            )
-        finally:
-            dpg.destroy_context()
-
-
-class ConsentRefusalWithdrawnOnAcceptTests(unittest.TestCase):
-    """Accept takes down the "accept the first-run notice" refusal.
-
-    The refusal is recorded as the durable apply receipt, which the footer
-    falls back to whenever the transient banner is down, so without a
-    withdrawal it outlives the consent it asks for (installed-build smoke of
-    public 25ba935, check (c)).
-
-    The baseline is the real first-run one: no write can land before consent,
-    so the receipt, apply time and write duration are all unset, and the
-    startup auto-read has left the data fresh.
+    What Apply says about that is gone after Accept, as it isn't true any more.
     """
 
     def setUp(self) -> None:
-        i18n.set_locale("en")
-        dpg.create_context()
-        self.shell = make_shell(
-            settings_service=mock.MagicMock(),
-            settings=AppSettings(first_run_acknowledged=False),
-        )
-        shell = self.shell
-        # Record receipts the way DeviceService does, so the fields the footer
-        # and the compatibility report read actually change.
-        service = shell.device_service
-        service.record_apply_result.side_effect = (
-            lambda success, message: DeviceService.record_apply_result(
-                service, success, message
-            )
-        )
-        state = service.state
-        state.connection_state = "connected"
-        state.sync_status = "Ready"
-        state.data_freshness = "fresh"
-        state.last_read_time = "2026-10-17T00:00:00Z"
-        self.assertIsNone(service.last_apply_result)
-        self.assertIsNone(service.last_write_duration_ms)
-        self.assertIsNone(state.last_apply_time)
-        with dpg.window(tag="footer_test_window"):
-            dpg.add_text(tag="footer_status_text", default_value="")
-            dpg.add_text(tag="settings_v2_status_text", default_value="")
-        shell._dpg_context_ready = True
-        shell.switch_screen = mock.MagicMock()
-        shell._hid_available_or_refuse = mock.MagicMock(return_value=True)
-        shell._step_size_hydrated = True
-        shell._manual_device_write_gate = mock.MagicMock(return_value=(True, False))
-        shell._do_write_step_size = mock.MagicMock()
-        shell._show_first_run_acknowledgment_modal_if_needed()
+        super().setUp()
+        self.controller = Controller(start())
+        self.open_app(self.controller, settings=AppSettings(first_run_acknowledged=False))
+        self.read()
+        self.put(_STRONG)
+        self.capture = self.shell.restore_point_service.capture
+        self.capture.reset_mock()  # The first read saves one, too.
+        self.shell.switch_screen = mock.MagicMock()
+        self.shell._show_first_run_acknowledgment_modal_if_needed()
         dpg.get_item_configuration(_VERIFY)["callback"]()
-
-    def tearDown(self) -> None:
-        dpg.destroy_context()
-        i18n.set_locale("en")
+        self.assertFalse(dpg.does_item_exist(_MODAL))
 
     def _refuse(self) -> str:
         refusal = t("first_run.pending_write_blocked")
-        self.assertIsNone(self.shell.apply_step_size(150))
-        self.assertEqual(self.shell.device_service.last_apply_result, refusal)
-        self.assertIn(refusal, dpg.get_value("footer_status_text"))
+        self.apply()
+        self.assertEqual(self.jobs, [])
+        self.assertEqual(self.said(), refusal)
+        self.assertIn(refusal, self._note())
+        self.assertTrue(dpg.does_item_exist(_MODAL))
         return refusal
 
     def _accept(self) -> None:
         dpg.get_item_configuration(_ACCEPT)["callback"]()
+        self.assertNotIn(t("first_run.pending_write_blocked"), self._note())
 
-    def test_accept_restores_every_field_the_refusal_stamped(self) -> None:
+    def _note(self) -> str:
+        frame.refresh_bar(self.shell)
+        return dpg.get_value(frame.NOTE_TAG)
+
+    def test_nothing_is_sent_before_accept_and_the_changes_stay(self) -> None:
+        changes = self.changes()
         self._refuse()
-        self.assertEqual(self.shell.device_service.last_write_duration_ms, 0.0)
+        self.capture.assert_not_called()
+        self.assertEqual(self.controller.sent, [])
+        self.assertEqual(self.changes(), changes)
         self._accept()
-        service = self.shell.device_service
-        state = service.state
-        self.assertIsNone(service.last_apply_result)
-        self.assertIsNone(service.last_write_duration_ms)
-        self.assertIsNone(state.last_apply_time)
-        self.assertEqual(state.sync_status, "Ready")
-        self.assertEqual(state.data_freshness, "fresh")
+        self.assertFalse(self.shell._consent_pending_verify)
+        self.assertEqual(self.controller.sent, [])
+        self.capture.return_value.snapshot = start()
+        self.apply()
+        self.run_jobs()
+        self.capture.assert_called_once()
+        self.assertEqual(self.controller.sent, [("vibration", _STRONG)])
+
+    def test_a_refusal_leaves_the_last_write_as_it_was(self) -> None:
+        self.device.record_apply_result(True, "Saved.")
+        before = dataclasses.asdict(self.device.state)
+        for _ in range(2):
+            self._refuse()
+            self.assertEqual(self.device.last_apply_result, "Saved.")
+            self.assertEqual(dataclasses.asdict(self.device.state), before)
+        self._accept()
+        self.assertEqual(dataclasses.asdict(self.device.state), before)
         self.assertIsNone(self.shell._apply_status_message)
-        self.assertEqual(dpg.get_value("footer_status_text"), t("apply.idle_ready"))
+        self.assertEqual(self.said(), "Saved.")
 
-    def test_fields_that_moved_after_the_refusal_are_left_alone(self) -> None:
-        self._refuse()
-        state = self.shell.device_service.state
-        state.sync_status = "Connected"
-        state.data_freshness = "stale"
-        self._accept()
-        self.assertIsNone(self.shell.device_service.last_apply_result)
-        self.assertEqual(state.sync_status, "Connected")
-        self.assertEqual(state.data_freshness, "stale")
-
-    def test_repeat_refusal_restores_the_first_receipt_and_current_state(self) -> None:
-        self._refuse()
-        state = self.shell.device_service.state
-        # A replug between the refusals moves sync and freshness on.
-        state.sync_status = "Connected"
-        state.data_freshness = "stale"
+    def test_accept_with_nothing_before_it_says_nothing(self) -> None:
+        before = self._note()
         self._refuse()
         self._accept()
-        service = self.shell.device_service
-        self.assertIsNone(service.last_apply_result)
-        self.assertIsNone(service.last_write_duration_ms)
-        self.assertIsNone(state.last_apply_time)
-        self.assertEqual(state.sync_status, "Connected")
-        self.assertEqual(state.data_freshness, "stale")
-        self.assertEqual(dpg.get_value("footer_status_text"), t("apply.idle_ready"))
+        self.assertIsNone(self.device.last_apply_result)
+        self.assertEqual(self.said(), "")
+        self.assertEqual(self._note(), before)
 
-    def test_back_to_back_refusals_restore_the_pre_refusal_state(self) -> None:
+    def test_accept_brings_back_what_was_said_before(self) -> None:
+        # Also if it's newer than an earlier refusal.
+        self._refuse()
+        self.shell._record_local_result(True, "Saved profile X.")
+        said = self.shell._last_result_about
         self._refuse()
         self._refuse()
         self._accept()
-        state = self.shell.device_service.state
-        self.assertIsNone(self.shell.device_service.last_apply_result)
-        self.assertEqual(state.sync_status, "Ready")
-        self.assertEqual(state.data_freshness, "fresh")
+        self.assertEqual(self.shell._last_result_about, said)
+        self.assertEqual(self.said(), "Saved profile X.")
 
-    def test_a_receipt_between_refusals_is_what_accept_restores(self) -> None:
-        self._refuse()
-        self.shell.device_service.record_apply_result(True, "Saved profile X.")
-        self._refuse()
-        self._accept()
-        service = self.shell.device_service
-        self.assertEqual(service.last_apply_result, "Saved profile X.")
-        self.assertEqual(service.state.sync_status, "Ready")
-        self.assertEqual(service.state.data_freshness, "write_success")
-        self.assertEqual(dpg.get_value("footer_status_text"), "Saved profile X.")
+    def test_a_newer_result_is_left_alone(self) -> None:
+        self._check_a_newer_result(self.shell._record_local_result)
 
-    def test_accept_takes_the_refusal_off_the_settings_status_line(self) -> None:
-        refusal = self._refuse()
-        self.assertIn(refusal, dpg.get_value("settings_v2_status_text"))
+    def test_a_newer_write_is_left_alone(self) -> None:
+        self._check_a_newer_result(self.shell._record_settings_apply_result)
+
+    def _check_a_newer_result(self, record) -> None:
+        self._refuse()
+        record(False, "A newer result.")
+        self.shell._clear_apply_banner()
         self._accept()
-        self.assertEqual(dpg.get_value("settings_v2_status_text"), "")
+        self.assertIn("A newer result.", render_log_message(self.shell._last_result_about[0]))
+        self.assertIn("A newer result.", self.said())
 
     def test_a_newer_banner_and_restore_status_are_left_alone(self) -> None:
         rp_state = self._refused_restore_state("restore_points")
@@ -415,18 +348,6 @@ class ConsentRefusalWithdrawnOnAcceptTests(unittest.TestCase):
         self.assertEqual(self.shell._apply_status_message, "A newer banner.")
         self.assertEqual(rp_state.status_text, "A newer restore status.")
         self.shell.rebuild_current_screen.assert_not_called()
-
-    def test_a_newer_receipt_is_left_alone(self) -> None:
-        self._refuse()
-        self.shell.device_service.record_apply_result(False, "A newer receipt.")
-        self.shell._apply_status_message = None
-        self.shell._apply_status_clear_after = None
-        self._accept()
-        service = self.shell.device_service
-        self.assertEqual(service.last_apply_result, "A newer receipt.")
-        self.assertEqual(service.last_write_duration_ms, 0.0)
-        self.assertEqual(service.state.sync_status, "Apply Failed")
-        self.assertEqual(dpg.get_value("footer_status_text"), "A newer receipt.")
 
     def _refused_restore_state(self, screen: str) -> RestorePointsScreenState:
         rp_state = RestorePointsScreenState()
@@ -446,7 +367,7 @@ class ConsentRefusalWithdrawnOnAcceptTests(unittest.TestCase):
         self.shell.rebuild_current_screen.assert_called_once_with()
 
     def test_restore_status_is_cleared_off_screen_without_a_rebuild(self) -> None:
-        rp_state = self._refused_restore_state("home")
+        rp_state = self._refused_restore_state("profiles")
         self._refuse()
         self._accept()
         self.assertEqual(rp_state.status_text, "")
@@ -464,7 +385,7 @@ class ConsentRefusalWithdrawnOnAcceptTests(unittest.TestCase):
         self.shell.refresh_shell = mock.MagicMock()
         self.shell._show_first_run_acknowledgment_modal_if_needed()
         self._accept()
-        self.assertIsNone(self.shell.device_service.last_apply_result)
+        self.assertIsNone(self.device.last_apply_result)
         self.shell.refresh_shell.assert_not_called()
 
 

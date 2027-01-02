@@ -37,7 +37,6 @@ def open_preview_modal(
     manifest: DiagnosticBundlePreviewManifest,
     *,
     on_export: Callable[[], None],
-    on_cancel: Callable[[], None] | None = None,
     tag: str = PREVIEW_MODAL_TAG,
 ) -> None:
     """Render the pre-export manifest with Export / Cancel actions."""
@@ -63,8 +62,6 @@ def open_preview_modal(
             return
         resolved = True
         close_preview_modal(tag)
-        if on_cancel is not None:
-            on_cancel()
 
     window_kwargs = {
         "tag": tag,
@@ -183,14 +180,6 @@ def _scope_text(item: DiagnosticBundlePreviewItem) -> str:
             "diagnostics.bundle_preview.module_passports.scope",
             active_count=int(metadata.get("active_count", 0)),
             archived_count=int(metadata.get("archived_count", 0)),
-            member_count=item.member_count,
-        )
-    if item.key == "health_reports":
-        return t(
-            "diagnostics.bundle_preview.health_reports.scope",
-            report_count=item.count,
-            markdown_count=int(metadata.get("markdown_count", 0)),
-            json_count=int(metadata.get("json_count", 0)),
             member_count=item.member_count,
         )
     if item.key == "wear_ledger":

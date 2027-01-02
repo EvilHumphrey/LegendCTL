@@ -1,5 +1,28 @@
 # Changelog
 
+## v3.0.0 — 2027-01-01
+
+A new app that looks like the web version, works with all four profiles on the
+controller, and sends nothing until you press Apply. Release notes:
+[v3.0.0](docs/release-notes/RELEASE_NOTES_v3.0.0.md).
+
+- New pages with a picture of the controller, in a dark and a light look.
+- All four profiles on the controller can be looked at, changed and switched to.
+- The extra buttons show what they're set to. Macros and keyboard keys made in the
+  ZD app are shown and kept, and LegendCTL asks before it replaces one.
+- One Apply button sends all changes together, saves a restore point first and reads
+  everything back. It stops if another app changed one of those settings meanwhile.
+- Stick Check measures both sticks and triggers in about a minute. It replaces
+  Health Report, Readiness Check and Modules.
+- Live Input replaces Live Verify. New Controller Guide. Import is on the Profiles page.
+- Loading a saved profile fills in the pages, and Apply sends it.
+- Only one copy of LegendCTL runs at a time.
+- Gone: Home, Controller, Device vs Profile, the old Buttons, Sticks and Triggers
+  pages, the Wear Ledger page and the Developer tab. Their files stay on your PC.
+- Web version: dark and light, changes you hadn't applied can be brought back, and
+  the press and gap times of extra buttons are gone, because they did nothing.
+- Builds use Python 3.14.11 and urllib3 2.8.1.
+
 ## v2.6.8 — 2027-01-01
 
 Six buttons had each other's names, and applying a profile could replace a

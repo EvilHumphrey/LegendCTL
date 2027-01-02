@@ -1,6 +1,6 @@
 """Table-driven forbidden-phrase and claim-boundary tests.
 
-Enforces honesty boundaries across Restore Points and Controller Health Report:
+Enforces honesty boundaries across Restore Points and Stick Check:
 - User-facing i18n strings across all three locales (en, zh-CN, ko)
 - Dataclass field names, enum values, and JSON/Markdown exporter outputs
 - Verbatim presence of the required claim-boundary statements in exports
@@ -10,29 +10,16 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import math
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Iterator
 
-from zd_app.services.health_report import (
-    CLAIM_BOUNDARY_PARAGRAPH as HR_CLAIM_BOUNDARY_PARAGRAPH,
-    DeviceContext,
-    HealthReport,
-    Sample,
-    compute_overall_status,
-    compute_stick_range,
-    compute_stick_rest_noise,
-    compute_trigger_range,
-    to_json,
-    to_json_dict,
-    to_markdown,
+from zd_app.services.diagnostic_bundle import (
+    CLAIM_BOUNDARY_PARAGRAPH as BUNDLE_CLAIM_BOUNDARY_PARAGRAPH,
+    DiagnosticBundleService,
 )
-from zd_app.services.health_report.models import (
-    StickRangeReport,
-    StickRestNoiseReport,
-    TriggerRangeReport,
-)
+from zd_app.services.module_passport import ModulePassportService
 from zd_app.services.restore_points import (
     CLAIM_BOUNDARY_PARAGRAPH as RP_CLAIM_BOUNDARY_PARAGRAPH,
     CLAIM_BOUNDARY_SHORT_UI as RP_CLAIM_BOUNDARY_SHORT_UI,
@@ -72,6 +59,14 @@ from zd_app.storage.restore_point_models import (
     SCHEMA_VERSION,
     restore_point_to_dict,
 )
+from zd_app.storage.stick_check_models import (
+    CheckSettings,
+    Circle,
+    Releases,
+    Rest,
+    StickRecord,
+    Trigger,
+)
 
 LOCALE_DIR = Path("zd_app/i18n/locales")
 LOCALES: tuple[str, ...] = ("en", "zh-CN", "ko")
@@ -101,7 +96,7 @@ RESTORE_POINT_DENIAL_MARKERS: dict[str, str] = {
     "ko": "\ucd9c\uace0 \uc0c1\ud0dc \ubc31\uc5c5\uc774 \uc544\ub2d9\ub2c8\ub2e4",
 }
 
-HEALTH_REPORT_FORBIDDEN_PHRASES: tuple[str, ...] = (
+STICK_CHECK_FORBIDDEN_PHRASES: tuple[str, ...] = (
     "input latency",
     "input lag",
     "latency",
@@ -124,7 +119,7 @@ HEALTH_REPORT_FORBIDDEN_PHRASES: tuple[str, ...] = (
     "defect detected",
 )
 
-HEALTH_REPORT_FORBIDDEN_FIELDS: tuple[str, ...] = (
+STICK_CHECK_FORBIDDEN_FIELDS: tuple[str, ...] = (
     "true_polling_rate",
     "usb_polling_verified",
     "latency_ms",
@@ -145,10 +140,10 @@ I18N_SURFACE_SPECS = (
         "min_keys": 30,
     },
     {
-        "surface": "health_report",
-        "prefix": "health_report.",
-        "nav_key": "nav.health_report",
-        "banned": HEALTH_REPORT_FORBIDDEN_PHRASES,
+        "surface": "stick_check",
+        "prefix": "stick_check.",
+        "nav_key": "nav.stick_check",
+        "banned": STICK_CHECK_FORBIDDEN_PHRASES,
         "denial_keys": frozenset(),
         "denial_markers": {},
         "min_keys": 30,
@@ -164,19 +159,6 @@ def _walk_keys(node: Any) -> Iterator[str]:
     elif isinstance(node, (list, tuple)):
         for item in node:
             yield from _walk_keys(item)
-
-
-def _walk_strings(node: Any) -> Iterator[str]:
-    if isinstance(node, str):
-        yield node
-    elif isinstance(node, dict):
-        for k, v in node.items():
-            if isinstance(k, str):
-                yield k
-            yield from _walk_strings(v)
-    elif isinstance(node, (list, tuple)):
-        for item in node:
-            yield from _walk_strings(item)
 
 
 def _walk_dataclass_fields(cls: type) -> Iterator[str]:
@@ -247,52 +229,14 @@ def _sample_restore_point() -> RestorePoint:
     )
 
 
-def _sample_health_report() -> HealthReport:
-    rest = [
-        Sample(i * 1_000_000, i, (i % 7) - 3, (i % 5) - 2, (i % 11) - 5, (i % 13) - 6, 0, 0)
-        for i in range(600)
-    ]
-    rot = [
-        Sample(
-            (600 + i) * 1_000_000, 600 + i,
-            int(85 * math.cos((i / 640) * 4.0 * math.pi)),
-            int(85 * math.sin((i / 640) * 4.0 * math.pi)),
-            int(85 * math.cos((i / 640) * 4.0 * math.pi)),
-            int(85 * math.sin((i / 640) * 4.0 * math.pi)),
-            0, 0,
-        )
-        for i in range(640)
-    ]
-    trig = [
-        Sample(
-            (1240 + i) * 1_000_000, 1240 + i, 0, 0, 0, 0,
-            int(255 * (i / 60)) if i < 60 else int(255 * (1 - (i - 60) / 60)),
-            int(255 * (i / 60)) if i < 60 else int(255 * (1 - (i - 60) / 60)),
-        )
-        for i in range(120)
-    ]
-    rl = compute_stick_rest_noise(rest, side="left")
-    rr = compute_stick_rest_noise(rest, side="right")
-    gl = compute_stick_range(rot, side="left", center_xy=(rl.median_center_x, rl.median_center_y))
-    gr = compute_stick_range(rot, side="right", center_xy=(rr.median_center_x, rr.median_center_y))
-    tl = compute_trigger_range(trig, side="left")
-    tr = compute_trigger_range(trig, side="right")
-    return HealthReport(
-        app_version="2.0.0",
-        app_build_commit="testhash",
-        generated_at_local="2026-05-22T20:00:00-07:00",
-        device=DeviceContext("ZD Ultimate Legend", 1000, "Apex"),
-        stick_rest_noise=StickRestNoiseReport(left=rl, right=rr),
-        stick_range=StickRangeReport(left=gl, right=gr),
-        trigger_range=TriggerRangeReport(left=tl, right=tr),
-        overall_status=compute_overall_status(
-            left_rest=rl, right_rest=rr, left_range=gl, right_range=gr,
-            left_trigger=tl, right_trigger=tr,
-        ),
-        caveats=(
-            "Movement detected during the rest sample; retest suggested.",
-            "Triggers may not have reached the bottom; retest if results look low.",
-        ),
+def _sample_stick_record() -> StickRecord:
+    return StickRecord(
+        measured_at_utc="2027-01-01T12:00:00Z",
+        rest=Rest(0.1, 0.5, 1.2, False),
+        releases=Releases(8, 0.8, 3.0, False),
+        circle=Circle(2.9, 95.0, 101.0, (1.0,) * 72),
+        trigger=Trigger(0.0, 100.0),
+        settings=CheckSettings(8000, 1, 0, 0),
     )
 
 
@@ -340,8 +284,8 @@ class ClaimBoundaryTests(unittest.TestCase):
             and dataclasses.is_dataclass(getattr(restore_point_models, name))
         ]
         rp_payload = restore_point_to_dict(_sample_restore_point())
-        hr_classes = (HealthReport, StickRestNoiseReport, StickRangeReport, TriggerRangeReport, DeviceContext)
-        hr_payload = to_json_dict(_sample_health_report())
+        check_classes = (StickRecord, Rest, Releases, Circle, Trigger, CheckSettings)
+        check_payload = _sample_stick_record().to_dict()
 
         # Substring-banned Restore Point identifiers: dataclass fields, enum values, JSON keys.
         rp_surfaces = (
@@ -360,41 +304,36 @@ class ClaimBoundaryTests(unittest.TestCase):
                     with self.subTest(surface=surface_name, item=label, token=token):
                         self.assertNotIn(token, lower, f"{surface_name}: {label!r} contains {token!r}")
 
-        # Exact-name-banned Health Report identifiers: dataclass fields & JSON keys.
-        hr_field_names = {name for cls in hr_classes for name in _walk_dataclass_fields(cls)}
-        hr_json_keys = set(_walk_keys(hr_payload))
-        for surface_name, names in (("hr_dataclass_fields", hr_field_names), ("hr_json_keys", hr_json_keys)):
-            for forbidden in HEALTH_REPORT_FORBIDDEN_FIELDS:
+        # Exact-name-banned Stick Check identifiers: dataclass fields & JSON keys.
+        check_field_names = {name for cls in check_classes for name in _walk_dataclass_fields(cls)}
+        check_json_keys = set(_walk_keys(check_payload))
+        for surface_name, names in (
+            ("check_dataclass_fields", check_field_names), ("check_json_keys", check_json_keys),
+        ):
+            for forbidden in STICK_CHECK_FORBIDDEN_FIELDS:
                 with self.subTest(surface=surface_name, forbidden=forbidden):
                     self.assertNotIn(forbidden, names)
         self.assertEqual(
-            {p.lower() for p in HEALTH_REPORT_FORBIDDEN_PHRASES}
-            & {f.lower() for f in HEALTH_REPORT_FORBIDDEN_FIELDS},
+            {p.lower() for p in STICK_CHECK_FORBIDDEN_PHRASES}
+            & {f.lower() for f in STICK_CHECK_FORBIDDEN_FIELDS},
             set(),
         )
 
-    def test_health_report_exporters_forbid_overclaims_and_embed_boundary(self) -> None:
-        report = _sample_health_report()
-        md = to_markdown(report)
-        data = to_json_dict(report)
-        raw_json = to_json(report)
+    def test_exported_stick_checks_forbid_overclaims_and_carry_the_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            modules = ModulePassportService(base_dir=Path(tmp) / "modules")
+            modules.assign("left", "JS13 Pro")
+            modules.append_check("left", _sample_stick_record())
+            markdown = DiagnosticBundleService(
+                base_dir=Path(tmp) / "bundles", module_passport_service=modules
+            ).generate_markdown()
 
-        self.assertIn(HR_CLAIM_BOUNDARY_PARAGRAPH, md)
-        self.assertEqual(data["claim_boundary_paragraph"], HR_CLAIM_BOUNDARY_PARAGRAPH)
-        self.assertIn(HR_CLAIM_BOUNDARY_PARAGRAPH, raw_json)
-
-        md_scannable = md.replace(HR_CLAIM_BOUNDARY_PARAGRAPH, "").lower()
-        for phrase in HEALTH_REPORT_FORBIDDEN_PHRASES:
-            with self.subTest(surface="hr_markdown", phrase=phrase):
-                self.assertNotIn(phrase, md_scannable)
-
-        for text in _walk_strings(data):
-            if text == HR_CLAIM_BOUNDARY_PARAGRAPH:
-                continue
-            lower = text.lower()
-            for phrase in HEALTH_REPORT_FORBIDDEN_PHRASES:
-                with self.subTest(surface="hr_json_values", phrase=phrase, text=text):
-                    self.assertNotIn(phrase, lower)
+        self.assertIn(BUNDLE_CLAIM_BOUNDARY_PARAGRAPH, markdown)
+        self.assertIn("polling 8000 Hz", markdown)
+        scannable = markdown.replace(BUNDLE_CLAIM_BOUNDARY_PARAGRAPH, "").lower()
+        for phrase in STICK_CHECK_FORBIDDEN_PHRASES:
+            with self.subTest(phrase=phrase):
+                self.assertNotIn(phrase, scannable)
 
     def test_restore_point_claim_boundary_constants_and_v2_export(self) -> None:
         self.assertIn("not a factory image", RP_CLAIM_BOUNDARY_PARAGRAPH)

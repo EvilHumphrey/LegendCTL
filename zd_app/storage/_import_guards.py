@@ -1,13 +1,11 @@
 """Shared guards for importing untrusted profile / config JSON.
 
-Imported files are untrusted: the v1 "Import Config" button and the v2 Safe
-Import flow both read a user-chosen path. Reject implausibly large or deeply
+Imported files are untrusted: Safe Import reads a user-chosen path. Reject implausibly large or deeply
 nested files *before* parsing so a hostile file can neither exhaust memory nor
 blow the JSON recursion limit. A real profile is a few KB and ~4 levels deep;
 these are generous ceilings, not tuning knobs.
 
-Single source of truth: both ``profile_store`` (v1) and
-``wrapper_profile_store`` (v2 Safe Import) import these.
+The one place for these: ``wrapper_profile_store`` and the other stores import them.
 """
 
 from __future__ import annotations
@@ -468,7 +466,7 @@ def read_guarded_json(
 
     ``max_bytes`` defaults to ``MAX_IMPORT_BYTES`` — the right ceiling for an
     *untrusted* imported file. A trusted, app-owned, append-only store (e.g. the
-    module passport, which grows one fingerprint per characterization run) can
+    module passport, which grows with every saved Stick Check) can
     legitimately exceed 1 MiB over its lifetime, so those readers pass a higher
     ceiling. The depth guard is not relaxed: deep nesting is pathological for
     every JSON the wrapper reads, trusted or not, and still protects
