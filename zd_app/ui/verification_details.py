@@ -46,9 +46,11 @@ def verification_field_label(field_name: str) -> str:
         item = indexed.group("item")
         if prefix == "lighting_zones":
             item = _translate_or_raw(
-                f"controller.choice.lighting_zone.{item.lower()}",
+                f"controller.choice.lighting_zone.{item.lower().removesuffix('_light')}",
                 item,
             )
+        elif prefix == "button_bindings":
+            item = _translate_or_raw(f"controller.back_paddles.target.{item}", item)
         return t(f"verification_details.field_prefix.{prefix}", item=item)
 
     return _translate_or_raw(f"field.label.{field_name}", field_name)

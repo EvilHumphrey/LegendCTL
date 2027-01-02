@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import unittest
 from dataclasses import replace
+from itertools import cycle
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import MagicMock, patch
 
 from zd_app import i18n
+from zd_app.services.restore_point_service import _COLLECTION_FIELDS, _SCALAR_FIELDS
 from zd_app.services.restore_points import (
     CLAIM_BOUNDARY_PARAGRAPH,
     CLAIM_BOUNDARY_SHORT_UI,
@@ -33,6 +35,7 @@ from zd_app.services.settings_service import (
     LightingMode,
     LightingSettings,
     LightingZone,
+    MacroSlot,
     PollingRate,
     RgbColor,
     SensitivityAnchor,
@@ -817,6 +820,37 @@ class DetailViewTests(unittest.TestCase):
         self.assertIn(screen.TAG_DETAIL_EXPORT_BUTTON, tags)
         self.assertIn(screen.TAG_DETAIL_BACK_BUTTON, tags)
 
+    def test_every_button_and_light_has_a_name(self) -> None:
+        self.addCleanup(i18n.set_locale, i18n.get_locale())
+        for locale in ("en", "zh-CN", "ko"):
+            i18n.set_locale(locale)
+            for field, slots in (
+                ("button_bindings", ButtonSlot),
+                ("back_paddle_bindings", MacroSlot),
+                ("lighting_zones", LightingZone),
+            ):
+                for slot in slots:
+                    name = verification_field_label(f"{field}[{slot.name}]")
+                    self.assertNotRegex(name, r"_|\[", slot)
+
+    def test_every_setting_and_its_state_has_a_name(self) -> None:
+        rp = _rp()
+        one = rp.coverage.fields["motion_settings"]
+        states = {
+            name: replace(one, state=state)
+            for (name, *_), state in zip(_SCALAR_FIELDS + _COLLECTION_FIELDS, cycle(CoverageState))
+        }
+        self.assertGreater(len(states), len(CoverageState))
+        rp = replace(rp, coverage=replace(rp.coverage, fields=states))
+        self.addCleanup(i18n.set_locale, i18n.get_locale())
+        for locale in ("en", "zh-CN", "ko"):
+            i18n.set_locale(locale)
+            ps = self._open_detail(_FakeService(valid=[rp]), rp.id)
+            ps.__exit__(None, None, None)
+            listed = [text for text in ps.text_strings() if text.startswith("  ")]
+            self.assertGreaterEqual(len(listed), 2 * len(states))
+            self.assertEqual([text for text in listed if "_" in text or "[" in text], [])
+
 
 class ConfirmViewTests(unittest.TestCase):
     def _open_confirm(self, service: _FakeService, rp_id: str) -> _PatchedScreen:
@@ -1165,8 +1199,8 @@ class ConfirmViewTests(unittest.TestCase):
         finally:
             ps.__exit__(None, None, None)
         self.assertIn("What this restore will change", all_text)
-        self.assertIn("step_size: 75 → 128", all_text)
-        self.assertIn("polling_rate: 8000 Hz → 1000 Hz", all_text)
+        self.assertIn("Step size: 75 → 128", all_text)
+        self.assertIn("Polling rate: 8000 Hz → 1000 Hz", all_text)
 
     def test_confirm_preview_omits_unchanged_fields(self) -> None:
         """The preview lists only changing fields — unchanged ones are
@@ -1200,16 +1234,16 @@ class ConfirmViewTests(unittest.TestCase):
             all_text = " ".join(ps.text_strings())
         finally:
             ps.__exit__(None, None, None)
-        self.assertIn("step_size: 75 → 128", all_text)
+        self.assertIn("Step size: 75 → 128", all_text)
         # polling_rate is unchanged — must NOT render as a delta line.
         # (It may incidentally appear elsewhere in the modal copy, so the
         # specific check is that the "→" arrow isn't beside it.)
-        self.assertNotIn("polling_rate: ", all_text)
+        self.assertNotIn("Polling rate: ", all_text)
 
     def test_confirm_preview_renders_unreadable_note_when_present(self) -> None:
         """When ``fields_unreadable > 0``, the modal appends a small note
         explaining the device couldn't be read for that many fields —
-        they'll still be restored, but the user won't see the diff.
+        they'll still be restored, so it lists what goes there.
         """
         rp = _rp()
         preview = RestorePreview(
@@ -1242,9 +1276,7 @@ class ConfirmViewTests(unittest.TestCase):
         finally:
             ps.__exit__(None, None, None)
         self.assertIn("1 fields couldn't be read", all_text)
-        # The unreadable field itself is NOT rendered as a delta line —
-        # it has will_change=False and no current_value to compare against.
-        self.assertNotIn("polling_rate: ", all_text)
+        self.assertIn("Polling rate: Couldn't read this → 1000 Hz", all_text)
 
     def test_confirm_preview_renders_no_op_when_nothing_differs(self) -> None:
         """When the live device matches the captured RP exactly, the
@@ -1585,8 +1617,8 @@ class ResultViewTests(unittest.TestCase):
         with patch.object(screen, "card"), patch.object(screen, "dpg") as gui:
             screen._build_will_restore_lists(MagicMock(), rp)
         listed = [call.args[0].strip() for call in gui.add_text.call_args_list]
-        self.assertIn("sensitivity_left_8point", listed)
-        self.assertNotIn("sensitivity_left", listed)
+        self.assertIn("Left stick sensitivity (8-point)", listed)
+        self.assertNotIn("Left stick sensitivity", listed)
 
     def test_result_view_renders_both_apply_disclosures(self) -> None:
         state = screen.RestorePointsScreenState(
@@ -2341,83 +2373,19 @@ class OtherCardHeightClippingTests(unittest.TestCase):
                 f"Expanded skipped card dropped entry rp_bad_{i}.json",
             )
 
-    def test_detail_identity_card_fits_content_no_fixed_height(self) -> None:
+    def test_detail_cards_fit_their_content(self) -> None:
         rp = _rp()
-        service = _FakeService(valid=[rp])
-        state = screen.RestorePointsScreenState(
-            view=screen.VIEW_DETAIL, selected_rp_id=rp.id
-        )
-        shell = _shell_with(service, screen_state=state)
-        with _PatchedScreen(shell) as ps:
+        state = screen.RestorePointsScreenState(view=screen.VIEW_DETAIL, selected_rp_id=rp.id)
+        with _PatchedScreen(_shell_with(_FakeService(valid=[rp]), screen_state=state)) as ps:
             ps.build()
-        # The identity card now FITS its content (auto_resize_y) instead of
-        # pinning the old 160: a real-viewport probe found that 160 still clipped
-        # the lower rows by 38px once a multi-line reason wrapped
-        # (tools/diag_dpg_card_clip.py). It is the only auto_resize_y child here.
-        fit_cards = [
-            kw for kw in ps.child_windows if kw.get("auto_resize_y") is True
-        ]
-        self.assertEqual(
-            len(fit_cards), 1,
-            f"Expected exactly one content-fit (auto_resize_y) identity card; "
-            f"got {fit_cards!r}",
-        )
-        self.assertIsNone(
-            fit_cards[0].get("height"),
-            "Identity card should fit content, not pin a fixed height.",
-        )
-        self.assertFalse(
-            fit_cards[0].get("autosize_y", False),
-            "Identity card must suppress the legacy fill flag.",
-        )
-
-    def test_detail_category_and_will_wont_cards_autosize(self) -> None:
-        rp = _rp()
-        service = _FakeService(valid=[rp])
-        state = screen.RestorePointsScreenState(
-            view=screen.VIEW_DETAIL, selected_rp_id=rp.id
-        )
-        shell = _shell_with(service, screen_state=state)
-        with _PatchedScreen(shell) as ps:
-            ps.build()
-        # ``_coverage()`` returns 6 fields across 4 categories: DEVICE (2),
-        # FEEL (1: deadzones), COSMETIC (2: vibration + lighting, per the
-        # 2026-06-10 category decision), UNSUPPORTED (1) → 4 category cards. Plus a
-        # will-restore card and a wont-restore card = 6 content cards, all
-        # autosizing card() panels. The identity card now fits via auto_resize_y
-        # too, so DETAIL view pins NO fixed card height anymore.
-        sized = [kw.get("height") for kw in ps.child_windows if kw.get("height") is not None]
-        self.assertEqual(
-            sized, [],
-            f"DETAIL view should pin no fixed card heights now — the identity "
-            f"card fits via auto_resize_y and the category / will / wont cards "
-            f"autosize via card(). Got {sized}.",
-        )
-        # card() emits border=True + autosize_y child windows; the screen's
-        # root container is border=False so it is not counted here.
-        autosize_cards = [
-            kw
-            for kw in ps.child_windows
-            if kw.get("height") is None
-            and kw.get("autosize_y")
-            and kw.get("border")
-        ]
-        self.assertEqual(
-            len(autosize_cards), 6,
-            f"Expected 4 category cards + will + wont = 6 autosizing card() "
-            f"panels; got {len(autosize_cards)}: {autosize_cards!r}",
-        )
-        # will/wont keep their intentional fixed width (two side-by-side
-        # columns); the category cards fill the parent (width=-1).
-        fixed_width = sorted(
-            kw.get("width") for kw in autosize_cards if kw.get("width") == 440
-        )
-        self.assertEqual(
-            fixed_width, [440, 440],
-            f"will + wont cards should keep width=440 (real two-column "
-            f"layout); got widths "
-            f"{[kw.get('width') for kw in autosize_cards]!r}",
-        )
+        cards = [kw for kw in ps.child_windows if kw.get("border")]
+        # What it is, 4 categories, and what will and won't be restored.
+        self.assertEqual(len(cards), 7)
+        for card in cards:
+            self.assertTrue(card.get("auto_resize_y"))
+            self.assertFalse(card.get("autosize_y"))
+            self.assertIsNone(card.get("height"))
+        self.assertEqual(sum(card.get("width") == 440 for card in cards), 2)
 
     def test_result_field_details_card_autosizes(self) -> None:
         rp = _rp()

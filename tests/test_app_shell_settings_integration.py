@@ -507,7 +507,7 @@ class SavedProfileTests(_NoWaitTestCase):
         shell = _shell_on(_Controller(_whole_snapshot(button_bindings=bindings)), store)
         shell.save_draft_as("Race")
         self.assertIn("Saved Profile 1 as 'Race'", _newest(shell))
-        self.assertIn("Not in the profile: Up, LT.", _newest(shell))
+        self.assertIn("Not in the profile: D-Pad Up, LT.", _newest(shell))
 
     def test_saving_names_what_was_not_read(self) -> None:
         whole = _whole_snapshot()
