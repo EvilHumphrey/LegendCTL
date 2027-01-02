@@ -120,9 +120,24 @@ class ExtraButtonTests(unittest.TestCase):
                 ]
                 self.assertEqual(set(shown), {slot.name for slot in kept})
 
-    def test_what_only_the_website_can_set_is_listed(self) -> None:
-        result = self._classify({"A": [2, 0, 4]})
-        self.assertIn("snapshot.web_only", result.unknown_fields)
+    def test_a_keyboard_key_or_combo_is_left_out_too(self) -> None:
+        up, right = (str(slot.value) for slot in (ButtonSlot.UP, ButtonSlot.RIGHT))
+        for buttons, listed in (
+            ({up: [2, 0, 4], right: [1, 0x16, 0x11]}, ["buttons.UP", "buttons.RIGHT"]),
+            # A macro isn't even read, so that only says there's something.
+            ({up: [3, 0, 1]}, [None]),
+            ({up: [3, 0, 1], right: [2, 0, 4]}, ["buttons.RIGHT", None]),
+        ):
+            with self.subTest(buttons):
+                result = self._classify(buttons)
+                self.assertEqual(
+                    set(result.unknown_fields) - {"snapshot.web_only.extra_buttons.M4"},
+                    {f"snapshot.web_only.{one}" if one else "snapshot.web_only" for one in listed},
+                )
+                self.assertTrue(all(m.is_plain for m in result.profile.snapshot.button_bindings.values()))
+                self.assertTrue(
+                    {ButtonSlot.UP, ButtonSlot.RIGHT}.isdisjoint(result.profile.snapshot.button_bindings)
+                )
 
 
 class HappyPathClassificationTests(unittest.TestCase):

@@ -677,19 +677,23 @@ class TestButtonBindingPayload(unittest.TestCase):
                 ButtonMapping(target_kind=0x01, target_low=0x00, target_value=0x19),
             )
 
-    def test_unknown_target_kind_raises_not_implemented_before_io(self) -> None:
-        with self.assertRaises(NotImplementedError):
-            build_button_binding_payload(
-                ButtonSlot.A,
-                ButtonMapping(target_kind=0x02, target_low=0x00, target_value=0x10),
-            )
+    def test_combos_and_keyboard_keys_go_out_as_they_were_read(self) -> None:
+        for numbers in ((1, 0x16, 0x11), (2, 0, 4), (2, 0xE0, 6), (2, 0xE0, 0)):
+            with self.subTest(numbers):
+                mapping = ButtonMapping(*numbers)
+                self.assertTrue(mapping.is_writable)
+                self.assertFalse(mapping.is_plain)
+                payload = build_button_binding_payload(ButtonSlot.A, mapping)
+                self.assertEqual(payload[7:12], bytes((ButtonSlot.A.value, *numbers, 0)))
 
-    def test_unknown_target_low_byte_raises_not_implemented_before_io(self) -> None:
-        with self.assertRaises(NotImplementedError):
-            build_button_binding_payload(
-                ButtonSlot.A,
-                ButtonMapping(target_kind=0x01, target_low=0x01, target_value=0x10),
-            )
+    def test_what_cannot_be_put_back_raises_not_implemented_before_io(self) -> None:
+        # A macro, no key, half a combo, an unknown kind, and what's no byte.
+        for numbers in ((3, 0, 1), (2, 0, 0), (1, 0x16, 0), (0, 0, 0), (4, 1, 1), (2, 0, 256), (2, -1, 4)):
+            with self.subTest(numbers):
+                mapping = ButtonMapping(*numbers)
+                self.assertFalse(mapping.is_writable)
+                with self.assertRaises(NotImplementedError):
+                    build_button_binding_payload(ButtonSlot.A, mapping)
 
     def test_set_button_binding_rejects_unknown_mapping_before_win32(self) -> None:
         rec = _Recorder()
@@ -3341,23 +3345,31 @@ class TestGetButtonBinding(unittest.TestCase):
         read_calls = sum(1 for event in rec.events if event[0] == "read_file")
         self.assertEqual(read_calls, 2 * BUTTON_BINDING_READ_ATTEMPTS)
 
-    def test_get_button_binding_unknown_controller_target_returns_none(self) -> None:
-        # 0xFF is not a known ControllerButtonTarget. A genuinely-unknown target
-        # is retried within budget (a garbled partial read can fabricate one)
-        # but must still resolve to None -- it must not loop forever.
-        unknown = _make_read_response(
-            category=CATEGORY_BUTTON_BINDING,
-            payload=bytes([ButtonSlot.A.value, 0x01, 0x00, 0xFF]),
-        )
-        rec = _Recorder(read_results=[unknown] * BUTTON_BINDING_READ_ATTEMPTS)
-        service = _make_service(rec)
-
-        with self.assertLogs("zd_app.services.settings_service", level="WARNING") as logs:
-            self.assertIsNone(service.get_button_binding(ButtonSlot.A))
-
-        self.assertIn("unknown controller-button target: 0xff", "\n".join(logs.output))
-        read_calls = sum(1 for event in rec.events if event[0] == "read_file")
-        self.assertEqual(read_calls, BUTTON_BINDING_READ_ATTEMPTS)
+    def test_a_code_it_cannot_set_counts_only_if_every_read_says_the_same(self) -> None:
+        # 1 to 8 are stick directions. A garbled read can fabricate one.
+        for codes, found in (
+            ((1, 1, 1), 1), ((0, 0, 0), 0), ((0xFF, 0xFF, 0xFF), 0xFF),
+            ((1, 2, 1), None), ((0xFF, 1, 1), None),
+        ):
+            with self.subTest(codes):
+                rec = _Recorder(read_results=[
+                    _make_read_response(
+                        category=CATEGORY_BUTTON_BINDING,
+                        payload=bytes([ButtonSlot.A.value, 0x01, 0x00, code]),
+                    )
+                    for code in codes
+                ])
+                service = _make_service(rec)
+                with self.assertLogs("zd_app.services.settings_service", level="WARNING") as logs:
+                    mapping = service.get_button_binding(ButtonSlot.A)
+                expected = None if found is None else ButtonMapping(0x01, 0x00, found)
+                self.assertEqual(mapping, expected)
+                self.assertEqual(service.last_seen_button_binding(ButtonSlot.A), expected)
+                self.assertIn(
+                    f"unknown controller-button target: 0x{codes[0]:02x}", "\n".join(logs.output)
+                )
+                read_calls = sum(1 for event in rec.events if event[0] == "read_file")
+                self.assertEqual(read_calls, BUTTON_BINDING_READ_ATTEMPTS)
 
     def test_get_button_binding_raw_target_kind_returns_mapping(self) -> None:
         rec = _Recorder(read_results=[_make_read_response(
@@ -3380,7 +3392,7 @@ class TestGetButtonBinding(unittest.TestCase):
         mapping = _make_service(rec).get_button_binding(ButtonSlot.A)
 
         self.assertEqual(mapping, ButtonMapping(target_kind=0x01, target_low=0x16, target_value=0x11))
-        self.assertFalse(mapping.is_writable)
+        self.assertFalse(mapping.is_plain)
 
     def test_last_seen_button_binding_follows_reads_writes_and_the_connection(self) -> None:
         macro = ButtonMapping(target_kind=0x03, target_low=0x00, target_value=0x01)

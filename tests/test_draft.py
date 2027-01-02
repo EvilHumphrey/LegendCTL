@@ -326,15 +326,15 @@ class DraftTests(unittest.TestCase):
         self.draft.take(nothing)
         self.assertEqual(self.draft.to_send(), empty_snapshot(step_size=9))
 
-    def test_a_key_or_macro_on_a_front_button_is_left_out(self) -> None:
-        # LegendCTL can read those, but not send them. On an extra button it can.
-        key = ButtonMapping(0x02, 0x00, 0x04)
-        self.assertFalse(key.is_writable)
-        self.assertEqual(
-            self.draft.take(empty_snapshot(button_bindings={ButtonSlot.A: key})),
-            ["button_bindings[A]"],
-        )
-        self.assertEqual(self.draft.changes(), [])
+    def test_a_macro_on_a_front_button_is_left_out_and_a_key_is_not(self) -> None:
+        # LegendCTL can't send those macros. On an extra button it can.
+        macro, key = ButtonMapping(0x03, 0x00, 0x01), ButtonMapping(0x02, 0x00, 0x04)
+        for one, left, changed in ((macro, ["button_bindings[A]"], []), (key, [], [Change("button_bindings", ButtonSlot.A)])):
+            with self.subTest(one):
+                self.assertEqual(
+                    self.draft.take(empty_snapshot(button_bindings={ButtonSlot.A: one})), left
+                )
+                self.assertEqual(self.draft.changes(), changed)
 
     def test_a_saved_curve_only_goes_to_a_controller_with_that_kind(self) -> None:
         three, eight = PRESETS["Delayed"], PRESETS_8POINT["Smooth"]

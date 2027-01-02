@@ -106,7 +106,7 @@ def _controller_button_mapping(target: ControllerButtonTarget) -> ButtonMapping:
 
 
 _DEFAULT = object()
-_A_KEY = ButtonMapping(0x03, 0x00, 0x01)  # Something LegendCTL can't put back.
+_A_MACRO = ButtonMapping(0x03, 0x00, 0x01)  # Something LegendCTL can't put back.
 
 
 def _full_snapshot_8point() -> ControllerSnapshot:
@@ -500,8 +500,9 @@ class SavedProfileTests(_NoWaitTestCase):
         plain = _controller_button_mapping(ControllerButtonTarget.B)
         bindings = {
             **dict.fromkeys(ButtonSlot, plain),
-            ButtonSlot.UP: ButtonMapping(0x02, 0x00, 0x04),
-            ButtonSlot.LT: _A_KEY,
+            ButtonSlot.UP: _A_MACRO,
+            ButtonSlot.DOWN: ButtonMapping(0x02, 0x00, 0x04),
+            ButtonSlot.LT: _A_MACRO,
         }
         shell = _shell_on(_Controller(_whole_snapshot(button_bindings=bindings)), store)
         shell.save_draft_as("Race")
@@ -839,7 +840,7 @@ class ApplyTests(_NoWaitTestCase):
         return _newest(shell)
 
     def test_a_retry_that_left_everything_alone_does_not_say_it_wrote(self) -> None:
-        bindings = {**_whole_snapshot().button_bindings, ButtonSlot.A: _A_KEY}
+        bindings = {**_whole_snapshot().button_bindings, ButtonSlot.A: _A_MACRO}
         shell = _shell_on(_Controller(_whole_snapshot(button_bindings=bindings)))
         write = MagicMock()
         failure = ApplyFailure(
@@ -912,7 +913,7 @@ class ApplyTests(_NoWaitTestCase):
             saved = save(*args, **kwargs)
             controller.held = replace(
                 controller.held,
-                button_bindings={**controller.held.button_bindings, ButtonSlot.A: _A_KEY},
+                button_bindings={**controller.held.button_bindings, ButtonSlot.A: _A_MACRO},
             )
             return saved
 
@@ -1120,7 +1121,7 @@ class ApplyReadBackTests(_NoWaitTestCase):
                 )
                 controller.held = replace(
                     controller.held,
-                    button_bindings={**controller.held.button_bindings, ButtonSlot.A: _A_KEY},
+                    button_bindings={**controller.held.button_bindings, ButtonSlot.A: _A_MACRO},
                 )
                 shell._retry_failed_settings()
                 tries = [slot for _field, slot, _value in controller.sent if slot is ButtonSlot.A]

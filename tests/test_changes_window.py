@@ -112,7 +112,7 @@ class RowTests(unittest.TestCase):
         key = start(button_bindings={ButtonSlot.A: A_KEY})
         self.assertEqual(
             self.listed(("button_bindings", ButtonSlot.A, _TO_B), read=key),
-            [("Buttons: A", "Other", "B")],
+            [("Buttons: A", "A key", "B")],
         )
         draft = Draft(start())
         draft.put("step_size", 1)

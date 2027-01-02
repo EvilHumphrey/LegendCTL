@@ -12,6 +12,7 @@ import queue
 import threading
 import time
 import traceback
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
@@ -48,6 +49,7 @@ from zd_app.services.wear_ledger.models import (
 from zd_app.services.settings_apply_coordinator import (
     ApplyFailure,
     ApplyResult,
+    Held,
     SettingsApplyCoordinator,
     NEVER_SENT,
     bind_operation_admission,
@@ -387,15 +389,26 @@ APPLY_FAILURE_ROW_LABEL_KEYS = {
 
 def _macros_replaced(
     now: ControllerSnapshot | None, writing: ControllerSnapshot
-) -> tuple[str, ...]:
-    """The extra buttons whose macro is gone once ``writing`` is sent."""
+) -> dict[str, Held]:
+    """The macros, keyboard keys and combos that are gone once ``writing`` is sent.
 
-    held = (now.back_paddle_bindings if now is not None else None) or {}
-    return tuple(
-        slot.name
+    Not those with one that can't be put back. See :func:`_front_buttons_replaced`.
+    """
+
+    if now is None:
+        return {}
+    held = now.button_bindings or {}
+    extra = now.back_paddle_bindings or {}
+    return {
+        slot.name: held[slot]
+        for slot, mapping in (writing.button_bindings or {}).items()
+        if slot in held
+        and held[slot].is_writable and not held[slot].is_plain and held[slot] != mapping
+    } | {
+        slot.name: extra[slot]
         for slot, binding in (writing.back_paddle_bindings or {}).items()
-        if slot in held and held[slot].macro is not None and held[slot] != binding
-    )
+        if slot in extra and extra[slot].macro is not None and extra[slot] != binding
+    }
 
 
 def _asked_about_anyway(change: Change, now: ControllerSnapshot) -> bool:
@@ -404,7 +417,7 @@ def _asked_about_anyway(change: Change, now: ControllerSnapshot) -> bool:
     if change.slot is None or change.field == "lighting_zones":
         return False
     held = getattr(now, change.field)[change.slot]
-    return not getattr(held, "is_writable", True) or getattr(held, "macro", None) is not None
+    return not getattr(held, "is_plain", True) or getattr(held, "macro", None) is not None
 
 
 def _change_label(change: Change) -> str:
@@ -415,15 +428,15 @@ def _change_label(change: Change) -> str:
 
 def _front_buttons_replaced(
     now: ControllerSnapshot, writing: ControllerSnapshot
-) -> tuple[str, ...]:
-    """The front buttons with a key, macro or combo that's gone once ``writing`` is sent."""
+) -> dict[str, ButtonMapping]:
+    """What's gone for good from the front buttons once ``writing`` is sent."""
 
     held = now.button_bindings or {}
-    return tuple(
-        slot.name
+    return {
+        slot.name: held[slot]
         for slot in writing.button_bindings or {}
         if slot in held and not held[slot].is_writable
-    )
+    }
 
 
 logger = logging.getLogger(__name__)
@@ -444,6 +457,8 @@ _WINDOWED_VIEWPORT_WIDTH = 1480
 _WINDOWED_VIEWPORT_HEIGHT = 1040
 _WINDOWED_VIEWPORT_MIN_WIDTH = 1180
 _WINDOWED_VIEWPORT_MIN_HEIGHT = 760
+# See _center_new_windows.
+_FRAMES_TO_CENTER = 4
 _DEFAULT_VIEWPORT_HEIGHT = 920
 # Frames to wait after a geometry-log request before reading + emitting the
 # snapshot (_log_geometry): rect sizes / y_scroll_max are only meaningful once a
@@ -940,7 +955,7 @@ class AppShell:
         self._safe_import_result = None
         self._safe_import_selected: set[RiskCategory] = set()
         # The extra buttons the question before an import said lose their macro.
-        self._safe_import_macros_named: tuple[str, ...] = ()
+        self._safe_import_macros_named: dict[str, Held] = {}
         self._safe_import_presence_key: tuple[str, str, str] | None = None
         self._safe_import_presence_generation: int | None = None
         self._dpg_viewport_title_seeded = False
@@ -948,6 +963,7 @@ class AppShell:
             apply_fn=lambda title: set_window_title_unicode(title),
         )
         self._resize_shell_layout_pending = False
+        self._centered_windows: dict[int, int] = {}  # How many frames each was placed for.
         # Its own XInput reader, so Live Input can stay as it is meanwhile.
         self.stick_check = stick_check if stick_check is not None else StickCheck()
         self.stick_check_page = None  # The screen's own state, from its first build.
@@ -1305,6 +1321,40 @@ class AppShell:
             return
         self._resize_shell_layout_pending = False
         self._resize_shell_layout()
+        self._centered_windows.clear()
+
+    def _center_new_windows(self) -> None:
+        """Dear PyGui opens a question window in the top left corner. This moves it to the middle.
+
+        How high one is that fits itself to its text is known once it's been drawn,
+        so it's placed for a few frames, and then stays where it's dragged.
+        """
+
+        windows = dpg.get_windows()
+        self._centered_windows = {
+            window: drawn for window, drawn in self._centered_windows.items() if window in windows
+        }
+        for window in windows:
+            drawn = self._centered_windows.get(window, 0)
+            if drawn > _FRAMES_TO_CENTER:
+                continue
+            # The file picker is in the list too, and can't be moved.
+            if not (
+                dpg.get_item_type(window) == "mvAppItemType::mvWindowAppItem"
+                and dpg.get_item_configuration(window)["modal"]
+            ):
+                self._centered_windows[window] = _FRAMES_TO_CENTER + 1
+                continue
+            if not dpg.is_item_shown(window):
+                continue
+            self._centered_windows[window] = drawn + 1
+            wide, high = dpg.get_item_rect_size(window) if drawn else (0, 0)
+            wide = wide or dpg.get_item_width(window)
+            high = high or dpg.get_item_height(window)
+            dpg.set_item_pos(window, [
+                max((self._viewport_client_width() - wide) // 2, 0),
+                max((self._viewport_client_height() - high) // 2, 0),
+            ])
 
     def _resize_shell_layout(self) -> None:
         if not dpg.does_item_exist("content_region"):
@@ -3548,8 +3598,9 @@ class AppShell:
     ) -> None:
         """Ask before a normal apply proceeds without a restore point.
 
-        Or before it replaces the macros on those extra buttons, or what's on those
-        ``front`` ones. With a restore point (``undoable``) that's all it asks about.
+        Or before it replaces the ``macros``, keys and combos on those buttons, or the
+        ones on ``front`` buttons that can't be put back. With a restore point
+        (``undoable``) that's all it asks about.
 
         Render-thread-only. Job-side callers post it through
         :meth:`_defer_modal_swap`; an edit of one setting opens it once its
@@ -3615,13 +3666,12 @@ class AppShell:
             tag=APPLY_NO_RESTORE_POINT_MODAL,
             label=t(
                 "apply.no_restore_point.title" if not undoable
-                else "apply.front.title" if front
                 else "apply.macros.title"
             ),
             modal=True,
             no_resize=True,
             width=520,
-            height=215 + 45 * bool(macros) + 75 * bool(front),
+            autosize=True,
             on_close=cancel_without_restore_point,
         ):
             lines = [t("apply.macros.replaced", slots=format_slot_names(macros))] if macros else []
@@ -4144,7 +4194,7 @@ class AppShell:
             front = _front_buttons_replaced(draft.read, sending)
             send = functools.partial(
                 self._send_changes, sending, *presence, no_restore_point=not undoable,
-                replacing=(*front, *macros),
+                replacing=front | macros,
             )
             if undoable and not (macros or front):
                 send()
@@ -4178,7 +4228,7 @@ class AppShell:
         presence_generation: int,
         *,
         no_restore_point: bool = False,
-        replacing: tuple[str, ...] = (),
+        replacing: Mapping[str, Held] | None = None,
     ) -> None:
         """Send these settings to the profile that's shown, and read them back.
 
@@ -4306,7 +4356,7 @@ class AppShell:
         )
 
     def _apply_snapshot_to_controller(
-        self, snapshot: ControllerSnapshot, replacing: tuple[str, ...] = ()
+        self, snapshot: ControllerSnapshot, replacing: Mapping[str, Held] | None = None
     ) -> ApplyResult:
         result = self._apply_coordinator.apply_snapshot(snapshot, replacing=replacing)
         self._note_what_went_out(snapshot, result)
@@ -4886,10 +4936,7 @@ class AppShell:
             # Another controller may have been plugged in since the click.
             if self.draft is draft and draft.changes():
                 close()
-                changes_window.open_changes(
-                    draft, number, close,
-                    (self._viewport_client_width(), self._viewport_client_height()),
-                )
+                changes_window.open_changes(draft, number, close, self._viewport_client_height())
 
         self._defer_modal_swap(
             open_it, delete_tags=(changes_window.CHANGES_MODAL,), key="changes",
@@ -5337,6 +5384,7 @@ class AppShell:
         # frame. Keep that callback as a coalescing signal, then apply layout
         # mutations here on the normal render-thread tick.
         self._drain_resize_shell_layout()
+        self._center_new_windows()
         # Emit a pending geometry snapshot once its settle countdown elapses
         # (permanent diagnostic — see _log_geometry). Render-thread only.
         self._drain_geometry_log()
@@ -5721,12 +5769,12 @@ class AppShell:
         result.generated_name = name
         result.audit.generated_profile_id = slugify(name)
 
-    def macros_an_import_replaces(self) -> tuple[str, ...]:
-        """The extra buttons that have a macro an import would put something else over."""
+    def macros_an_import_replaces(self) -> dict[str, Held]:
+        """The macros, keys and combos an import would put something else over."""
 
         result = self._safe_import_result
         if result is None or result.profile is None:
-            return ()
+            return {}
         writing = filtered_snapshot(result.profile.snapshot, set(self._safe_import_selected))
         return _macros_replaced(self.last_controller_snapshot, writing)
 

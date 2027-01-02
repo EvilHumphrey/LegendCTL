@@ -9,6 +9,7 @@ from typing import Any
 import dearpygui.dearpygui as dpg
 
 from zd_app.i18n import t
+from zd_app.services.button_binding_formatting import button_says
 from zd_app.services.restore_field_formatting import describe_macro
 from zd_app.services.settings_service import (
     PADDLE_TARGETS,
@@ -33,6 +34,7 @@ from zd_app.ui.pages.kit import CONTROL_WIDTH, Page, Value, _theme, _unread
 from zd_app.ui.themes import COLORS
 from zd_app.ui.typography import helper_text
 
+_FITS = 11  # How many letters always fit in a front button's list.
 _MACRO = object()  # What an extra button's list shows while a macro is on it.
 
 
@@ -186,7 +188,7 @@ def _slot_name(slot: ButtonSlot) -> str:
 
 
 def buttons(page: Page, width: int) -> None:
-    draft, columns = page.draft, 4 if width >= 1000 else 3
+    draft, columns = page.draft, 4 if width >= 1120 else 3 if width >= 840 else 2
     page.heading(t("page.buttons"))
     options = [
         (ButtonMapping.controller_button(target), label)
@@ -200,19 +202,8 @@ def buttons(page: Page, width: int) -> None:
         for first in range(0, len(slots), columns):
             with dpg.table_row():
                 for slot in slots[first:first + columns]:
-                    with dpg.table(header_row=False, pad_outerX=False, no_pad_innerX=True):
-                        dpg.add_table_column()
-                        dpg.add_table_column(width_fixed=True, init_width_or_weight=140)
-                        with dpg.table_row():
-                            dpg.add_text(_slot_name(slot))
-                            was = draft.was("button_bindings", slot)
-                            if draft.get("button_bindings", slot) is None:
-                                _unread()
-                                continue
-                            kept = [] if was is None or was.is_writable else [(was, t("page.buttons.other"))]
-                            page.combo(
-                                Value("button_bindings", slot=slot), options + kept, width=116
-                            )
+                    with dpg.group():
+                        _front_button(page, slot, options)
     page.heading(t("page.extra"))
     helper_text(t("page.extra.about"), wrap=0)
     with dpg.table(header_row=False, borders_innerH=True, pad_outerX=False) as table:
@@ -223,6 +214,43 @@ def buttons(page: Page, width: int) -> None:
             with dpg.table_row():
                 _extra_button(page, slot)
     helper_text(t("page.extra.zd_app"), wrap=0)
+
+
+def _front_button(page: Page, slot: ButtonSlot, options: list[tuple[Any, str]]) -> None:
+    value, draft = Value("button_bindings", slot=slot), page.draft
+    with dpg.table(header_row=False, pad_outerX=False, no_pad_innerX=True):
+        dpg.add_table_column()
+        dpg.add_table_column(width_fixed=True, init_width_or_weight=176)
+        with dpg.table_row():
+            dpg.add_text(_slot_name(slot))
+            if value.get(draft) is None:
+                _unread()
+                return
+            which = dpg.add_combo(width=152, callback=lambda _s, label: pick(label))
+    said = helper_text("", wrap=0)
+    loaded: list[ButtonMapping] = []  # A key or combo that came from a saved profile.
+
+    def labels() -> dict[ButtonMapping, str]:
+        was = draft.was("button_bindings", slot)
+        kept = [one for one in (was, *loaded) if one is not None and not one.is_plain]
+        # There's no way to make those here, only to keep one.
+        return dict(options) | {one: button_says(one) for one in kept}
+
+    def pick(label: str) -> None:
+        page.edit(value, next(one for one, name in labels().items() if name == label))
+
+    def sync() -> None:
+        now = value.get(draft)
+        if not now.is_plain:
+            loaded[:] = [now]
+        names = labels()
+        dpg.configure_item(which, items=list(names.values()))
+        dpg.set_value(which, names[now])
+        long = not now.is_plain and len(names[now]) > _FITS
+        dpg.set_value(said, names[now] if long else "")
+        dpg.configure_item(said, show=long)
+
+    page.keep_in_line(sync)
 
 
 def _extra_button(page: Page, slot: MacroSlot) -> None:

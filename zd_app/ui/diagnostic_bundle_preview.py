@@ -74,9 +74,6 @@ def open_preview_modal(
         "height": PREVIEW_MODAL_HEIGHT,
         "on_close": lambda *_a: _cancel(),
     }
-    position = _center_modal_position(PREVIEW_MODAL_WIDTH, PREVIEW_MODAL_HEIGHT)
-    if position is not None:
-        window_kwargs["pos"] = position
 
     with dpg.window(**window_kwargs):
         dpg.add_text(
@@ -130,24 +127,6 @@ def open_preview_modal(
                 width=120,
                 callback=lambda *_a: _cancel(),
             )
-
-
-def _center_modal_position(width: int, height: int) -> tuple[int, int] | None:
-    try:
-        viewport_width = int(dpg.get_viewport_client_width())
-        viewport_height = int(dpg.get_viewport_client_height())
-    except Exception:  # noqa: BLE001 - tests may create only a DPG context.
-        try:
-            viewport_width = int(dpg.get_viewport_width())
-            viewport_height = int(dpg.get_viewport_height())
-        except Exception:  # noqa: BLE001
-            return None
-    if viewport_width <= 0 or viewport_height <= 0:
-        return None
-    return (
-        max(20, (viewport_width - width) // 2),
-        max(20, (viewport_height - height) // 2),
-    )
 
 
 def _render_item(

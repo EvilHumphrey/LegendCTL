@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from typing import Callable, Literal
 
@@ -42,6 +42,8 @@ logger = logging.getLogger(__name__)
 BINDING_CHECK_BUDGET_S = 3.0
 _BINDING_LABEL_PREFIX = "binding_"
 _PADDLE_LABEL_PREFIX = "back_paddle_"
+
+Held = ButtonMapping | BackPaddleBinding  # What a button does now.
 
 
 def _safe_invoke(callback: Callable[..., object] | None, *args, _name: str = "callback") -> None:
@@ -156,8 +158,8 @@ class ApplyResult:
     # Names of button slots left alone, because what the controller has there
     # is something this app could not put back.
     kept_bindings: tuple[str, ...] = ()
-    # Names of those the user agreed to lose.
-    replaced_bindings: tuple[str, ...] = ()
+    # Those the user agreed to lose, by the name of their button.
+    replaced_bindings: Mapping[str, Held] = field(default_factory=dict)
     # See ``WrapperProfile.maybe_renamed_paddles``.
     maybe_renamed_paddles: tuple[str, ...] = ()
     # Profile Apply attaches this best-effort, post-burst read-only result.  It
@@ -346,14 +348,15 @@ def _failed_binding_slot(failure: ApplyFailure) -> ButtonSlot | MacroSlot | None
 
 def _macros_to_keep(
     settings_service: SettingsService,
-    writing: Mapping[MacroSlot, BackPaddleBinding],
+    writing: Mapping[MacroSlot, BackPaddleBinding | None],
     on_read: Callable[[MacroSlot, BackPaddleBinding], None] | None = None,
     *,
-    again: Collection[MacroSlot] = (),
+    agreed: Mapping[str, Held],
 ) -> tuple[str, ...]:
     """Names of the extra buttons that have a macro ``writing`` would replace.
 
-    Of those in ``again`` some was sent before, so its first steps can be there already.
+    Not if it's the one in ``agreed``. One that an earlier try sent only a part of is
+    kept too: nothing tells it from a macro that another app put there.
     Like in :func:`_bindings_to_keep`, one that can't be read now goes by what it was
     last read as, and isn't kept if that isn't known.
     """
@@ -376,38 +379,41 @@ def _macros_to_keep(
             continue
         if on_read is not None:
             on_read(slot, held)
-        if held.macro is None or held == binding:
-            continue
-        steps = held.macro.steps
-        if not (slot in again and steps == binding.sequence.steps[: len(steps)]):
+        if held.macro is not None and held not in (binding, agreed.get(slot.name)):
             kept.append(slot.name)
     return tuple(kept)
 
 
 def _bindings_to_keep(
     settings_service: SettingsService,
-    slots: list[ButtonSlot],
+    writing: Mapping[ButtonSlot, ButtonMapping | None],
     on_read: Callable[[ButtonSlot, ButtonMapping], None] | None = None,
+    *,
+    agreed: Mapping[str, Held],
 ) -> tuple[str, ...]:
-    """Names of the slots that hold something this app can't write back.
+    """Names of the slots with a combo, key or macro that ``writing`` would replace.
 
-    ``on_read`` gets each mapping that would be written over.
+    Not if it's the one in ``agreed``. ``on_read`` gets each mapping that can be written back.
 
     A slot that can't be read now goes by what it was last read as on this
-    connection. Without that nothing is known about it, and it isn't kept. Two
+    connection. Without that nothing is known about it, and it isn't kept. One last
+    read with something that can't be put back is kept, whatever it reads as now:
+    no restore point has it, so a single wrong answer would lose it. Two
     unread in a row, or running out of time, means the controller isn't
     answering, so stop asking.
     """
 
     last_seen = getattr(settings_service, "last_seen_button_binding", lambda _slot: None)
     kept = {
-        slot.name
-        for slot in slots
-        if (seen := last_seen(slot)) is not None and not seen.is_writable
+        slot.name: seen
+        for slot, new in writing.items()
+        if (seen := last_seen(slot)) is not None
+        and not seen.is_plain
+        and seen not in (new, agreed.get(slot.name))
     }
     unread = 0
     deadline = time.monotonic() + BINDING_CHECK_BUDGET_S
-    for slot in slots:
+    for slot, new in writing.items():
         if time.monotonic() > deadline:
             break
         try:
@@ -421,13 +427,13 @@ def _bindings_to_keep(
                 break
             continue
         unread = 0
-        if mapping.is_writable:
-            kept.discard(slot.name)
-            if on_read is not None:
-                on_read(slot, mapping)
-        else:
-            kept.add(slot.name)
-    return tuple(slot.name for slot in slots if slot.name in kept)
+        if mapping.is_writable and on_read is not None:
+            on_read(slot, mapping)
+        if not (mapping.is_plain or mapping in (new, agreed.get(slot.name))):
+            kept[slot.name] = mapping
+        elif slot.name in kept and kept[slot.name].is_writable:
+            del kept[slot.name]
+    return tuple(slot.name for slot in writing if slot.name in kept)
 
 
 # Declarative trailer steps preserving hardware-validated write order.
@@ -577,14 +583,14 @@ class SettingsApplyCoordinator:
         snapshot: ControllerSnapshot,
         on_binding_read: Callable[[ButtonSlot, ButtonMapping], None] | None = None,
         *,
-        replacing: tuple[str, ...] = (),
+        replacing: Mapping[str, Held] | None = None,
     ) -> ApplyResult:
         """Send ``snapshot``.
 
         ``on_binding_read`` is told what a button does now, before anything is
-        sent. If it raises, nothing is. ``replacing`` names the buttons to change
-        even if what they do now can't be put back, and the extra buttons to change
-        even if they have a macro.
+        sent. If it raises, nothing is. ``replacing`` has the combos, keyboard keys
+        and macros that may be replaced, by the name of their button. One with
+        something else by now is left alone.
         """
 
         _safe_invoke(self._on_apply_started, _name="on_apply_started")
@@ -604,7 +610,10 @@ class SettingsApplyCoordinator:
             _safe_invoke(self._on_apply_finished, result, _name="on_apply_finished")
             return result
 
-        result = ApplyResult(snapshot=snapshot, replaced_bindings=tuple(replacing))
+        # Not a copy: ``on_binding_read`` may add to it.
+        result = ApplyResult(
+            snapshot=snapshot, replaced_bindings={} if replacing is None else replacing
+        )
         write_state = _ApplyWriteState()
         write = self._make_writer(result, write_state)
         settings_service = self._settings_service
@@ -635,20 +644,18 @@ class SettingsApplyCoordinator:
         )
         use_8point = has_8point_curve and settings_service.supports_8point_sensitivity()
 
-        # A combo, keyboard key or macro set elsewhere would be gone for good if
-        # this Apply wrote over it, so look before the first write.
-        result.kept_bindings = tuple(
-            name
-            for name in _bindings_to_keep(
-                settings_service, list(snapshot.button_bindings or {}), on_binding_read
-            )
-            if name not in replacing
-        ) + tuple(
-            name
-            for name in _macros_to_keep(
-                settings_service, snapshot.back_paddle_bindings or {}, on_binding_read
-            )
-            if name not in replacing
+        # Nobody was asked about a combo, keyboard key or macro that isn't in
+        # ``replacing``, so look before the first write.
+        result.kept_bindings = _bindings_to_keep(
+            settings_service,
+            snapshot.button_bindings or {},
+            on_binding_read,
+            agreed=result.replaced_bindings,
+        ) + _macros_to_keep(
+            settings_service,
+            snapshot.back_paddle_bindings or {},
+            on_binding_read,
+            agreed=result.replaced_bindings,
         )
 
         def trailer_write(
@@ -860,9 +867,7 @@ class SettingsApplyCoordinator:
             kept_bindings=_merge_unique_labels(
                 getattr(originating_result, "kept_bindings", ())
             ),
-            replaced_bindings=_merge_unique_labels(
-                getattr(originating_result, "replaced_bindings", ())
-            ),
+            replaced_bindings=getattr(originating_result, "replaced_bindings", {}),
             maybe_renamed_paddles=_merge_unique_labels(
                 getattr(originating_result, "maybe_renamed_paddles", ())
             ),
@@ -881,20 +886,18 @@ class SettingsApplyCoordinator:
             for failure in retry_failures
             if failure.retry_fn is not None
             and (slot := _failed_binding_slot(failure)) is not None
-            and slot.name not in retry_result.replaced_bindings
         ]
         if slots and self._settings_service is not None:
             whole = getattr(retry_result.snapshot, "back_paddle_bindings", None) or {}
+            front = getattr(retry_result.snapshot, "button_bindings", None) or {}
             found = _bindings_to_keep(
-                self._settings_service, [slot for slot in slots if isinstance(slot, ButtonSlot)]
+                self._settings_service,
+                {slot: front.get(slot) for slot in slots if isinstance(slot, ButtonSlot)},
+                agreed=retry_result.replaced_bindings,
             ) + _macros_to_keep(
                 self._settings_service,
-                {slot: whole[slot] for slot in slots if slot in whole},
-                again={
-                    _failed_binding_slot(failure)
-                    for failure in retry_failures
-                    if failure.problem != "not_sent"
-                },
+                {slot: whole.get(slot) for slot in slots if isinstance(slot, MacroSlot)},
+                agreed=retry_result.replaced_bindings,
             )
             retry_failures = [
                 failure

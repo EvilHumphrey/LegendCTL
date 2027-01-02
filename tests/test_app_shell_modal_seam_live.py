@@ -314,5 +314,73 @@ class DiagnosticBundlePreviewLifecycleTests(unittest.TestCase):
             dpg.destroy_context()
 
 
+class QuestionWindowsInTheMiddleTests(unittest.TestCase):
+    """Dear PyGui opens every window in the top left corner."""
+
+    def setUp(self) -> None:
+        dpg.create_context()
+        self.addCleanup(dpg.destroy_context)
+        self.shell = make_shell(settings_service=mock.MagicMock())
+        self.shell._viewport_client_width = lambda: 1400
+        self.shell._viewport_client_height = lambda: 1000
+        self.drawn = (400, 200)
+        drawn = mock.patch.object(dpg, "get_item_rect_size", lambda _window: self.drawn)
+        drawn.start()
+        self.addCleanup(drawn.stop)
+
+    def _frames(self, count: int) -> None:
+        for _ in range(count):
+            self.shell._center_new_windows()
+
+    def test_it_follows_the_size_it_turns_out_to_have_and_then_stays_put(self) -> None:
+        with dpg.window(tag="question", modal=True, width=400, height=100):
+            pass
+        self._frames(1)
+        self.assertEqual(dpg.get_item_pos("question"), [500, 450])
+        self._frames(1)
+        self.assertEqual(dpg.get_item_pos("question"), [500, 400])
+        self._frames(10)
+        dpg.set_item_pos("question", [30, 40])
+        self._frames(1)
+        self.assertEqual(dpg.get_item_pos("question"), [30, 40])
+
+    def test_one_opened_again_or_in_a_window_of_another_size_is_placed_again(self) -> None:
+        for _ in range(2):
+            with dpg.window(tag="question", modal=True, width=400, height=200):
+                pass
+            self._frames(10)
+            self.assertEqual(dpg.get_item_pos("question"), [500, 400])
+            dpg.delete_item("question")
+        with dpg.window(tag="question", modal=True, width=400, height=200):
+            pass
+        self._frames(10)
+        self.shell._viewport_client_width = lambda: 1000
+        self.shell._resize_shell_layout_pending = True
+        self.shell._drain_resize_shell_layout()
+        self._frames(1)
+        self.assertEqual(dpg.get_item_pos("question"), [300, 400])
+
+    def test_one_larger_than_the_app_keeps_its_title_bar_in_reach(self) -> None:
+        self.drawn = (1600, 1200)
+        with dpg.window(tag="question", modal=True, width=1600, height=1200):
+            pass
+        self._frames(10)
+        self.assertEqual(dpg.get_item_pos("question"), [0, 0])
+
+    def test_other_windows_and_hidden_ones_are_left_alone(self) -> None:
+        with dpg.window(tag="main", pos=(7, 8)):
+            pass
+        with dpg.window(tag="hidden", modal=True, show=False, pos=(7, 8), width=400, height=200):
+            pass
+        self._frames(10)
+        self.assertEqual(dpg.get_item_pos("main"), [7, 8])
+        self.assertEqual(dpg.get_item_pos("hidden"), [7, 8])
+        with dpg.file_dialog(modal=True, width=600, height=420):
+            pass  # Moving this one raises.
+        dpg.show_item("hidden")
+        self._frames(1)
+        self.assertEqual(dpg.get_item_pos("hidden"), [500, 400])
+
+
 if __name__ == "__main__":
     unittest.main()

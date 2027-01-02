@@ -554,15 +554,42 @@ class SnapshotLoadValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             snapshot_from_dict(payload)
 
-    def test_mappings_this_app_cannot_write_do_not_make_a_file_unreadable(self) -> None:
+    def test_combos_and_keyboard_keys_are_kept_where_older_versions_do_not_trip_over_them(self) -> None:
         plain = ButtonMapping.controller_button(ControllerButtonTarget.X)
-        payload = snapshot_to_dict(replace(_full_snapshot(), button_bindings={
-            ButtonSlot.A: plain,
-            ButtonSlot.B: ButtonMapping(0x01, 0x16, 0x11),  # Two buttons at once.
-            ButtonSlot.X: ButtonMapping(0x02, 0x00, 0x04),  # A keyboard key.
-            ButtonSlot.Y: ButtonMapping(0x03, 0x00, 0x01),  # A macro.
-        }))
-        self.assertEqual(snapshot_from_dict(payload).button_bindings, {ButtonSlot.A: plain})
+        combo, key = ButtonMapping(0x01, 0x16, 0x11), ButtonMapping(0x02, 0x00, 0x04)
+        macro = ButtonMapping(0x03, 0x00, 0x01)
+        payload = json.loads(json.dumps(snapshot_to_dict(replace(_full_snapshot(), button_bindings={
+            ButtonSlot.A: plain, ButtonSlot.B: combo, ButtonSlot.X: key, ButtonSlot.Y: macro,
+        }))))
+        self.assertEqual(set(payload["button_bindings"]), {str(ButtonSlot.A.value)})
+        # The same as the website's files.
+        self.assertEqual(
+            payload["web_only"]["buttons"],
+            {str(ButtonSlot.B.value): [1, 0x16, 0x11], str(ButtonSlot.X.value): [2, 0, 4]},
+        )
+        # A macro can't be put back.
+        kept = {ButtonSlot.A: plain, ButtonSlot.B: combo, ButtonSlot.X: key}
+        self.assertEqual(snapshot_from_dict(payload).button_bindings, kept)
+        # The website does save it.
+        payload["web_only"]["buttons"][str(ButtonSlot.Y.value)] = [3, 0, 1]
+        self.assertEqual(snapshot_from_dict(payload).button_bindings, kept)
+
+    def test_a_combo_or_key_that_makes_no_sense_is_rejected(self) -> None:
+        plain = {"5": {"target_kind": 1, "target_low": 0, "target_value": 0x11}}
+        for buttons in (
+            {"5": [2, 0]}, {"5": [2, 0, 4, 0]}, {"5": "204"}, {"5": [2, 0, 256]}, {"5": [2, 0, -1]},
+            {"5": [2, 0, True]}, {"5": [2, 0, 4.0]}, {"5": None}, {"05": [2, 0, 4]}, {"A": [2, 0, 4]},
+            {"17": [2, 0, 4]}, [[2, 0, 4]],
+        ):
+            with self.subTest(buttons), self.assertRaises(ValueError):
+                snapshot_from_dict({"web_only": {"buttons": buttons, "extra_buttons": {}}})
+        with self.assertRaises(ValueError):
+            snapshot_from_dict({"button_bindings": plain, "web_only": {"buttons": {"5": [2, 0, 4]}}})
+        # One controller button is fine there, as on the website.
+        self.assertEqual(
+            snapshot_from_dict({"web_only": {"buttons": {"5": [1, 0, 0x11]}}}).button_bindings,
+            snapshot_from_dict({"button_bindings": plain}).button_bindings,
+        )
 
     def test_display_keeps_what_a_file_leaves_out(self) -> None:
         snapshot = replace(

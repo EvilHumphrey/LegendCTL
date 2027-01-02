@@ -171,11 +171,15 @@ def _format_sensitivity_curve(value: Sequence[SensitivityAnchor]) -> str:
 
 
 def _format_button_mapping(value: ButtonMapping) -> str:
-    if value.target_kind == 0x01 and value.target_low == 0x00:
-        try:
-            return f"→{_format_button_target(ControllerButtonTarget(value.target_value))}"
-        except ValueError:
-            return f"kind=0x01 val=0x{value.target_value:02x}"
+    if value.is_plain:
+        return f"→{_format_button_target(ControllerButtonTarget(value.target_value))}"
+    if value.is_writable or (value.target_kind, value.target_low) == (0x01, 0x00):
+        # Held down together if it's two.
+        return " + ".join(
+            _step_key_name(PaddleStep(code, 0, 0, keyboard=value.target_kind == 0x02))
+            for code in (value.target_low, value.target_value)
+            if code
+        ) or t("restore_field.paddle.button_code", code=0)
     return (
         f"kind=0x{value.target_kind:02x} "
         f"low=0x{value.target_low:02x} "
@@ -248,6 +252,12 @@ def _step_key_name(step: PaddleStep) -> str:
     target = PADDLE_TARGETS.get(step.key)
     if target is not None:
         return _format_button_target(target)
+    if 1 <= step.key <= 8:
+        side, way = divmod(step.key - 1, 4)
+        return t(
+            f"restore_field.paddle.stick_{('left', 'right', 'up', 'down')[way]}",
+            stick=t(f"changes.stick.{('left', 'right')[side]}"),
+        )
     return t("restore_field.paddle.button_code", code=step.key)
 
 

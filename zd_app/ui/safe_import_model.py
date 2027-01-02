@@ -272,8 +272,11 @@ def classify_import(raw_payload: dict, *, existing_names: set[str]) -> ImportRes
             error_detail=str(raw_payload.get("schema_version")),
         )
 
+    # Not read from the file again: what was left out, like macros, would be back.
+    profile = risk.profile
     try:
-        profile = WrapperProfile.from_dict(raw_payload)
+        if profile is None:
+            WrapperProfile.from_dict(raw_payload)  # Says what's wrong with it.
     except (KeyError, ValueError, TypeError) as exc:
         return ImportResult(
             ok=False,

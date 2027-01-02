@@ -228,19 +228,26 @@ class ButtonMappingTests(unittest.TestCase):
         _assert_no_class_leak(self, rendered)
         _assert_within_budget(self, rendered)
 
-    def test_unknown_target_value_falls_back_to_hex(self) -> None:
-        # An unrecognized target byte under the standard kind/low envelope
-        # must still produce a readable diagnostic line — fall back to hex
-        # rather than crashing or rendering "ControllerButtonTarget.None".
+    def test_a_code_without_a_name_is_still_told(self) -> None:
         value = ButtonMapping(target_kind=0x01, target_low=0x00, target_value=0xFE)
         rendered = format_field_value("button_bindings[A]", value)
-        self.assertIn("0xfe", rendered)
+        self.assertEqual(rendered, "button code 254")
         _assert_no_class_leak(self, rendered)
 
+    def test_combos_and_keyboard_keys_are_named(self) -> None:
+        for numbers, said in (
+            ((1, 0x12, 0x11), "Y + X"), ((2, 0xE0, 6), "Ctrl key + C key"), ((2, 0, 4), "A key"),
+            ((2, 0xE0, 0), "Ctrl key"), ((1, 1, 0x11), "Left stick left + X"),
+            ((1, 0, 1), "Left stick left"), ((1, 0, 4), "Left stick down"), ((1, 0, 7), "Right stick up"),
+            ((1, 0, 0), "button code 0"), ((1, 0x0F, 0), "kind=0x01 low=0x0f val=0x00"), ((1, 0, 0x28), "Change lights"),
+        ):
+            with self.subTest(numbers):
+                self.assertEqual(format_field_value("button_bindings[A]", ButtonMapping(*numbers)), said)
+
     def test_non_standard_envelope_renders_raw_bytes(self) -> None:
-        value = ButtonMapping(target_kind=0x02, target_low=0x01, target_value=0x40)
+        value = ButtonMapping(target_kind=0x03, target_low=0x01, target_value=0x40)
         rendered = format_field_value("button_bindings[A]", value)
-        self.assertIn("0x02", rendered)
+        self.assertIn("0x03", rendered)
         self.assertIn("0x01", rendered)
         self.assertIn("0x40", rendered)
         _assert_no_class_leak(self, rendered)

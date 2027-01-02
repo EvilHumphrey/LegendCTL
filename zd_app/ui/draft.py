@@ -211,7 +211,7 @@ class Draft:
             if name in _SEVERAL:
                 for slot, one in value.items():
                     was = self.was(name, slot)
-                    # A key or macro on a front button couldn't be put back.
+                    # A macro on a front button couldn't be put back.
                     if was is None or not _writable(one) or (one != was and not _writable(was)):
                         left.append(f"{name}[{slot.name}]")
                     else:
@@ -317,7 +317,7 @@ def _writable(value: Any) -> bool:
 def _special(value: Any) -> bool:
     """Whether it's something that can be kept, but not made here."""
 
-    return not _writable(value) or getattr(value, "macro", None) is not None
+    return not getattr(value, "is_plain", True) or getattr(value, "macro", None) is not None
 
 
 def _edited_parts(edited: Any, *known: Any) -> dict[str, Any]:
