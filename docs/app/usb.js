@@ -4,7 +4,7 @@
 // isn't one of the READS or WRITES below, so nothing here can reset or calibrate
 // the controller.
 
-export const VERSION = 9; // The same as in app.js, which explains it.
+export const VERSION = 10; // The same as in app.js, which explains it.
 export const DEVICE_FILTER = Object.freeze({ vendorId: 0x413d, productId: 0x2104, usagePage: 0xff7a });
 const FRAME = 64;
 const READ = 0x50;

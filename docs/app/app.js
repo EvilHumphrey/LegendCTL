@@ -7,7 +7,7 @@ const { MAX_POINTS, asFile, backup, fit, importFile, points, profiles, webOnlyNa
 
 // When the internet drops out during an update, the files can be from two versions, which may not agree
 // about what's safe. The page doesn't start then. Change it together with the others and CACHE in sw.js.
-const VERSION = 9, whole = [usb, saved].every(f => f.VERSION === VERSION);
+const VERSION = 10, whole = [usb, saved].every(f => f.VERSION === VERSION);
 const $ = id => document.getElementById(id);
 const ICONS = {
   sticks: '<circle cx="9" cy="9" r="7"/><circle cx="9" cy="9" r="3"/>',
@@ -42,6 +42,14 @@ let untold = false; // Whether edits were set aside that the page didn't mention
 let outdated = false; // Whether the page has to be drawn again once it isn't busy.
 let chosen = null; // A controller picked while the page was still busy with another one, and what to say then: { d, keep }.
 let renaming = null, undoable = null, allPoints = false; // On the Profiles page.
+
+// The list of changes, and the button that opens it. index.html can still be the last version's, which didn't have them.
+const see = Object.assign(document.createElement('button'), { id: 'see', className: 'btn', textContent: 'See changes', hidden: true });
+const sheet = Object.assign(document.createElement('dialog'), { id: 'changes', innerHTML: `<h2 id="listed"></h2><p class="dim sm">Nothing is sent until you press Apply.</p>
+  <div tabindex="0" role="group" aria-labelledby="listed"><table><thead class="dim sm"><tr><th scope="col">Setting</th><th scope="col">Now</th><th scope="col">After Apply</th></tr></thead><tbody></tbody></table></div><button class="btn" autofocus>Close</button>` });
+sheet.setAttribute('aria-labelledby', 'listed');
+$('undo').before(see);
+document.body.append(sheet);
 
 const nth = p => `Profile ${p + 1}`;
 const edited = () => draft ? changes(settings, draft) : [];
@@ -101,6 +109,25 @@ function says(key, v) {
 }
 // The same for a list of edits. It stops after five, like `brief`.
 const described = (keys, d) => [...keys.slice(0, 5).map(k => `${label(k)}: ${says(k, d[k])}`), keys.length > 5 && `And ${keys.length - 5} more`].filter(Boolean).join('. ');
+// The parts of a setting: what each is called, what it's set to, and that again more exactly.
+function parts(key, v) {
+  const on = b => b ? 'On' : 'Off', all = o => Object.entries(o).map(([name, text]) => [name, text, text]);
+  return { deadzones: () => all({ 'left center': `${v.left.center}%`, 'left outer': `${v.left.outer}%`, 'right center': `${v.right.center}%`, 'right outer': `${v.right.outer}%` }),
+    vibration: () => all({ 'left grip': `${v.leftGrip}%`, 'right grip': `${v.rightGrip}%`, 'left trigger': `${v.leftTrigger}%`, 'right trigger': `${v.rightTrigger}%`, 'trigger rumble type': v.mode }),
+    inversion: () => all({ 'flip left and right': on(v.x), 'flip up and down': on(v.y) }),
+    trigger: () => all({ travel: v.travel, 'starts at': `${v.min}%`, 'full at': `${v.max}%` }),
+    light: () => [['effect', lit(v) ? v.mode : 'Off', `${on(v.on)}, ${v.mode}`], ['color', hex(v.color), hex(v.color)], ['brightness', `${Math.round(v.brightness / 2.55)}%`, `${v.brightness} of 255`]],
+    curve: () => [['', Object.keys(PRESETS[v.length] ?? {}).find(n => same(PRESETS[v.length][n], v)) ?? says(key, v), v.map(q => `${q.x}/${q.y}`).join(' ')]],
+    paddle: () => { const b = plain(v); return [['', says(key, v), b ? `${b.target}, held ${b.hold} ms, then ${b.gap} ms` : says(key, v)]]; } }[key.split('.')[0]]?.() ?? all({ '': says(key, v) });
+}
+// What Apply would change: the name, what it was and what it becomes. Of a setting with parts, only the parts that change.
+function differences(key) {
+  const was = fresh()[key], now = draft[key];
+  if (was === null) return [[label(key), 'Couldn’t read this', says(key, now)]];
+  const before = parts(key, was);
+  return parts(key, now).map(([name, text, exact], i) => [[label(key), name].filter(Boolean).join(', '), ...before[i].slice(1), text, exact])
+    .filter(([, , a, , b]) => a !== b).map(([name, a, a2, b, b2]) => a === b ? [name, a2, b2] : [name, a, b]);
+}
 const words = names => new Intl.ListFormat('en').format(names);
 const list = keys => words(keys.map(label));
 const brief = keys => keys.length > 5 ? `${keys.length} settings` : list(keys);
@@ -287,8 +314,15 @@ function sync() {
   $('again').hidden = !ready || (!!n && !Object.values(fresh()).includes(null)) || busy === 'apply';
   $('back').hidden = !ready || !!n || !previous || busy === 'apply';
   $('undo').hidden = $('apply').hidden = !ready || !(n || busy === 'apply');
-  for (const id of ['again', 'back', 'undo', 'apply']) $(id).disabled = working;
+  see.hidden = !ready || !n || busy === 'apply';
+  if (sheet.open) { if (see.hidden || working) sheet.close(); else listChanges(); }
+  for (const id of ['again', 'back', 'see', 'undo', 'apply']) $(id).disabled = working;
   $('apply').textContent = busy === 'apply' ? 'Applying' : 'Apply';
+}
+
+function listChanges() {
+  sheet.querySelector('h2').textContent = `Changes to ${nth(editing)}`;
+  sheet.querySelector('tbody').innerHTML = edited().flatMap(differences).map(([name, was, now]) => `<tr><th scope="row">${esc(name)}</th><td class="dim">${esc(was)}</td><td>${esc(now)}</td></tr>`).join('');
 }
 
 // The cards, and which profile is being edited or used.
@@ -765,6 +799,8 @@ $('side').addEventListener('click', e => { if (e.target.dataset.side) { side = e
 $('again').addEventListener('click', () => { if (device) load(device, [], editing); });
 $('which').addEventListener('change', e => choose(+e.target.value));
 setInterval(follow, 2000);
+see.addEventListener('click', () => { listChanges(); sheet.showModal(); });
+sheet.lastElementChild.addEventListener('click', () => sheet.close());
 $('undo').addEventListener('click', () => { if (busy) return; reset(); notes = []; render(); });
 // Only undoes what the last Apply changed, and only on the page. Apply sends it.
 $('back').addEventListener('click', () => {
