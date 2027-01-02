@@ -1,8 +1,8 @@
-# LegendCTL v3.0.1
+# LegendCTL v3.0.2
 
 A new app around the same controller settings: it looks like the web version now,
 works with all four profiles on the controller, and sends nothing until you press
-Apply. A v3.0.0 build was prepared but never published.
+Apply. v3.0.0 and v3.0.1 builds were prepared but never published.
 
 ## New
 

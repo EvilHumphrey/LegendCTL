@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -132,6 +135,17 @@ class _PagesTestCase(_ProfilesInTheAppTestCase):
 
 
 class EveryPageTests(_PagesTestCase):
+    def test_the_mouse_reaches_every_control_in_a_real_window(self) -> None:
+        # In a process of its own: a second real window can crash Dear PyGui.
+        result = subprocess.run(
+            [sys.executable, "-m", "unittest", "tests.isolated_mouse_on_controls"],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_they_open_in_every_language_with_and_without_settings(self) -> None:
         pages = [page for group in self.shell.NAV_SECTIONS.values() for page in group]
         self.shell._build_screen_error = self.fail
