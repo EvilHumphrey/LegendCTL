@@ -225,6 +225,8 @@ def _scan_input_injection(
     used for its network gate. Never use the package-wide parsed set here: it
     includes legacy modules that the entry point does not import or ship.
     """
+    entry_module = entry_module.resolve()
+    package_root = package_root.resolve()
     try:
         entry_tree = ast.parse(entry_module.read_text(encoding="utf-8-sig"), filename=str(entry_module))
     except (OSError, UnicodeDecodeError, SyntaxError) as exc:
@@ -233,10 +235,11 @@ def _scan_input_injection(
     closure = imported_source_files(seed, package_root, include_package=True)
     if not closure.complete or any(tree is None for _, tree in closure.files):
         raise ManifestBuildError("input-injection import closure is unreadable")
+    repo_root = package_root.parent.resolve()
     findings: list[str] = []
     for path, tree in [seed[0], *closure.files]:
         try:
-            relative = path.path.relative_to(package_root.parent).as_posix()
+            relative = path.path.resolve().relative_to(repo_root).as_posix()
         except ValueError as exc:
             raise ManifestBuildError("input-injection source escaped repository") from exc
         aliases: dict[str, str] = {}
