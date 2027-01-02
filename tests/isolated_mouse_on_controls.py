@@ -22,7 +22,9 @@ from zd_app.ui.app_shell import AppShell
 from zd_app.ui.fonts import bind_default_font, register_fonts
 from zd_app.ui.widgets import dark_switch
 
-MOVE, DOWN, UP, LEFT_THE_WINDOW = 0x0200, 0x0201, 0x0202, 0x02A3
+MOVE, DOWN, UP = 0x0200, 0x0201, 0x0202
+# The real mouse over the title bar, and leaving that or the window.
+ELSEWHERE = (0x00A0, 0x02A2, 0x02A3)
 CONTROLS = (
     "mvButton", "mvCheckbox", "mvColorEdit", "mvCombo", "mvInputInt", "mvInputText", "mvSliderInt",
 )
@@ -41,6 +43,7 @@ user32.CallWindowProcW.restype = ctypes.c_ssize_t
 
 class IsolatedMouseOnControlsTest(_PagesTestCase):
     held = False  # The left button.
+    at = None  # Where the mouse is, as Windows writes it.
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -60,11 +63,11 @@ class IsolatedMouseOnControlsTest(_PagesTestCase):
         dpg.show_viewport()
         self.frames(5)
         self.window = self._find_window()
-        # Windows sees that the real mouse is somewhere else, and would say so.
+        # Windows also says where the real mouse is, which would move this one.
         self._proc = _PROC(
-            lambda window, message, *about: 0
-            if message == LEFT_THE_WINDOW
-            else user32.CallWindowProcW(before, window, message, *about)
+            lambda window, message, held, at: 0
+            if message in ELSEWHERE or (message == MOVE and at != self.at)
+            else user32.CallWindowProcW(before, window, message, held, at)
         )
         before = user32.SetWindowLongPtrW(
             self.window, -4, ctypes.cast(self._proc, ctypes.c_void_p)
@@ -98,7 +101,8 @@ class IsolatedMouseOnControlsTest(_PagesTestCase):
         held = int(message == DOWN or (message == MOVE and self.held))
         self.held = bool(held)
         x, y = (int(part) for part in at)
-        user32.PostMessageW(self.window, message, held, (y << 16) | x)
+        self.at = (y << 16) | x
+        user32.PostMessageW(self.window, message, held, self.at)
         self.frames(2 if message == DOWN else 1)
 
     def click(self, at: tuple[float, float]) -> None:
