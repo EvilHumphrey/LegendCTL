@@ -55,6 +55,7 @@ from zd_app.storage.restore_point_models import (
     CoverageCategory,
     CoverageState,
     PreparedRestore,
+    RestoreFieldDelta,
     RestorePoint,
     RestorePreview,
     RestoreResult,
@@ -644,7 +645,12 @@ def _build_detail(shell, service, state: RestorePointsScreenState) -> None:
 def _build_detail_field_groups(shell, rp: RestorePoint) -> None:
     by_category: dict[CoverageCategory, list[tuple[str, str]]] = {}
     for name, coverage in rp.coverage.fields.items():
-        by_category.setdefault(coverage.category, []).append((name, coverage.state.value))
+        by_category.setdefault(coverage.category, []).append(
+            (
+                verification_field_label(name),
+                t(f"restore_points.detail.state.{coverage.state.value}"),
+            )
+        )
     for category in (
         CoverageCategory.DEVICE,
         CoverageCategory.FEEL,
@@ -656,10 +662,7 @@ def _build_detail_field_groups(shell, rp: RestorePoint) -> None:
         rows = by_category.get(category, [])
         if not rows:
             continue
-        # Heading + N rows in an autosizing card(): the panel fits its content
-        # at any N / locale instead of a guessed 45+21*N height (which clipped
-        # the last row whenever the per-row math drifted from the real metrics).
-        with card():
+        with card(fit=True):
             dpg.add_text(
                 t(_CATEGORY_LABEL_KEYS[category]),
                 color=shell.COLORS["text"],
@@ -674,27 +677,24 @@ def _build_will_restore_lists(shell, rp: RestorePoint) -> None:
         name for name in rp.coverage.fields if name not in will and f"{name}_8point" not in will
     ]
 
-    # Heading + N items (or "-" placeholder) per side, in autosizing card()
-    # panels laid out as two columns. The fixed width=440 is real layout (two
-    # equal side-by-side columns); only the guessed 45+21*N height goes away —
-    # card() autosizes so neither list clips its trailing item at any count.
+    # Heading + N items (or "-" placeholder) per side, in two equal columns.
     with dpg.group(horizontal=True):
-        with card(width=440):
+        with card(width=440, fit=True):
             dpg.add_text(
                 t("restore_points.detail.will_restore_heading"),
                 color=shell.COLORS["text"],
             )
             for name in will:
-                dpg.add_text(f"  {name}", color=shell.COLORS["muted"])
+                dpg.add_text(f"  {verification_field_label(name)}", color=shell.COLORS["muted"])
             if not will:
                 dpg.add_text("  -", color=shell.COLORS["muted"])
-        with card(width=440):
+        with card(width=440, fit=True):
             dpg.add_text(
                 t("restore_points.detail.will_not_restore_heading"),
                 color=shell.COLORS["text"],
             )
             for name in wont:
-                dpg.add_text(f"  {name}", color=shell.COLORS["muted"])
+                dpg.add_text(f"  {verification_field_label(name)}", color=shell.COLORS["muted"])
             if not wont:
                 dpg.add_text("  -", color=shell.COLORS["muted"])
 
@@ -956,11 +956,18 @@ def _render_kept_bindings(shell, names: tuple[str, ...]) -> None:
 
 def _build_confirm_preview(shell, preview: RestorePreview) -> None:
     """Render the "What this restore will change" section under the
-    claim-boundary text in CONFIRM. Shows only the changing-fields list
-    (preview, not status report). Appends an unreadable-count note when
-    applicable, or a no-op sentence when nothing differs and nothing is
-    unreadable.
+    claim-boundary text in CONFIRM. Shows only what changes and, after a
+    note, what goes onto settings that couldn't be read. If there's neither,
+    it says so.
     """
+
+    def add_row(delta: RestoreFieldDelta, now: str) -> None:
+        dpg.add_text(
+            f"  {verification_field_label(delta.field_name)}: "
+            f"{now.removeprefix('→')} → {(delta.target_value or '').removeprefix('→')}",
+            color=shell.COLORS["muted"],
+            wrap=900,
+        )
 
     section_title(
         t("restore_points.confirm.preview_heading"),
@@ -974,13 +981,8 @@ def _build_confirm_preview(shell, preview: RestorePreview) -> None:
         )
         return
     for delta in preview.fields:
-        if not delta.will_change:
-            continue
-        dpg.add_text(
-            f"  {delta.field_name}: {delta.current_value} → {delta.target_value}",
-            color=shell.COLORS["muted"],
-            wrap=900,
-        )
+        if delta.will_change:
+            add_row(delta, delta.current_value or "")
     if preview.fields_unreadable > 0:
         dpg.add_text(
             t(
@@ -990,6 +992,9 @@ def _build_confirm_preview(shell, preview: RestorePreview) -> None:
             color=shell.COLORS["muted"],
             wrap=900,
         )
+        for delta in preview.fields:
+            if delta.current_value is None:
+                add_row(delta, t("page.unread"))
 
 
 # ---------------------------------------------------------------------------

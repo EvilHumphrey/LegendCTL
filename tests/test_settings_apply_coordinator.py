@@ -594,7 +594,7 @@ class CoordinatorKeptBindingsTests(unittest.TestCase):
         service, _snapshot, _result, _written = self._apply({})
         service.get_button_binding.assert_not_called()
 
-    def test_an_earlier_read_decides_only_when_this_one_fails(self) -> None:
+    def test_a_button_that_cannot_be_read_goes_by_what_was_last_seen(self) -> None:
         service = mock.Mock()
         live = {ButtonSlot.B: ButtonMapping.controller_button(ControllerButtonTarget.B)}
         service.get_button_binding.side_effect = lambda slot: live.get(slot)

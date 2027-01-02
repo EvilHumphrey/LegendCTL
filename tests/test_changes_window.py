@@ -106,6 +106,10 @@ class RowTests(unittest.TestCase):
             i18n.set_locale(locale)
             self.assertEqual(i18n.listed(["M1", "M2"]), f"M1{between}M2")
             self.assertEqual(format_slot_names(["M1", "M2"]), f"M1{between}M2")
+            self.assertEqual(
+                format_slot_names(["UP", "LM"]),
+                i18n.t("controller.back_paddles.target.UP") + between + "LM",
+            )
             self.assertIn(between, describe_macro(_MACRO.macro))
 
     def test_what_is_not_known_says_so(self) -> None:
