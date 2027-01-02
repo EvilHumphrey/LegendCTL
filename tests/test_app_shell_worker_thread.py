@@ -106,7 +106,8 @@ def _make_shell(
     restore_point_service=None,
 ) -> AppShell:
     settings_store = MagicMock()
-    settings_store.load.return_value = AppSettings()
+    # No window here to repaint, whatever colors Windows uses.
+    settings_store.load.return_value = AppSettings(colors="dark")
     device_service = MagicMock()
     device_service.state = DeviceState()
     device_service.recent_events.return_value = []
