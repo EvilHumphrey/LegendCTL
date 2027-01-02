@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -343,6 +344,12 @@ def t(key: str, **kwargs: Any) -> str:
         except (KeyError, IndexError):
             return value
     return value
+
+
+def listed(names: Iterable[str]) -> str:
+    """Several names in one text, with what this language puts between them."""
+
+    return t("list.separator").join(names)
 
 
 def translate_literal(value: str) -> str:

@@ -19,7 +19,7 @@ from typing import Any, Callable
 import dearpygui.dearpygui as dpg
 
 from zd_app.system_dll import load_system_dll
-from zd_app.i18n import DEFAULT_LOCALE, SUPPORTED_LOCALES, set_locale, t
+from zd_app.i18n import DEFAULT_LOCALE, SUPPORTED_LOCALES, listed, set_locale, t
 from zd_app.models import (
     AppSettings,
     WrapperProfile,
@@ -57,6 +57,7 @@ from zd_app.services.settings_apply_coordinator import (
     snapshot_that_went_out,
     with_retry,
 )
+from zd_app.services.restore_field_formatting import format_field_value
 from zd_app.services.write_verification import (
     all_unverified_outcomes,
     attempted_fields_as_sent,
@@ -76,6 +77,7 @@ from zd_app.services.settings_service import (
     ControllerSessionAdmission,
     ControllerSnapshot,
     MacroSlot,
+    PollingRate,
     SettingsService,
     UseProfileResult,
     WriteOutcome,
@@ -104,7 +106,7 @@ from zd_app.ui import (
     trust_front_door,
     trust_labels,
 )
-from zd_app.ui.draft import Change, Draft
+from zd_app.ui.draft import Change, Draft, is_in
 from zd_app.ui.fonts import bind_default_font, register_fonts
 from zd_app.ui.verification_details import (
     add_write_problem_counts,
@@ -113,6 +115,7 @@ from zd_app.ui.verification_details import (
 )
 from zd_app.ui.localized_dpg import install_dearpygui_i18n
 from zd_app.ui.pages import frame, kit
+from zd_app.ui.pages import changes as changes_window
 from zd_app.ui.pages.page import SECTIONS, ControllerPage
 from zd_app.ui.pages.profiles import NAME_TAG
 from zd_app.ui.widgets import dark_switch
@@ -154,6 +157,7 @@ CLEAR_DIAGNOSTIC_LOGS_CONFIRM_BUTTON = "clear_diagnostic_logs_confirm_button"
 CLEAR_DIAGNOSTIC_LOGS_MODAL_SWAP_DELETE_TAGS = (
     CLEAR_DIAGNOSTIC_LOGS_CONFIRM_MODAL,
     APPLY_NO_RESTORE_POINT_MODAL,
+    changes_window.CHANGES_MODAL,
     DELETE_PROFILE_MODAL,
     REPLACE_PROFILE_MODAL,
     "crash_review_modal",
@@ -564,6 +568,21 @@ def _needs_a_look(result: ApplyResult) -> bool:
         or getattr(result, "maybe_renamed_paddles", ())
         or (found is not None and found.mismatched)
     )
+
+
+def _rate_not_kept(found) -> list[LogEntry]:
+    """What to say if the controller reads back another polling rate than it was sent."""
+
+    for outcome in getattr(found, "fields", ()):
+        if outcome.field_name == "polling_rate" and outcome.verify_matched is False:
+            asked, has = outcome.expected_value, outcome.observed_value
+            if not (asked and has):
+                return []
+            notes = [_make_log_entry("apply.result.rate_not_kept", asked=asked, has=has)]
+            if asked == format_field_value("polling_rate", PollingRate.HZ_8000):
+                notes.append(_make_log_entry("apply.result.rate_needs_firmware"))
+            return notes
+    return []
 
 
 def _write_problems(found) -> int:
@@ -1839,7 +1858,7 @@ class AppShell:
             if its.changes() and (other != number or draft is None)
         ]
         if elsewhere:
-            lines.append(t("bar.elsewhere", profiles=", ".join(elsewhere)))
+            lines.append(t("bar.elsewhere", profiles=listed(elsewhere)))
         return "\n".join(line for line in lines if line), bool(changes or elsewhere or wrong)
 
     def discard_changes(self) -> None:
@@ -1863,13 +1882,13 @@ class AppShell:
             self._record_local_result(False, t("bar.load_failed", reason=exc))
             self.refresh_shell()
             return
-        draft.discard()
         left = draft.take(profile.snapshot)
+        kept = [change for change in draft.changes() if not is_in(profile.snapshot, change)]
         notes = []
         if left:
             notes.append(
                 _make_log_entry(
-                    "bar.left_out", names=", ".join(map(verification_field_label, left))
+                    "bar.left_out", names=listed(map(verification_field_label, left))
                 )
             )
         if profile.maybe_renamed_paddles:
@@ -1880,6 +1899,10 @@ class AppShell:
                 )
             )
         draft.about = tuple(notes)
+        if kept:
+            notes.append(
+                _make_log_entry("bar.kept", names=listed(map(_change_label, kept)))
+            )
         self._record_local_result(
             True,
             _with_log_note_keys(
@@ -1933,7 +1956,7 @@ class AppShell:
             notes.append(
                 _make_log_entry(
                     "apply.profile.saved_unread",
-                    names=", ".join(map(verification_field_label, unread)),
+                    names=listed(map(verification_field_label, unread)),
                 )
             )
         self._record_local_result(
@@ -1955,7 +1978,7 @@ class AppShell:
         if unread:
             body += "\n" + t(
                 "apply.profile.saved_unread",
-                names=", ".join(map(verification_field_label, unread)),
+                names=listed(map(verification_field_label, unread)),
             )
         presence = (self._controller_presence_key(), self._controller_presence_generation)
 
@@ -3135,7 +3158,7 @@ class AppShell:
         if skipped_fields:
             self._note_read_problem("apply.read.partial_budget", count=skipped_fields)
         elif missing:
-            self._note_read_problem("apply.read.missing_fields", fields=", ".join(missing))
+            self._note_read_problem("apply.read.missing_fields", fields=listed(missing))
         else:
             self._read_problem = None
             self.last_snapshot_status = t("apply.read.success")
@@ -3148,7 +3171,7 @@ class AppShell:
         elif missing:
             self.device_service.log_i18n_event(
                 "log.snapshot.refreshed_missing",
-                fields=", ".join(missing),
+                fields=listed(missing),
             )
         else:
             self.device_service.log_i18n_event("log.snapshot.refreshed_ok")
@@ -3417,6 +3440,7 @@ class AppShell:
             if sent.intersection(getattr(apply_result, "unverified_writes", ())):
                 note_keys.append("apply.result.write_unverified")
         elif verification.mismatched > 0:
+            note_entries += _rate_not_kept(verification)
             note_entries.append(
                 _make_log_entry(
                     "apply.result.readback_mismatch",
@@ -3797,6 +3821,7 @@ class AppShell:
             # device status and keep a repeat-clickable A action alive.
             for tag in (
                 APPLY_NO_RESTORE_POINT_MODAL,
+                changes_window.CHANGES_MODAL,
                 REPLACE_PROFILE_MODAL,
                 "apply_failure_modal",
             ):
@@ -4099,7 +4124,7 @@ class AppShell:
                         None,
                         _make_log_entry(
                             "apply.changes.elsewhere",
-                            names=", ".join(map(_change_label, clashes)),
+                            names=listed(map(_change_label, clashes)),
                         ),
                         names_profile=True,
                     )
@@ -4809,6 +4834,8 @@ class AppShell:
             else:
                 dpg.add_text(t("status.config.slot", slot=self.edited_profile))
 
+            for note in _rate_not_kept(verification):
+                dpg.add_text(render_log_message(note), color=self.COLORS["warn"], wrap=680)
             self._render_profile_apply_readback_details(verification)
             dpg.add_spacer(height=SPACE_MD)
             with dpg.group(horizontal=True):
@@ -4843,6 +4870,31 @@ class AppShell:
 
     def has_apply_details(self) -> bool:
         return self._has_profile_apply_details()
+
+    def show_changes(self) -> None:
+        """Open the list of what Apply would change."""
+
+        draft, number = self.draft, self.edited_profile
+        if draft is None or not draft.changes() or not self._dpg_context_ready:
+            return
+
+        def close() -> None:
+            if dpg.does_item_exist(changes_window.CHANGES_MODAL):
+                dpg.delete_item(changes_window.CHANGES_MODAL)
+
+        def open_it() -> None:
+            # Another controller may have been plugged in since the click.
+            if self.draft is draft and draft.changes():
+                close()
+                changes_window.open_changes(
+                    draft, number, close,
+                    (self._viewport_client_width(), self._viewport_client_height()),
+                )
+
+        self._defer_modal_swap(
+            open_it, delete_tags=(changes_window.CHANGES_MODAL,), key="changes",
+            notify_if_dropped=True,
+        )
 
     def show_apply_details(self) -> None:
         self._open_profile_apply_readback_details_modal(user_request=True)
@@ -6044,7 +6096,7 @@ class AppShell:
                 message,
                 note_entries=(
                     _make_log_entry(
-                        "safe_import.result.write_sent_mismatch", fields=", ".join(differs)
+                        "safe_import.result.write_sent_mismatch", fields=listed(differs)
                     ),
                 ),
             )

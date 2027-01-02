@@ -40,6 +40,8 @@ class Draft:
         self._sent: dict[Change, tuple] = {}
         self._shown: dict[Change, tuple] = {}
         self._before: dict[Change, Any] = {}
+        # The edits that are as a saved profile put them, and not the user.
+        self._taken: set[Change] = set()
         self._about: tuple[Any, ...] = ()
 
     @property
@@ -73,6 +75,8 @@ class Draft:
         now, shown = self.get(*change), self._shown.get(change, ())
         if now is None:
             return
+        if value != now:
+            self._taken.discard(change)
         if shown and now not in shown:
             self._shown[change] = shown = (*shown, now)
         if all(value == known for known in (self.was(*change), *shown)):
@@ -112,6 +116,7 @@ class Draft:
     def discard(self) -> None:
         self._edits.clear()
         self._before.clear()
+        self._taken.clear()
         self.about = ()
 
     def read_again(self, read: ControllerSnapshot, *, wrote: bool = False) -> None:
@@ -126,6 +131,7 @@ class Draft:
 
         edits, before, sent, shown = self._edits, self._before, self._sent, self._shown
         known = {change: self.was(*change) for change in edits}
+        taken = set(self._taken)
         self.read = read
         self._edits, self._before, self._sent, self._shown = {}, {}, {}, {}
         for change, value in edits.items():
@@ -143,6 +149,7 @@ class Draft:
             elif change.field in _IN_PARTS and base is not None:
                 value = _merged(now, value, base, *shown.get(change, ())) or value
             self.put(change.field, value, change.slot)
+        self._taken = taken & set(self._edits)
         self.about = self._about
 
     def clashes(self, read: ControllerSnapshot) -> list[Change]:
@@ -185,8 +192,17 @@ class Draft:
         self.read_again(replace(read, **both))
 
     def take(self, saved: ControllerSnapshot) -> list[str]:
-        """Change everything to what was saved. Returns what had to be left out."""
+        """Change everything to what was saved. Returns what had to be left out.
 
+        The user's own edits to something that isn't in there stay. Those from the
+        profile that was taken before don't, so that two never mix.
+        """
+
+        for change in [c for c in self._edits if c in self._taken or is_in(saved, c)]:
+            del self._edits[change]
+            self._before.pop(change, None)
+        self.about = ()
+        own = set(self._edits)
         left = []
         for name in _FIELDS:
             value = getattr(saved, name)
@@ -209,10 +225,12 @@ class Draft:
                     if getattr(saved, rich.removesuffix("_8point") if name == rich else rich) is None:
                         left.append(name)
                     continue
-            if self.was(name) is None:
+            was = self.was(name)
+            if was is None or (name.startswith("sensitivity") and len(value) != len(was)):
                 left.append(name)
             else:
                 self.put(name, value)
+        self._taken = set(self._edits) - own
         return left
 
     def sending(self, snapshot: ControllerSnapshot) -> None:
@@ -267,6 +285,19 @@ class Draft:
             if change.field.endswith("_8point"):
                 together = replace(together, **{change.field.removesuffix("_8point"): None})
         return together
+
+
+def is_in(saved: ControllerSnapshot, change: Change) -> bool:
+    """Whether ``saved`` says what this should be. A curve counts with either number of points."""
+
+    field, slot = change
+    if field in _SEVERAL:
+        return slot in (getattr(saved, field) or {})
+    fields_ = (field,)
+    if field.startswith("sensitivity"):
+        three = field.removesuffix("_8point")
+        fields_ = (three, f"{three}_8point")
+    return any(getattr(saved, name) is not None for name in fields_)
 
 
 def _values(snapshot: ControllerSnapshot) -> Iterator[tuple[Change, Any]]:

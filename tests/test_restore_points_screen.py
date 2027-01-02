@@ -443,6 +443,7 @@ class _PatchedScreen:
             set_value=set_value,
             bind_item_theme=lambda *_a, **_kw: None,
             does_item_exist=lambda *_a, **_kw: True,
+            get_item_info=lambda *_a, **_kw: {"handlers": None},
             get_frame_count=lambda: 0,
             set_frame_callback=record("set_frame_callback"),
         )

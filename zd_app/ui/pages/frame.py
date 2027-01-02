@@ -32,6 +32,7 @@ APPLY_TAG = "apply_bar_apply"
 DISCARD_TAG = "apply_bar_discard"
 READ_TAG = "apply_bar_read"
 DETAILS_TAG = "apply_bar_details"
+CHANGES_TAG = "apply_bar_changes"
 PROFILE_TAG = "hero_profile"
 BODY_TAG = "page_body"
 
@@ -235,9 +236,11 @@ def build_bar(shell) -> None:
                     dpg.add_spacer(height=0)
                     dpg.add_text("", tag=NOTE_TAG, wrap=0)
                 with dpg.group(horizontal=True, horizontal_spacing=10):
+                    dpg.add_spacer(width=6)
                     for tag, label, act in (
                         (DETAILS_TAG, t("apply.readback.details_action"), shell.show_apply_details),
                         (READ_TAG, t("bar.read"), shell.read_current_connection),
+                        (CHANGES_TAG, t("bar.show"), shell.show_changes),
                         (DISCARD_TAG, t("bar.discard"), shell.discard_changes),
                         (APPLY_TAG, t("bar.apply"), shell.apply_changes),
                     ):
@@ -258,7 +261,7 @@ def refresh_bar(shell) -> None:
     dpg.set_value(NOTE_TAG, note)
     dpg.configure_item(DETAILS_TAG, show=shell.has_apply_details())
     dpg.configure_item(READ_TAG, show=not changes, enabled=not busy)
-    for tag in (DISCARD_TAG, APPLY_TAG):
+    for tag in (CHANGES_TAG, DISCARD_TAG, APPLY_TAG):
         dpg.configure_item(tag, show=bool(changes), enabled=not busy)
 
 

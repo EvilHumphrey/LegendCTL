@@ -272,6 +272,60 @@ class DraftTests(unittest.TestCase):
         )
         self.assertEqual(left, ["polling_rate", "button_bindings[X]"])
 
+    def test_taking_one_leaves_edits_to_what_is_not_in_it(self) -> None:
+        b, x = (
+            ButtonMapping.controller_button(ControllerButtonTarget[name]) for name in "BX"
+        )
+        curve, other = PRESETS_8POINT["Smooth"], PRESETS_8POINT["Aggressive"]
+        linear = PRESETS_8POINT["Linear"]
+        draft = Draft(replace(
+            self.read, button_bindings=dict.fromkeys(ButtonSlot, b),
+            sensitivity_left_8point=linear, sensitivity_right_8point=linear,
+        ))
+        deadzones = StickDeadzones(9, 9, 9, 9)
+        draft.put("step_size", 9)
+        draft.put("deadzones", deadzones)
+        draft.put("button_bindings", x, ButtonSlot.A)
+        draft.put("button_bindings", x, ButtonSlot.B)
+        draft.put("sensitivity_left_8point", curve)
+        draft.put("sensitivity_right_8point", curve)
+        # The same as on the controller is also something it says.
+        left = draft.take(empty_snapshot(
+            step_size=draft.was("step_size"), button_bindings={ButtonSlot.A: b},
+            sensitivity_left_8point=other, sensitivity_right=PRESETS["Default"],
+        ))
+        self.assertEqual(left, ["sensitivity_right"])
+        self.assertEqual(draft.to_send(), empty_snapshot(
+            deadzones=deadzones, button_bindings={ButtonSlot.B: x}, sensitivity_left_8point=other,
+        ))
+
+    def test_two_saved_profiles_never_mix(self) -> None:
+        deadzones, other = StickDeadzones(9, 9, 9, 9), StickDeadzones(8, 9, 9, 9)
+        first = empty_snapshot(step_size=9, deadzones=deadzones)
+        nothing = empty_snapshot()
+        self.draft.take(first)
+        self.draft.take(nothing)
+        self.assertEqual(self.draft.to_send(), nothing)
+        # Nor after a read, which puts the edits on top of something else.
+        self.draft.take(first)
+        self.draft.read_again(replace(self.read, deadzones=StickDeadzones(7, 7, 7, 7)))
+        self.draft.take(nothing)
+        self.assertEqual(self.draft.to_send(), nothing)
+        # Picking what it already is changes nothing.
+        self.draft.take(first)
+        self.draft.put("step_size", 9)
+        self.draft.take(nothing)
+        self.assertEqual(self.draft.to_send(), nothing)
+        # What the user changed since then is the user's.
+        self.draft.take(first)
+        self.draft.put("deadzones", other)
+        self.draft.take(nothing)
+        self.assertEqual(self.draft.to_send(), empty_snapshot(deadzones=other))
+        self.draft.discard()
+        self.draft.put("step_size", 9)
+        self.draft.take(nothing)
+        self.assertEqual(self.draft.to_send(), empty_snapshot(step_size=9))
+
     def test_a_key_or_macro_on_a_front_button_is_left_out(self) -> None:
         # LegendCTL can read those, but not send them. On an extra button it can.
         key = ButtonMapping(0x02, 0x00, 0x04)
@@ -295,6 +349,9 @@ class DraftTests(unittest.TestCase):
             (older, both, only_three, []),
             (newer, only_three, empty_snapshot(), ["sensitivity_left"]),
             (older, only_eight, empty_snapshot(), ["sensitivity_left_8point"]),
+            # A file can have any number of points under either name.
+            (older, empty_snapshot(sensitivity_left=eight), empty_snapshot(), ["sensitivity_left"]),
+            (older, empty_snapshot(sensitivity_left=()), empty_snapshot(), ["sensitivity_left"]),
         ):
             with self.subTest(read=read, saved=saved):
                 draft = Draft(read)

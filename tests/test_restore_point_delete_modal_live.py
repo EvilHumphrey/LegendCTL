@@ -47,11 +47,13 @@ mirroring the precedent file.
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 import dearpygui.dearpygui as dpg
 
 from tests.r2_shell_test_helpers import make_shell
+from tests.test_claim_boundaries import _sample_restore_point
 from zd_app import i18n
 from zd_app.ui.app_shell import CLEAR_DIAGNOSTIC_LOGS_MODAL_SWAP_DELETE_TAGS
 from zd_app.ui.screens import restore_points as screen
@@ -113,6 +115,23 @@ class RestorePointDeleteModalLiveTests(unittest.TestCase):
         """One render-thread drain pass (one rendered frame)."""
 
         shell._drain_deferred_ui_calls()
+
+    def test_the_list_leaves_no_menus_behind(self) -> None:
+        dpg.create_context()
+        self.addCleanup(dpg.destroy_context)
+        points = [replace(_sample_restore_point(), id=f"rp-{n}") for n in range(3)]
+        service = mock.MagicMock()
+        service.list_with_skipped.return_value = (points, [])
+        shell = self._build_shell(service)
+        with dpg.window() as window:
+            pass
+        there = []
+        for _ in range(3):
+            dpg.delete_item(window, children_only=True)
+            screen.build(shell, parent=window)
+            there.append(len(dpg.get_windows()))
+        self.assertGreater(there[0], len(points))
+        self.assertEqual(len(set(there)), 1, there)
 
     def test_delete_confirm_create_is_split_from_teardown(self) -> None:
         # Fail-on-base / pass-on-fix: the Confirm button must NOT be created in

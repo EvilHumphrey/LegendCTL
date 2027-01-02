@@ -547,6 +547,44 @@ class SavedProfileTests(_NoWaitTestCase):
         self.assertIn("Loaded 'Apex' into Profile 1 here.", _newest(shell))
         self.assertIn("can't set them here right now: Vibration.", _newest(shell))
 
+    def test_loading_keeps_edits_to_what_is_not_in_it(self) -> None:
+        # It was saved when the rumble and one button couldn't be read.
+        held = _other_snapshot()
+        lk = BackPaddleBinding(target=ControllerButtonTarget.LT)
+        paddles = {slot: lk for slot in MacroSlot if slot is not MacroSlot.LK}
+        wanted = _whole_snapshot(vibration=None, back_paddle_bindings=paddles)
+        store = MagicMock()
+        store.load.return_value = WrapperProfile("Apex", wanted)
+        controller = _Controller(held)
+        shell = _shell_on(controller, store)
+        rumble = replace(held.vibration, left_grip_strength=42)
+        shell.draft.put("vibration", rumble)
+        shell.draft.put("back_paddle_bindings", lk, MacroSlot.LK)
+        shell.draft.put("step_size", 9)
+        shell.load_saved_profile("Apex")
+        self.assertEqual(shell.draft.get("vibration"), rumble)
+        self.assertEqual(shell.draft.get("back_paddle_bindings", MacroSlot.LK), lk)
+        self.assertEqual(shell.draft.get("step_size"), wanted.step_size)
+        self.assertIn("still here: Vibration, Extra button LK.", _newest(shell))
+        self.assertEqual(controller.events, [])
+
+    def test_a_warning_goes_with_the_profile_it_was_about(self) -> None:
+        lt = BackPaddleBinding(target=ControllerButtonTarget.LT)
+        old = WrapperProfile(
+            "Old", empty_snapshot(back_paddle_bindings={MacroSlot.LM: lt}),
+            current_button_names=False,
+        )
+        store = MagicMock()
+        store.load.side_effect = [old, old, WrapperProfile("Apex", empty_snapshot(step_size=9))]
+        shell = _shell_on(_Controller(_other_snapshot()), store)
+        shell.draft.put("back_paddle_bindings", lt, MacroSlot.RM)
+        warning = i18n.t("apply.result.old_button_names", slots="LM")
+        for name, times in (("Old", 1), ("Old", 1), ("Apex", 0)):
+            shell.load_saved_profile(name)
+            self.assertEqual(_newest(shell).count(warning), times)
+            self.assertEqual(len(shell.draft.about), times)
+            self.assertIn("still here: Extra button RM.", _newest(shell))
+
     def test_a_profile_that_cannot_be_opened_changes_nothing(self) -> None:
         store = MagicMock()
         store.load.side_effect = WrapperProfileError("Profile not found: 'Apex'")
@@ -625,7 +663,7 @@ class ApplyTests(_NoWaitTestCase):
             event for event in shell.device_service.recent_events(20) if "Changes sent" in event
         ]
         self.assertEqual(len(results), 1)
-        self.assertIn("OK: Changes sent (37 writes). (Profile 1)", results[0])
+        self.assertIn("OK: Changes sent (37). (Profile 1)", results[0])
         self.assertIn(i18n.t("apply.result.readback_all_verified"), results[0])
         self.assertEqual(shell.device_service.state.last_write_result, "worked")
         self.assertEqual(shell.draft.changes(), [])
@@ -688,6 +726,8 @@ class ApplyTests(_NoWaitTestCase):
         shell._show_apply_failure_modal = MagicMock()
         _apply(shell, polling_rate=PollingRate.HZ_8000)
         self.assertIn(i18n.t("apply.result.readback_mismatch", n=1), _newest(shell))
+        self.assertIn("was sent 8000 Hz, but reads back 1000 Hz.", _newest(shell))
+        self.assertIn(i18n.t("apply.result.rate_needs_firmware"), _newest(shell))
         self.assertEqual(shell.device_service.state.sync_status, "Apply Unclear")
         self.assertIs(shell.draft.was("polling_rate"), PollingRate.HZ_1000)
         self.assertIs(shell.draft.get("polling_rate"), PollingRate.HZ_8000)

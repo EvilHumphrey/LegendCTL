@@ -22,7 +22,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any, Sequence
 
-from zd_app.i18n import t
+from zd_app.i18n import listed, t
 from zd_app.services.settings_service import (
     AxisInversion,
     BackPaddleBinding,
@@ -199,7 +199,7 @@ def _format_back_paddle(value: BackPaddleBinding) -> str:
 def describe_macro(macro: PaddleMacro) -> str:
     """Everything about it, so two that do something else never read the same."""
 
-    steps = ", ".join(
+    steps = listed(
         t(
             "restore_field.paddle.step",
             name=_step_key_name(step),

@@ -13,7 +13,7 @@ import json
 
 import dearpygui.dearpygui as dpg
 
-from zd_app.i18n import get_locale, t
+from zd_app.i18n import get_locale, listed, t
 from zd_app.services.button_binding_formatting import format_slot_names, kept_notes
 from zd_app.storage.snapshot_codec import snapshot_to_dict
 from zd_app.ui import safe_import_badges as badges
@@ -388,7 +388,7 @@ def _render_diff(shell, result: ImportResult) -> None:
         if result.blocked_fields:
             dpg.add_text(
                 f"  {t('safe_import.diff.blocked_label')}: "
-                + ", ".join(result.blocked_fields),
+                + listed(result.blocked_fields),
                 color=shell.COLORS["muted"],
                 wrap=700,
             )
@@ -564,12 +564,12 @@ def open_result(shell) -> None:
         )
         if audit.blocked_field_names:
             dpg.add_text(
-                t("safe_import.result.blocked_fields", fields=", ".join(audit.blocked_field_names)),
+                t("safe_import.result.blocked_fields", fields=listed(audit.blocked_field_names)),
                 color=shell.COLORS["muted"],
                 wrap=520,
             )
         if audit.omitted_coupled_fields:
-            omitted = ", ".join(
+            omitted = listed(
                 t(f"safe_import.field.{field}")
                 for field in audit.omitted_coupled_fields
             )
@@ -602,7 +602,7 @@ def open_result(shell) -> None:
 def _category_names(categories) -> str:
     if not categories:
         return t("safe_import.result.none")
-    return ", ".join(t(category_label_key(c)) for c in categories)
+    return listed(t(category_label_key(c)) for c in categories)
 
 
 def _write_status_text(audit) -> str:
@@ -622,7 +622,7 @@ def _write_status_text(audit) -> str:
         if audit.verify_mismatched:
             return t(
                 "safe_import.result.write_sent_mismatch",
-                fields=", ".join(audit.verify_mismatched),
+                fields=listed(audit.verify_mismatched),
             )
         if audit.verify_unverifiable:
             return t(

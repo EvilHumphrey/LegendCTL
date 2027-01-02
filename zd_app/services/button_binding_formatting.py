@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from zd_app.i18n import t
+from zd_app.i18n import listed, t
 from zd_app.services.settings_service import (
     ButtonMapping,
     ButtonSlot,
@@ -35,7 +35,7 @@ class ButtonBindingDisplay:
 def format_slot_names(names: Iterable[str]) -> str:
     """Slot names as they're labelled in the button editor."""
 
-    return ", ".join(
+    return listed(
         name.capitalize() if name in _WORD_SLOTS else name for name in names
     )
 
