@@ -92,6 +92,18 @@ h2 { font-size: 15px; font-weight: 600; margin: 16px 0 4px }
 .tag.on::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #1e9e50 }
 .using { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 32px; margin: 12px 0 8px }
 
+dialog { width: 680px; max-width: calc(100vw - 32px); max-height: calc(100vh - 64px); padding: 20px 24px; border: 0; border-radius: 12px; background: var(--bg); color: var(--ink); box-shadow: 0 12px 48px rgba(0, 0, 0, .3), 0 0 0 1px var(--line) }
+dialog[open] { display: flex; flex-direction: column; gap: 12px }
+dialog::backdrop { background: rgba(0, 0, 0, .4) }
+dialog h2 { margin: 0 }
+dialog > div { overflow: auto; scrollbar-width: thin; min-height: 0 }
+dialog > .btn { align-self: flex-end }
+table { width: 100%; border-collapse: collapse; table-layout: fixed }
+th { font-weight: inherit; text-align: left }
+tr > * { padding: 9px 16px 9px 0; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere }
+tbody tr:last-child > * { border: 0 }
+tr > :first-child { width: 40% }
+
 .btn { background: var(--ctl); border-radius: 7px; padding: 6px 14px; white-space: nowrap; overflow-wrap: normal; flex: none }
 .btn:hover { background: var(--over) }
 .btn:disabled { color: var(--dim); cursor: default }

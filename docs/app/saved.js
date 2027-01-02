@@ -3,7 +3,7 @@
 // controller: loading one only gives the page values to show.
 import { FIELDS, LIGHT_MODES, NOTHING, PADDLES, RATES, RUMBLE_MODES, SLOTS, TARGETS, TRAVEL, ZONES, bind, mapping, plain } from './usb.js';
 
-export const VERSION = 9; // The same as in app.js, which explains it.
+export const VERSION = 10; // The same as in app.js, which explains it.
 const SIDES = ['left', 'right'];
 export const MAX_POINTS = 30;
 const MAX_FILE = 2e7; // More than a browser keeps for one site, so any backup fits.
