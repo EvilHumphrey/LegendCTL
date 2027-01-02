@@ -44,15 +44,26 @@ jobs:
         with:
           python-version-file: '.python-version'
 
+      - name: Cache hash-locked test wheelhouse
+        id: cache-test-wheelhouse
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .test-wheelhouse
+          key: wheelhouse-test-${{ runner.os }}-${{ hashFiles('.python-version', 'requirements-release.lock') }}
+
       - name: Download and install the hash-locked test closure
         shell: pwsh
+        env:
+          WHEELHOUSE_CACHE_HIT: ${{ steps.cache-test-wheelhouse.outputs.cache-hit }}
         run: |
           python -m venv .venv-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Path .test-wheelhouse | Out-Null
-          .\.venv-test\Scripts\python.exe -m pip download --disable-pip-version-check --only-binary=:all: --no-deps `
-            --require-hashes --dest .test-wheelhouse -r requirements-release.lock
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path .test-wheelhouse)) { New-Item -ItemType Directory -Path .test-wheelhouse | Out-Null }
+          if ($env:WHEELHOUSE_CACHE_HIT -ne 'true') {
+            .\.venv-test\Scripts\python.exe -m pip download --disable-pip-version-check --only-binary=:all: --no-deps `
+              --require-hashes --dest .test-wheelhouse -r requirements-release.lock
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           .\.venv-test\Scripts\python.exe -m pip install --disable-pip-version-check --no-index --find-links .test-wheelhouse `
             --only-binary=:all: --no-deps --require-hashes -r requirements-release.lock
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -102,13 +113,26 @@ jobs:
           python -m venv .venv-audit
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Cache hash-locked audit wheelhouses
+        id: cache-audit-wheelhouse
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .audit-wheelhouse
+            .lock-tools-wheelhouse
+          key: wheelhouse-audit-${{ runner.os }}-${{ hashFiles('.python-version', 'requirements-release.lock', 'requirements-lock-tools.lock') }}
+
       - name: Download and install the hash-locked release audit closure
         shell: pwsh
+        env:
+          WHEELHOUSE_CACHE_HIT: ${{ steps.cache-audit-wheelhouse.outputs.cache-hit }}
         run: |
-          New-Item -ItemType Directory -Path .audit-wheelhouse | Out-Null
-          .\.venv-audit\Scripts\python.exe -m pip download --disable-pip-version-check --only-binary=:all: --no-deps `
-            --require-hashes --dest .audit-wheelhouse -r requirements-release.lock
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path .audit-wheelhouse)) { New-Item -ItemType Directory -Path .audit-wheelhouse | Out-Null }
+          if ($env:WHEELHOUSE_CACHE_HIT -ne 'true') {
+            .\.venv-audit\Scripts\python.exe -m pip download --disable-pip-version-check --only-binary=:all: --no-deps `
+              --require-hashes --dest .audit-wheelhouse -r requirements-release.lock
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           .\.venv-audit\Scripts\python.exe -m pip install --disable-pip-version-check --no-index --find-links .audit-wheelhouse `
             --only-binary=:all: --no-deps --require-hashes -r requirements-release.lock
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -117,13 +141,17 @@ jobs:
 
       - name: Verify hash-locked lock-refresher tooling closure
         shell: pwsh
+        env:
+          WHEELHOUSE_CACHE_HIT: ${{ steps.cache-audit-wheelhouse.outputs.cache-hit }}
         run: |
           python -m venv .venv-lock-tools
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Path .lock-tools-wheelhouse | Out-Null
-          .\.venv-lock-tools\Scripts\python.exe -m pip download --disable-pip-version-check --only-binary=:all: --no-deps `
-            --require-hashes --dest .lock-tools-wheelhouse -r requirements-lock-tools.lock
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path .lock-tools-wheelhouse)) { New-Item -ItemType Directory -Path .lock-tools-wheelhouse | Out-Null }
+          if ($env:WHEELHOUSE_CACHE_HIT -ne 'true') {
+            .\.venv-lock-tools\Scripts\python.exe -m pip download --disable-pip-version-check --only-binary=:all: --no-deps `
+              --require-hashes --dest .lock-tools-wheelhouse -r requirements-lock-tools.lock
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           .\.venv-lock-tools\Scripts\python.exe -m pip install --disable-pip-version-check --no-index --find-links .lock-tools-wheelhouse `
             --only-binary=:all: --no-deps --require-hashes -r requirements-lock-tools.lock
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
