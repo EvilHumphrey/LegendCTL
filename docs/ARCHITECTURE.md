@@ -1,6 +1,6 @@
 # LegendCTL — technical architecture
 
-Current as of `v3.0.1` (2027-01-02).
+Current as of `v3.0.2` (2027-01-02).
 
 ## What LegendCTL is
 

@@ -106,7 +106,7 @@ LegendCTL's pitch is the inverse, and it's verifiable rather than asserted.
 
 ## Assets
 
-- **Screenshots** (v3.0.1):
+- **Screenshots** (v3.0.2):
   - Sticks — ![Sticks](media/v300-sticks-dark.png)
   - Profiles — ![Profiles](media/v300-profiles-light.png)
   - Buttons and extra buttons — ![Buttons](media/v300-buttons-dark.png)

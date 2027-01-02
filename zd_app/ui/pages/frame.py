@@ -132,8 +132,7 @@ class Hero:
             no_scroll_with_mouse=True,
         ):
             dpg.bind_item_theme(HERO_TAG, _theme("flush"))
-            with dpg.group(pos=(0, 0)):
-                self._drawing = dpg.add_drawlist(width=1, height=1)
+            self._picture = dpg.add_group()
             with dpg.group(horizontal=True, horizontal_spacing=20) as self._title_row:
                 _use_font(dpg.add_text(title, tag="hero_title"), "title")
                 if sides:
@@ -164,7 +163,6 @@ class Hero:
         self.size = size
         width, height = size
         dpg.configure_item(HERO_TAG, height=height)
-        dpg.configure_item(self._drawing, width=width, height=height)
         dpg.set_item_pos(self._title_row, (MARGIN, height - 54))
         dpg.set_item_pos(self._switch, (width - MARGIN - dark_switch.WIDTH, 14))
         if self._profiles is not None:
@@ -174,7 +172,9 @@ class Hero:
         self.draw()
 
     def draw(self) -> None:
-        dpg.delete_item(self._drawing, children_only=True)
+        """Images and not a drawlist, which would take the clicks on what's over it."""
+
+        dpg.delete_item(self._picture, children_only=True)
         self._shown_side = self._shell.side
         view = f"sticks-{self._shell.side}" if self._view == "sticks" else self._view
         drawn = picture(f"{'dark' if themes.is_dark() else 'light'}-{view}")
@@ -182,17 +182,19 @@ class Hero:
             return
         width, height = self.size
         wide = round(_PICTURE_WIDTH * height / _PICTURE_HEIGHT)
-        left = (width - wide) // 2 if width > wide else width - wide
         edge = 1 / _PICTURE_WIDTH
-        dpg.draw_image(drawn, (left, 0), (left + wide, height), parent=self._drawing)
-        if left > 0:  # The background goes on to both sides.
-            dpg.draw_image(
-                drawn, (0, 0), (left, height), uv_min=(0, 0), uv_max=(edge, 1), parent=self._drawing
-            )
-            dpg.draw_image(
-                drawn, (left + wide, 0), (width, height), uv_min=(1 - edge, 0), uv_max=(1, 1),
-                parent=self._drawing,
-            )
+        if width <= wide:  # The left of it is cut off.
+            parts = [(0, width, 1 - width / wide, 1)]
+        else:  # The background goes on to both sides.
+            left = (width - wide) // 2
+            right = left + wide
+            parts = [(0, left, 0, edge), (left, wide, 0, 1), (right, width - right, 1 - edge, 1)]
+        for x, part, start, end in parts:
+            if part > 0:
+                dpg.add_image(
+                    drawn, pos=(x, 0), width=part, height=height, uv_min=(start, 0),
+                    uv_max=(end, 1), parent=self._picture,
+                )
 
     def refresh(self) -> None:
         for sync in self._syncs:

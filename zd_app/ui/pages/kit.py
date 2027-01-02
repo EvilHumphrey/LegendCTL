@@ -122,6 +122,11 @@ class Page:
                     no_scroll_with_mouse=True,
                 ) as box:
                     dpg.bind_item_theme(box, _theme("slider"))
+                    slider = dpg.add_slider_int(
+                        pos=(0, 0), width=SLIDER_WIDTH, min_value=low, max_value=high,
+                        clamped=True, format="", callback=lambda _s, new: put(new),
+                    )
+                    # After it: of two things in one place, the first one gets the mouse.
                     with dpg.group(pos=(0, 0)), dpg.drawlist(width=SLIDER_WIDTH, height=24):
                         _bar(SLIDER_WIDTH, "border.strong")
                         filled = _bar(SLIDER_WIDTH, "accent.primary")
@@ -130,10 +135,6 @@ class Page:
                             dpg.draw_circle((_KNOB, 12), radius, color=_CLEAR, fill=fill)
                             for radius, fill in ((11, (0, 0, 0, 90)), (10, COLORS["on.accent"]))
                         ]
-                    slider = dpg.add_slider_int(
-                        pos=(0, 0), width=SLIDER_WIDTH, min_value=low, max_value=high,
-                        clamped=True, format="", callback=lambda _s, new: put(new),
-                    )
                 shown = dpg.add_text("")
 
             def sync() -> None:
