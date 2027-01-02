@@ -41,7 +41,7 @@ app, and not LegendCTL.)
 
 **Stick Check** measures your sticks and triggers in five short steps, about a minute in all: how much each stick
 jitters at rest, where it stops when you let go, the circle it makes, and how far the triggers travel. Results are kept
-per stick module, so you can compare before and after a swap. It only reads, and works with any XInput controller.
+per stick module, so you can compare before and after a swap. It only reads, and works with most XInput controllers.
 
 ## Web version
 
@@ -51,7 +51,7 @@ the Windows app and changes the same settings. Its profiles and restore points s
 - **Before you start:** plug in only one controller by USB, on firmware 1.18 or newer, and close the ZD app and the LegendCTL Windows app.
   Chrome shows the page only the controllers you've allowed, so it may not notice a second one.
 - **Settings only change when you press Apply.** Switching profiles happens right away. Apply then reads each setting back. A restore point is saved first.
-- **Nothing you typed gets lost:** if the controller is unplugged, changes you hadn't applied are set aside, and you can bring them back.
+- **If the controller is unplugged,** changes you hadn't applied are set aside, and you can bring them back.
 - **Network:** your browser loads the page's own files from GitHub Pages, and checks for newer ones when you open it. The page sends
   your settings nowhere, and its content policy blocks other connections. Everything below about zero network calls is about the Windows app.
 - **It has been tried on one real controller**, on firmware 1.24. The 3-point curves of older firmware haven't been.

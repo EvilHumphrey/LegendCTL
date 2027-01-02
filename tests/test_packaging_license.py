@@ -22,11 +22,7 @@ _PYINSTALLER_SPEC = _REPO_ROOT / "pyinstaller_main_zd.spec"
 _NOTO_SANS_KR_REGULAR = _REPO_ROOT / "assets" / "fonts" / "NotoSansKR-Regular.ttf"
 _NOTO_SANS_KR_SEMIBOLD = _REPO_ROOT / "assets" / "fonts" / "NotoSansKR-SemiBold.ttf"
 _NOTO_SANS_KR_LICENSE = _REPO_ROOT / "assets" / "licenses" / "noto-sans-kr.txt"
-_REQ_FILES = (
-    _REPO_ROOT / "requirements.txt",
-    _REPO_ROOT / "requirements-build.txt",
-    _REPO_ROOT / "requirements-dev.txt",
-)
+_REQ_FILES = tuple(sorted(_REPO_ROOT.glob("requirements*.txt")))
 
 
 class LicenseConsistencyTests(unittest.TestCase):
@@ -71,8 +67,9 @@ class DependencyPinningTests(unittest.TestCase):
             yield line
 
     def test_no_floating_ranges_in_requirements(self) -> None:
+        self.assertIn(_REPO_ROOT / "requirements.txt", _REQ_FILES)
+        self.assertIn(_REPO_ROOT / "requirements-build.txt", _REQ_FILES)
         for path in _REQ_FILES:
-            self.assertTrue(path.is_file(), f"missing {path}")
             for line in self._requirement_lines(path):
                 with self.subTest(file=path.name, line=line):
                     self.assertNotIn(">", line, f"floating range in {path.name}: {line}")
